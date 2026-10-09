@@ -1,0 +1,250 @@
+--- a/local-agent/collab/engine.py
++++ b/local-agent/collab/engine.py
+@@ -279,12 +279,13 @@
+ 
+ 
+ def conflicts():
+-    """待处理冲突清单（含冲突版本与冲突提交）。"""
+-    conf_versions = []
+-    for e in store.list_entities():
+-        for v in store.versions_of(e["loc"]):
+-            if v["status"] == "conflict":
+-                conf_versions.append(v)
++    """待处理冲突清单（含冲突版本与冲突提交）。
++
++    直接按 status 直查，不走 versions_of 的「按 vno DESC 限 50」窗口：
++    冲突提案用负数编号，在 DESC 里排最后，一旦主线版本 ≥50 就会被窗口截掉，
++    导致冲突静默丢失（DD-4 受理闸门拿不到提案）。
++    """
++    conf_versions = store.conflict_versions()
+     conf_commits = store.commits(status="conflict")
+     return {"version_conflicts": conf_versions, "commit_conflicts": conf_commits}
+ 
+--- a/local-agent/collab/store.py
++++ b/local-agent/collab/store.py
+@@ -216,17 +216,37 @@
+                        parent_vno=parent_vno, status="conflict")
+ 
+ 
+-def get_version(entity_loc, vno):
+-    row = db.query_one("SELECT * FROM versions WHERE entity_loc=? AND vno=?",
+-                       (entity_loc, vno))
++def get_version(entity_loc, vno, branch="main"):
++    """取某分支下的指定版本（约束含 branch 后，vno 单值不再唯一）。"""
++    row = db.query_one(
++        "SELECT * FROM versions WHERE entity_loc=? AND vno=? AND branch=?",
++        (entity_loc, vno, branch))
+     if row:
+         row["payload"] = _loads(row.get("payload"))
+     return dict(row) if row else None
+ 
+ 
+-def set_version_status(entity_loc, vno, status):
+-    db.execute("UPDATE versions SET status=? WHERE entity_loc=? AND vno=?",
+-               (status, entity_loc, vno))
++def set_version_status(entity_loc, vno, status, branch="main"):
++    """改某分支下指定版本的状态（不带 branch 会误改其他分支的同号版本）。"""
++    db.execute(
++        "UPDATE versions SET status=? WHERE entity_loc=? AND vno=? AND branch=?",
++        (status, entity_loc, vno, branch))
++
++
++def conflict_versions(entity_loc=None):
++    """按 status 直查全部冲突提案（不受 vno 排序窗口影响）。"""
++    sql = "SELECT * FROM versions WHERE status='conflict'"
++    params = ()
++    if entity_loc:
++        sql += " AND entity_loc=?"
++        params = (entity_loc,)
++    sql += " ORDER BY entity_loc, vno DESC"
++    out = []
++    for r in db.query(sql, params):
++        d = dict(r)
++        d["payload"] = _loads(d.get("payload"))
++        out.append(d)
++    return out
+ 
+ 
+ def versions_of(entity_loc, limit=50):
+--- a/local-agent/data/admin.py
++++ b/local-agent/data/admin.py
+@@ -21,12 +21,16 @@
+   5. **数据管理员唯一负责**：数据写入/校验/统计/归档由本角色统一执行，
+      人类/总师只通过二级信息（看板/统计）俯瞰，不直接触碰原始库。
+ """
+-from . import db, schema, repository as repo
++from . import db, migrate, schema, repository as repo
+ 
+ 
+ def init():
+-    """初始化数据库：建表 + 登记数据管理员档案。"""
++    """初始化数据库：建表 + 迁移既有库 + 登记数据管理员档案。
++
++    迁移是幂等的：新库为空时整体 skip；旧库则补齐 versions 唯一键与冲突编号。
++    """
+     tables = schema.init_schema()
++    migration = migrate.migrate()
+     repo.upsert_agent(
+         agent_id="data_admin",
+         role="架构·数据管理员",
+@@ -34,7 +38,7 @@
+         status="active",
+         spec={"backend": db.backend(), "tables": tables},
+     )
+-    return {"backend": db.backend(), "tables": tables}
++    return {"backend": db.backend(), "tables": tables, "migration": migration}
+ 
+ 
+ # ---------- 内容存档 ----------
+--- a/local-agent/data/cli.py
++++ b/local-agent/data/cli.py
+@@ -22,7 +22,7 @@
+ # 使 `from data import ...` 可导入（把本文件上级目录加进 path）
+ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ 
+-from data import admin, schema  # noqa: E402
++from data import admin, migrate, schema  # noqa: E402
+ 
+ 
+ def main():
+@@ -31,6 +31,7 @@
+ 
+     sub.add_parser("init", help="建表 + 登记数据管理员")
+     sub.add_parser("tables", help="查看当前表")
++    sub.add_parser("migrate", help="执行库结构/数据迁移（幂等，可重放）")
+ 
+     # agent
+     pa = sub.add_parser("agent", help="agent 档案")
+@@ -73,6 +74,8 @@
+ 
+     if args.cmd == "init":
+         print(json.dumps(admin.init(), ensure_ascii=False, indent=2))
++    elif args.cmd == "migrate":
++        print(json.dumps(migrate.migrate(), ensure_ascii=False, indent=2))
+     elif args.cmd == "tables":
+         print("tables:", schema.list_tables())
+     elif args.cmd == "agent":
+--- a/local-agent/data/migrate.py
++++ b/local-agent/data/migrate.py
+@@ -0,0 +1,121 @@
++# -*- coding: utf-8 -*-
++"""
++数据管理层 · 轻量迁移（migrate）
++================================
++补齐 `schema.py` 只有 `CREATE TABLE IF NOT EXISTS`、**不升级既有库**的缺口。
++
++本迁移针对「差距 D 修复」引入的两处不兼容（旧库上线即坏）：
++
++  M-1 约束迁移：`versions` 唯一键 `(entity_loc, vno)` → `(entity_loc, branch, vno)`。
++      sqlite 不支持 ALTER 约束，只能「建新表 → 拷数据 → 换名」。
++  M-2 数据迁移：旧代码把冲突提案写成**正数 vno**，修复后 `latest_version`
++      会排除它们（`vno>0 AND status!='conflict'`），但行仍占着正数编号，
++      主线写 vno 时撞唯一键 → 老库永久坏。迁移把旧冲突行搬到负数编号空间。
++
++设计：**幂等 + 可重放**——重复执行不产生副作用；用 `schema_migrations` 记录已应用版本。
++"""
++from . import db
++
++SCHEMA_MIGRATIONS_DDL = """
++CREATE TABLE IF NOT EXISTS schema_migrations (
++    version    TEXT PRIMARY KEY,
++    applied_at TEXT
++)
++"""
++
++M1 = "2026-10-08-01_versions_unique_branch"
++M2 = "2026-10-08-02_conflict_vno_to_negative"
++
++
++def _applied(version):
++    row = db.query_one("SELECT version FROM schema_migrations WHERE version=?", (version,))
++    return row is not None
++
++
++def _mark(version):
++    db.execute(
++        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
++        (version, db.now_iso()),
++    )
++
++
++def _versions_sql():
++    row = db.query_one(
++        "SELECT sql FROM sqlite_master WHERE type='table' AND name='versions'")
++    return (row or {}).get("sql") or ""
++
++
++def needs_m1():
++    """唯一键是否还缺 branch 维度。"""
++    sql = _versions_sql()
++    if not sql:
++        return False
++    return "UNIQUE(entity_loc, branch, vno)" not in sql.replace("\n", " ").replace("  ", " ")
++
++
++def migrate_m1_unique_branch():
++    """versions 唯一键补 branch 维度（幂等）。"""
++    if not needs_m1():
++        return {"migration": M1, "status": "skip"}
++    from . import schema
++    # 整段包一个事务：中途失败不留 versions_old_mig 残表
++    with db.transaction():
++        db.execute("ALTER TABLE versions RENAME TO versions_old_mig")
++        for ddl in schema.SCHEMA_DDL:
++            if "CREATE TABLE IF NOT EXISTS versions " in ddl:
++                db.execute(ddl)
++                break
++        db.execute(
++            """
++            INSERT INTO versions (id, entity_loc, vno, payload, author, branch,
++                                  parent_vno, status, created_at)
++            SELECT id, entity_loc, vno, payload, author, COALESCE(branch, 'main'),
++                   parent_vno, status, created_at
++            FROM versions_old_mig
++            """
++        )
++        db.execute("DROP TABLE versions_old_mig")
++        # 换表会连索引一起丢，重建（DROP 之后名字才空出来，顺序不能反）
++        for ddl in schema.SCHEMA_DDL:
++            if " ON versions(" in ddl:
++                db.execute(ddl)
++    return {"migration": M1, "status": "applied"}
++
++
++def migrate_m2_conflict_to_negative():
++    """把旧库中占用正数 vno 的冲突行搬到负数编号空间（幂等）。"""
++    moved = 0
++    rows = db.query(
++        "SELECT id, entity_loc, branch, vno FROM versions "
++        "WHERE status='conflict' AND vno>0 ORDER BY entity_loc, branch, vno"
++    )
++    for r in rows:
++        loc, br = r["entity_loc"], r["branch"] or "main"
++        row = db.query_one(
++            "SELECT MIN(vno) AS v FROM versions "
++            "WHERE entity_loc=? AND branch=? AND vno<0",
++            (loc, br),
++        )
++        new_vno = (row["v"] - 1) if row and row["v"] is not None else -1
++        db.execute("UPDATE versions SET vno=? WHERE id=?", (new_vno, r["id"]))
++        moved += 1
++    return {"migration": M2, "status": "applied" if moved else "skip", "moved": moved}
++
++
++def migrate():
++    """执行全部迁移（幂等，可重复调用）。"""
++    if db.is_remote():
++        return {"backend": db.backend(), "status": "skipped-remote"}
++    db.execute(SCHEMA_MIGRATIONS_DDL)
++    results = []
++    if not _applied(M1):
++        results.append(migrate_m1_unique_branch())
++        _mark(M1)
++    else:
++        results.append({"migration": M1, "status": "already"})
++    if not _applied(M2):
++        results.append(migrate_m2_conflict_to_negative())
++        _mark(M2)
++    else:
++        results.append({"migration": M2, "status": "already"})
++    return {"backend": db.backend(), "results": results}

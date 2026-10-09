@@ -1,0 +1,278 @@
+diff --git a/local-agent/data/migrate.py b/local-agent/data/migrate.py
+index ef8fe8b..4f9bde3 100644
+--- a/local-agent/data/migrate.py
++++ b/local-agent/data/migrate.py
+@@ -128,6 +128,16 @@ def migrate_m2_conflict_to_negative():
+     return {"migration": M2, "status": "applied" if moved else "skip", "moved": moved}
+ 
+ 
++# 迁移注册表（**唯一事实来源**）：新增迁移只需在列表里加一项，
++# 快路径判据、执行顺序、汇报结果全部由它派生——不再人肉同步
++# 「判据里写了哪些版本」与「实际跑哪些迁移」。
++# 顺序即执行顺序（M1 先于 M2：M1 换表重建，M2 才按新表搬数据）。
++MIGRATIONS = [
++    (M1, migrate_m1_unique_branch),
++    (M2, migrate_m2_conflict_to_negative),
++]
++
++
+ def _applied_versions():
+     """已应用迁移版本集合（**一次只读查询**；标记表不存在返回空集）。
+ 
+@@ -149,11 +159,14 @@ def _run_migrations():
+     # `BEGIN IMMEDIATE` 会取写锁——一次纯读也去抢写锁，被并发写事务阻塞到
+     # busy_timeout，读路径被写锁串行化甚至抛 `database is locked`。
+     # 判据用标记而非建表探测：`_mark` 与迁移步骤同事务，标记在即表在。
++    # 判据由**注册表**派生（而非硬编码 M1/M2）——否则未来新增 M3 时，
++    # 既有健康库上「M1/M2 都在」恒成立，快路径会把 M3 静默跳过，
++    # 与「迁移下沉让 11 处入口都升级既有库」的承诺直接冲突。
+     applied = _applied_versions()
+-    if M1 in applied and M2 in applied:
++    if {v for v, _ in MIGRATIONS} <= applied:
+         return {"backend": db.backend(),
+-                "results": [{"migration": M1, "status": "already"},
+-                            {"migration": M2, "status": "already"}]}
++                "results": [{"migration": v, "status": "already"}
++                            for v, _ in MIGRATIONS]}
+     # 慢路径：缺表先建——空库直接跑 `data-cli migrate` 不再崩，
+     # 也不会留下「已记 M1 applied 但 versions 不存在」的半写标记。
+     if not _table_exists("versions"):
+@@ -163,16 +176,12 @@ def _run_migrations():
+     results = []
+     # 迁移步骤与 `_mark` 必须在同一事务：否则中途失败会留下「已标记但未生效」。
+     with db.transaction():
+-        if not _applied(M1):
+-            results.append(migrate_m1_unique_branch())
+-            _mark(M1)
+-        else:
+-            results.append({"migration": M1, "status": "already"})
+-        if not _applied(M2):
+-            results.append(migrate_m2_conflict_to_negative())
+-            _mark(M2)
+-        else:
+-            results.append({"migration": M2, "status": "already"})
++        for version, step in MIGRATIONS:
++            if _applied(version):
++                results.append({"migration": version, "status": "already"})
++                continue
++            results.append(step())
++            _mark(version)
+     return {"backend": db.backend(), "results": results}
+ 
+ 
+diff --git a/local-agent/data/schema.py b/local-agent/data/schema.py
+index 4f506ed..219ae10 100644
+--- a/local-agent/data/schema.py
++++ b/local-agent/data/schema.py
+@@ -23,6 +23,9 @@ SQL 方言说明：
+     脚本按后端选择合适 DDL（见 init_schema）。
+   - TEXT 类型各库通用；布尔用 INTEGER(0/1) 兼容 SQLite，PG 映射 boolean。
+ """
++import hashlib
++import re
++
+ from . import db
+ 
+ # 通用 DDL（SQLite 方言，PG/MySQL 在 init_schema 内做最小改写）
+@@ -574,6 +577,79 @@ SCHEMA_DDL = [
+ ]
+ 
+ 
++SCHEMA_META_DDL = """
++CREATE TABLE IF NOT EXISTS schema_meta (
++    key        TEXT PRIMARY KEY,
++    value      TEXT,
++    updated_at TEXT
++)
++"""
++# `SCHEMA_DDL` 的指纹标记名（落在 schema_meta 里，按库记录）
++_DDL_VERSION_KEY = "ddl_version"
++
++
++def ddl_version():
++    """当前 `SCHEMA_DDL` 的指纹（内容变了指纹就变）。
++
++    归一化空白后再哈希：只改缩进/换行不算变更，不必重建。
++    """
++    h = hashlib.sha256()
++    for ddl in SCHEMA_DDL:
++        h.update(" ".join(ddl.split()).encode("utf-8"))
++        h.update(b"\x00")
++    return h.hexdigest()[:16]
++
++
++def _materialized_ddl_version():
++    """本库已物化的 DDL 指纹；标记表不存在/读不到 → None（视为未物化）。"""
++    try:
++        row = db.query_one(
++            "SELECT value FROM schema_meta WHERE key=?", (_DDL_VERSION_KEY,))
++    except Exception:
++        # 表未建（新库）或后端报错：一律退回慢路径，DDL 幂等，安全侧。
++        return None
++    return row["value"] if row else None
++
++
++_DDL_OBJ_RE = re.compile(
++    r"CREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)",
++    re.I,
++)
++
++
++def ddl_objects():
++    """`SCHEMA_DDL` 里声明的全部对象名（表 + 索引）。"""
++    out = []
++    for ddl in SCHEMA_DDL:
++        m = _DDL_OBJ_RE.search(" ".join(ddl.split()))
++        if m:
++            out.append(m.group(2))
++    return out
++
++
++def ddl_pending():
++    """`SCHEMA_DDL` 里**尚未物化**的对象名（信号灯：新增 DDL 不得静默）。
++
++    按库实查 `sqlite_master`，不只看指纹标记——指纹只能说明「跑过 DDL 循环」，
++    查对象才说明「DDL 真的落地了」。返回空列表 = 无待物化项。
++    """
++    if db.is_remote():
++        # 远程后端不做对象级探测（DDL 由各自入口负责），退回指纹判据
++        return [] if _materialized_ddl_version() == ddl_version() else ddl_objects()
++    have = {r["name"] for r in db.query(
++        "SELECT name FROM sqlite_master WHERE type IN ('table','index')")}
++    return [n for n in ddl_objects() if n not in have]
++
++
++def _record_ddl_version(fp):
++    db.execute(SCHEMA_META_DDL)
++    db.execute("DELETE FROM schema_meta WHERE key=?", (_DDL_VERSION_KEY,))
++    db.execute(
++        "INSERT INTO schema_meta (key, value, updated_at) VALUES (?, ?, ?)",
++        (_DDL_VERSION_KEY, fp, db.now_iso()),
++    )
++
++
+ def init_schema():
+     """初始化全部数据表（幂等，可重复调用）。
+ 
+@@ -581,9 +657,17 @@ def init_schema():
+     gid / sentinel / dev_team / admin）只要走 `init_schema()` 就都会升级既有库，
+     不再依赖各自记得先调 `admin.init()`——否则旧库经 dispatcher 等入口写入
+     仍会撞旧唯一键（差距 H 未修）。
+-    """
+-    for ddl in SCHEMA_DDL:
+-        db.execute(ddl)
++
++    DDL 循环同样走**指纹快路径**：`SCHEMA_DDL` 已全部物化（健康库的常态）→
++    一次 DDL 都不发。否则每加一条 `CREATE INDEX IF NOT EXISTS`，健康库上
++    每条 DDL 都是一次写事务——持写锁时被阻塞到 busy_timeout（🔴1 的同类假绿：
++    `migrate()` 护住了，DDL 循环没护住）。
++    """
++    fp = ddl_version()
++    if _materialized_ddl_version() != fp:
++        for ddl in SCHEMA_DDL:
++            db.execute(ddl)
++        _record_ddl_version(fp)
+     # 延迟导入：migrate 依赖 schema（建表/探测），模块级互相 import 会成环
+     from . import migrate
+     migrate.migrate()
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index cef11a3..28fb60d 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -257,8 +257,94 @@ importlib.reload(migrate)
+ importlib.reload(schema)
+ schema.init_schema()
+ assert ("entity_loc", "branch", "vno") in migrate._unique_cols("versions"), "新库迁移未执行"
+-assert migrate._applied(migrate.M1) and migrate._applied(migrate.M2), "新库迁移标记未落"
+-print("  ✅ 快路径不误伤慢路径：新库仍完成 M1+M2 迁移")
++assert all(migrate._applied(v) for v, _ in migrate.MIGRATIONS), "新库迁移标记未落"
++print("  ✅ 快路径不误伤慢路径：新库仍完成全部迁移")
++
++# 快路径判据必须由**注册表**派生：往注册表加一项「未来迁移」，
++# 既有健康库（M1/M2 已应用）上它必须真的跑，不得被静默跳过。
++# 判据硬编码 M1/M2 时此断言转红 —— 这正是「迁移下沉升级既有库」的承诺所在。
++M3 = "2026-10-09-99_future_probe"
++def _m3():
++    db.execute("CREATE TABLE IF NOT EXISTS future_probe (id INTEGER PRIMARY KEY, note TEXT)")
++    return {"migration": M3, "status": "applied"}
++migrate.MIGRATIONS.append((M3, _m3))
++try:
++    res = schema.init_schema()
++    c = sqlite3.connect(os.environ["DB_PATH"])
++    made = c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='future_probe'").fetchone()
++    marked = c.execute("SELECT version FROM schema_migrations WHERE version=?", (M3,)).fetchone()
++    c.close()
++    assert made, "健康库上新增迁移被静默跳过（表未建）——快路径判据硬编码了版本号"
++    assert marked, "健康库上新增迁移标记未落"
++    assert M3 not in schema.ddl_pending()
++finally:
++    migrate.MIGRATIONS.pop()
++print("  ✅ 注册表新增迁移在既有健康库上不被静默跳过（判据不硬编码）")
++EOF
++
++echo "===== [data] 10. 新增 DDL 不得静默 · 健康库 DDL 循环快路径（信号灯） ====="
++$PY - <<'EOF'
++import os, sqlite3, tempfile, importlib, threading, time
++from data import db, schema
++
++# 健康库：SCHEMA_DDL 全部物化 → ddl_pending() 必须为空
++os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "ddl.db")
++importlib.reload(db); importlib.reload(schema)
++schema.init_schema()
++assert schema.ddl_pending() == [], f"健康库仍有未物化 DDL: {schema.ddl_pending()[:5]}"
++print("  ✅ 健康库 ddl_pending() 为空")
++
++# 追加一条新 DDL（模拟「新增 DDL 的那一刻」，如 PR #161 加索引）→ 必须被探测到，不得静默
++_orig = list(schema.SCHEMA_DDL)
++schema.SCHEMA_DDL.append("CREATE INDEX IF NOT EXISTS idx_versions_probe ON versions(status)")
++assert "idx_versions_probe" in schema.ddl_pending(), "新增 DDL 未被探测到（静默跳过）"
++print("  ✅ 新增 DDL 被 ddl_pending() 探测到（不静默）")
++
++# 持写锁时，健康库 + 未物化 DDL 仍必须能落地（慢路径如实执行，不假绿）
++HOLD = 2.0
++started = threading.Event()
++def hold_write_lock():
++    c = sqlite3.connect(os.environ["DB_PATH"], timeout=30, isolation_level=None,
++                        check_same_thread=False)
++    c.execute("PRAGMA journal_mode=WAL"); c.execute("BEGIN IMMEDIATE")
++    c.execute("INSERT INTO agents (agent_id, role, status, spec, created_at, updated_at)"
++              " VALUES ('lock_holder','x','active','{}','t','t')")
++    started.set(); time.sleep(HOLD); c.execute("COMMIT"); c.close()
++t = threading.Thread(target=hold_write_lock); t.start(); started.wait(5); time.sleep(0.1)
++try:
++    schema.init_schema()          # 新 DDL 未物化 → 走慢路径（会等写锁），这是正确行为
++finally:
++    t.join()
++c = sqlite3.connect(os.environ["DB_PATH"])
++have = c.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_versions_probe'").fetchone()
++c.close()
++assert have, "新 DDL 未落地（慢路径未执行）"
++assert schema.ddl_pending() == [], f"落地后仍报未物化: {schema.ddl_pending()[:5]}"
++print("  ✅ 新增 DDL 落地，落地后 ddl_pending() 归零")
++
++# 物化后再持写锁：DDL 循环走快路径，不得被写锁阻塞（🔴1 同类回归锁）
++started2 = threading.Event()
++def hold2():
++    c = sqlite3.connect(os.environ["DB_PATH"], timeout=30, isolation_level=None,
++                        check_same_thread=False)
++    c.execute("PRAGMA journal_mode=WAL"); c.execute("BEGIN IMMEDIATE")
++    c.execute("INSERT INTO agents (agent_id, role, status, spec, created_at, updated_at)"
++              " VALUES ('lock_holder2','x','active','{}','t','t')")
++    started2.set(); time.sleep(HOLD); c.execute("COMMIT"); c.close()
++t2 = threading.Thread(target=hold2); t2.start(); started2.wait(5); time.sleep(0.1)
++t0 = time.time()
++try:
++    schema.init_schema(); elapsed = time.time() - t0; err = None
++except Exception as e:
++    elapsed = time.time() - t0; err = f"{type(e).__name__}: {e}"
++t2.join()
++assert err is None, f"健康库 init_schema() 不应抛错，却抛了 {err}"
++assert elapsed < 0.5, (
++    f"DDL 循环无快路径：健康库 init_schema() 被写锁阻塞 {elapsed:.2f}s（阈值 0.5s）"
++)
++print(f"  ✅ DDL 循环快路径：长写事务({HOLD}s)下耗时 {elapsed*1000:.1f}ms（<500ms）")
++
++schema.SCHEMA_DDL[:] = _orig
+ EOF
+ 
+ echo "===== 全部 data 层测试通过 ====="

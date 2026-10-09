@@ -1,0 +1,139 @@
+# ADR · 多 Agent 协作核心层裁决（DD-1 ~ DD-6）
+
+> 裁决人：架构·总师（dongjiagoushi）
+> 日期：2026-10-08 · 对应 Issue #1 / 交付 PR #3
+> 输入：上游调研 `2026-10-agent-collaboration-landscape.md` + 总师助理核验 `2026-10-agent-collab-baseline-review.md`
+> 状态：**裁决完成 · 待人类批准 CP1 后放行开发**
+
+---
+
+## 0. 总师结论（先给结论）
+
+1. **采信上游调研**。我独立复核：22/22 篇 arXiv 标题逐条命中，9/9 开源库星数一致（symphony 27.6k、adk-python 21.7k、MetaGPT 70.8k…）。**上游可直接当决策依据。**
+2. **采信「补完 + 接线」而非「重建」**（DD-1=A）。我进入 `dongjiagoushi` 真实代码复核，存量资产**确实存在**，重建即重复造轮子，正好犯 Issue #1 要防的错。
+3. **但差距 C 的表述要修正**（见 §2）。不是「完全没接线」，而是「**部分接线 + 异常被吞 + 版本写路径无人调用**」。落地方式因此不同：不是加一行 import，而是**把真实写路径改道到状态中介**。
+4. **新增一处 HIGH 风险（差距 D）**：版本写路径 `latest_version()→add_version()` **无事务包裹**，存在 TOCTOU 竞态。接线前必须先修，否则接线会把竞态放大。
+
+---
+
+## 1. 独立复核记录（可追溯）
+
+| 项 | 复核方式 | 结果 |
+|---|---|---|
+| 22 篇 arXiv | `export.arxiv.org/api/query?id_list=` 逐条取标题 | 22/22 命中，含 STORM/Planfence/ATR/ESAA/Reject-and-Rerun |
+| 9 个开源库 | `api.github.com/repos/<r>` 取 stargazers | 9/9 星数一致 |
+| 差距 A（冲突检测弱） | 读 `collab/engine.py:204` | ✅ 属实：`if latest > base_vno` 仅比版本号 |
+| 差距 B（零血缘） | 全仓 grep `derived_from\|lineage\|derivation` | ✅ 属实：0 命中 |
+| 差距 C（未接主链） | grep 全仓 `update_entity_with_base\|merge_commit\|check_access` | ⚠️ 部分属实，见 §2 |
+| 差距 D（写路径竞态） | 读 `collab/store.py:180/195` + `data/db.py` | 🔴 **新发现，属实** |
+
+---
+
+## 2. 差距 C 的精确化（影响 DD-4 落地方式）
+
+总师助理原表述：「`orchestrator` 只 `from collab import peer`，没调用 `collab/engine`」。
+
+**精确事实**：
+- `orchestrator.py` 确实只 `from collab import peer`（无直接 engine 调用）；
+- 但 `collab/peer.py:121` **有**调用 `engine.register_entity`——只是包在 `try/except: pass` 里，**失败静默**；
+- 真正的问题是：`update_entity_with_base` / `merge_commit` / `check_access` 这三个**版本整合 + ACL 写路径**的核心函数，**在 engine 之外零调用者**（全仓 grep 确认）。
+
+**结论**：状态中介的**读/注册**是接了的（虽脆弱），**写路径完全绕开**。所以 DD-4 不是「加一行 import」，而是：
+
+> 把真实多 agent 写入路径，从「直接写 payload」改道到 `checkout → update_entity_with_base → merge_commit`，
+> 并让 `conflicts()` 的产物进入受理闸门（dispatcher/reject）。
+
+---
+
+## 3. 决策表（DD-1 ~ DD-6）
+
+| # | 决策点 | **裁决** | 依据 | 状态 |
+|---|---|---|---|---|
+| **DD-1** | 补完 vs 重建 | ✅ **补完**（A） | 存量已验证存在；重建=重复造轮子 | `done` |
+| **DD-2** | 强制 `derived_from` | ✅ **强制**，先只覆盖 plan/提交两类产物（A，收窄范围） | 单点收益最高；全量铺开拖慢 | `done` |
+| **DD-3** | decision conflict 范围 | ✅ 先做「**阻断 / 重规划**」两种结果（B），预留全量位 | 覆盖多数场景，成本可控 | `done` |
+| **DD-4** | `collab/engine` 接主链 | ✅ **接**（A），**最高优先**；但先修差距 D 竞态 | 不接=引擎永远是摆设 | `done` |
+| **DD-5** | 事件溯源层次 | ✅ **渐进 B→A**：先 append-only 语义 + replay 校验，再谈契约 | 现有 `record_event` 已 append-only，先补语义 | `done` |
+| **DD-6** | 是否引入 DATS | ✅ **不引**，复用 `topology/fusion.py` 档位 | 已有 micro→huge 档位路由，等价能力 | `done` |
+
+### 明确划界（防止两套并存）
+
+- ❌ **不新建**任何平行核心层（不建 STORM 独立模块、不建 ESAA 独立模块）。
+- ✅ 所有机制**落进既有 `local-agent/collab/`**：冲突检测升级改 `engine.py`，血缘进 `store.py` schema，事件溯源改 `data/repository.py`。
+- ✅ 论文只作**概念参照**，一律先映射到现有实体（`loc://` / `gid` / `goal_meters`）再落地。
+- ✅ `fusion` 保留为唯一规模档位来源，DATS 仅作理论对照写入文档。
+
+---
+
+## 4. 差距 D（新发现）· 必须先修
+
+**现象**：`collab/engine.py:update_entity_with_base()` 先 `latest_version()` 读，再 `add_version()` 写，两步之间**无事务**（`data/db.py` 有 `transaction()` 但未被调用）。
+
+**后果**：两个 agent 同时基于 v3 提交 → 双方都读到 latest=3 → 都写 vno=4 → **重复版本号，冲突检测失效**。这正是 Issue #1 说的「并发互踩」。
+
+**规避**：接线（DD-4）前，先用 `db.transaction()` 包裹「读 latest + 写新版本」，或加唯一约束 `(entity_loc, branch, vno)` 兜底。
+
+**状态**：`blocked` → 需人类确认修复方式（见 CP1）。
+
+---
+
+## 5. 实施计划与协作分工
+
+| 模块 | 输入 | 输出 | 依赖 | 风险 | 状态 |
+|---|---|---|---|---|---|
+| M1 写路径事务化（差距 D） | `collab/store.py` | 原子化 `update_entity_with_base` | `db.transaction()` | LOW | `todo` |
+| M2 写路径接线（差距 C） | `orchestrator` 写路径 | 写入走 `checkout→update→merge` | M1 | HIGH | `todo` |
+| M3 血缘字段（差距 B） | `store` schema | plan/提交带 `derived_from` | M2 | MEDIUM | `todo` |
+| M4 decision conflict（差距 A） | `collab/engine.py` | 阻断/重规划两态 | M3 | MEDIUM | `todo` |
+| M5 事件溯源语义（DD-5） | `data/repository.py` | append-only + replay 校验 | — | LOW | `todo` |
+| M6 回归测试 | `tests/test_collab.sh` | 并发写入不产生重复 vno | M1-M4 | HIGH | `todo` |
+
+**分工**：总师定方向与边界（本 ADR）→ 总师助理落地改框架 → 总师把关每个 CP。
+**接力规则**：每次改动须带测试凭据；失败必须记录原因，不吞异常（含修复 `peer.py` 的裸 `except: pass`）。
+
+---
+
+## 6. 暂停确认点（人批准才放行）
+
+| CP | 内容 | 放行条件 | 状态 |
+|---|---|---|---|
+| **CP1** | 计划确认：DD-1~DD-6 裁决 + 差距 D 修复方式 | 人类批准 | ⏳ **待批准** |
+| **CP2** | 开发完成：M1-M6 落地 + 测试通过 | PR review 通过 | `pending` |
+| **CP3** | 合并：接入主链 | 人类批准合并 | `pending` |
+
+---
+
+## 7. 风险清单
+
+| 风险 | 等级 | 说明 | 规避 |
+|---|---|---|---|
+| 写路径竞态（差距 D） | **HIGH** | 并发产生重复 vno，冲突检测失效 | 接线前先事务化 |
+| 接线后破坏现有 orchestrator | **HIGH** | 改道写路径影响面大 | 先加回归测试，灰度接入 |
+| `derived_from` 改动面 | MEDIUM | 全量铺开拖慢 | 先只覆盖 plan/提交 |
+| 论文语义与业务冲突 | MEDIUM | 通用场景 vs 架构协作域 | 先映射 `loc://`/`gid` 再落地 |
+| 两套并存 | MEDIUM | 新建平行核心层 | 本 ADR §3 已明确划界 |
+
+---
+
+## 8. 二级信息快照（供人类俯瞰）
+
+**📊 架构师 · 状态快照**
+- ▶ 模块状态：M1-M6 全部 `todo`，0/6 完成
+- ▶ 风险：HIGH×2（竞态、接线破坏）、MEDIUM×3
+- ▶ 阻塞点：CP1 待人类批准；差距 D 修复方式待确认
+- ▶ 决策摘要：DD-1~DD-6 **全部已定**（补完/强制血缘/两态冲突/接线/渐进溯源/不引 DATS）
+- ▶ 索引：
+  - 上游调研 → `docs/research/2026-10-agent-collaboration-landscape.md`
+  - 核验映射 → `docs/research/2026-10-agent-collab-baseline-review.md`
+  - 本裁决 → `docs/research/2026-10-08-ADR-collab-core-ruling.md`
+  - 存量代码 → `dongjiagoushi:local-agent/collab/`
+
+**goal_meters**：北极星 = 多 agent 并发不互踩、版本可对齐、写时拦冲突，真实任务跑通。
+current **0.45** / goal_total 1.0 → distance **0.55**（本 ADR 只完成裁决，未推进代码，delta 0）
+
+---
+
+## 9. 一句话
+
+**外面是真的，我们也不是空的——差距 C 要修正为「写路径绕开中介」，还多出一处 HIGH 竞态。**
+方向定死：**补完 + 接线，不重建；接线前先修竞态。** 等 CP1 人类批准后开工。

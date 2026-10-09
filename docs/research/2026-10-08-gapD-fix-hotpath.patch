@@ -1,0 +1,144 @@
+diff --git a/local-agent/data/migrate.py b/local-agent/data/migrate.py
+index d1f5ff5..ef8fe8b 100644
+--- a/local-agent/data/migrate.py
++++ b/local-agent/data/migrate.py
+@@ -128,10 +128,34 @@ def migrate_m2_conflict_to_negative():
+     return {"migration": M2, "status": "applied" if moved else "skip", "moved": moved}
+ 
+ 
++def _applied_versions():
++    """已应用迁移版本集合（**一次只读查询**；标记表不存在返回空集）。
++
++    供 `_run_migrations()` 快路径用。`migrate()` 在远程后端入口即 skip，
++    故这里只需捕 sqlite 的 OperationalError（表未建 = 尚未迁移）。
++    """
++    import sqlite3
++    try:
++        return {r["version"] for r in db.query("SELECT version FROM schema_migrations")}
++    except sqlite3.OperationalError:
++        return set()
++
++
+ def _run_migrations():
+     """实际迁移流程（调用方已持重入守卫）。"""
+-    # 缺表先建：空库直接跑 `data-cli migrate` 不再崩，也不会留下
+-    # 「已记 M1 applied 但 versions 不存在」的半写标记。
++    # 只读快路径：迁移已全部应用（健康库的常态）→ 立即返回，
++    # 不建表探测、不跑 DDL、**不开事务**。`init_schema()` 是读热路径的必经点
++    # （gid / sentinel / dispatcher×5 / webui×2 / dev_team），而 sqlite 最外层
++    # `BEGIN IMMEDIATE` 会取写锁——一次纯读也去抢写锁，被并发写事务阻塞到
++    # busy_timeout，读路径被写锁串行化甚至抛 `database is locked`。
++    # 判据用标记而非建表探测：`_mark` 与迁移步骤同事务，标记在即表在。
++    applied = _applied_versions()
++    if M1 in applied and M2 in applied:
++        return {"backend": db.backend(),
++                "results": [{"migration": M1, "status": "already"},
++                            {"migration": M2, "status": "already"}]}
++    # 慢路径：缺表先建——空库直接跑 `data-cli migrate` 不再崩，
++    # 也不会留下「已记 M1 applied 但 versions 不存在」的半写标记。
+     if not _table_exists("versions"):
+         from . import schema
+         schema.init_schema()   # 内层 migrate() 由重入守卫挡掉
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index 6b8f355..cef11a3 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -20,9 +20,7 @@ tables = schema.init_schema()
+ print("  已建表:", tables)
+ for t in ["agents", "messages", "tasks", "progress", "archives", "stats"]:
+     assert t in tables, f"缺表 {t}"
+-assert os.path.exists(os.environ["DB_PATH"]) or os.path.exists(
+-    os.path.join("data", "runtime.db")
+-) or True
++assert os.path.exists(os.environ["DB_PATH"]), f"库文件未创建: {os.environ['DB_PATH']}"
+ print("  ✅ 数据库(sqlite) + 6 张表 建表通过")
+ EOF
+ 
+@@ -152,8 +150,7 @@ c = sqlite3.connect(p)
+ tables = {x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+ assert "versions" in tables, "空库 migrate 后 versions 仍未建"
+ assert "schema_migrations" in tables
+-# 真断言：换表迁移的残表不得留存，核心表必须都在（此前 `or True` 恒真，锁不住任何东西）
+-assert "versions_old_mig" not in tables, f"迁移残表未清理: {sorted(tables)}"
++# 真断言：核心表必须都在（此前 `or True` 恒真，锁不住任何东西）
+ assert {"versions", "schema_migrations"} <= tables, sorted(tables)
+ c.close()
+ print("  ✅ 空库 migrate：不崩、versions 已建、无半写标记")
+@@ -186,6 +183,11 @@ c.commit(); c.close()
+ # dispatcher 入口只调 schema.init_schema()，不调 admin.init()
+ schema.init_schema()
+ assert ("entity_loc", "branch", "vno") in migrate._unique_cols("versions"), "旧库约束未升级"
++# 换表迁移的残表不得留存（此路径才真的跑 ALTER+RENAME；空库路径恒 skip，断言放那儿是假绿）
++c = sqlite3.connect(p2)
++left = {x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
++assert "versions_old_mig" not in left, f"迁移残表未清理: {sorted(left)}"
++c.close()
+ r = engine.update_entity_with_base(loc, {"v": 2}, 1, principal="agent_a")
+ assert r["status"] == "ok", r
+ assert len(engine.conflicts()["version_conflicts"]) == 1
+@@ -198,4 +200,65 @@ assert all(x["status"] in ("already", "skip") for x in second), second
+ print("  ✅ 迁移幂等可重放:", [x["status"] for x in second])
+ EOF
+ 
++echo "===== [data] 9. 健康库快路径 · 长写事务下 init_schema() 不阻塞（信号灯） ====="
++$PY - <<'EOF'
++import os, sqlite3, threading, time
++from data import db, schema
++
++# 健康库（迁移已应用）上，init_schema() 必须走只读快路径：
++# 不建表探测、不跑 DDL、不开 BEGIN IMMEDIATE。否则一次纯读也会抢写锁，
++# 被并发长写事务阻塞到 busy_timeout，读热路径（gid/sentinel/dispatcher/webui）被写锁串行化。
++schema.init_schema()          # 建库 + 迁移，进入健康态
++
++HOLD = 2.0                    # 另一连接持写锁 2s（< busy_timeout=5000ms，避免误判为超时）
++started = threading.Event()
++def hold_write_lock():
++    c = sqlite3.connect(os.environ["DB_PATH"], timeout=30, isolation_level=None,
++                        check_same_thread=False)
++    c.execute("PRAGMA journal_mode=WAL")
++    c.execute("BEGIN IMMEDIATE")        # 取写锁
++    c.execute("INSERT INTO agents (agent_id, role, status, spec, created_at, updated_at)"
++              " VALUES ('lock_holder','x','active','{}','t','t')")
++    started.set()
++    time.sleep(HOLD)
++    c.execute("COMMIT")
++    c.close()
++
++t = threading.Thread(target=hold_write_lock)
++t.start()
++assert started.wait(5), "写锁持有者未就绪"
++time.sleep(0.1)
++
++t0 = time.time()
++try:
++    schema.init_schema()
++    elapsed = time.time() - t0
++    err = None
++except Exception as e:
++    elapsed = time.time() - t0
++    err = f"{type(e).__name__}: {e}"
++t.join()
++
++assert err is None, f"健康库 init_schema() 不应抛错，却抛了 {err}"
++# 快路径：不碰写锁 → 耗时应近 0；慢路径会阻塞到写锁释放（≈HOLD）
++assert elapsed < 0.5, (
++    f"健康库 init_schema() 被写锁阻塞 {elapsed:.2f}s（阈值 0.5s）——"
++    f"快路径缺失，读热路径被写锁串行化"
++)
++print(f"  ✅ 健康库快路径：长写事务({HOLD}s)下 init_schema() 耗时 {elapsed*1000:.1f}ms（<500ms）")
++
++# 快路径不得影响慢路径：新库（未迁移）仍必须完成迁移
++import tempfile, importlib
++os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "fresh.db")
++importlib.reload(db)
++importlib.reload(schema)
++from data import migrate
++importlib.reload(migrate)
++importlib.reload(schema)
++schema.init_schema()
++assert ("entity_loc", "branch", "vno") in migrate._unique_cols("versions"), "新库迁移未执行"
++assert migrate._applied(migrate.M1) and migrate._applied(migrate.M2), "新库迁移标记未落"
++print("  ✅ 快路径不误伤慢路径：新库仍完成 M1+M2 迁移")
++EOF
++
+ echo "===== 全部 data 层测试通过 ====="

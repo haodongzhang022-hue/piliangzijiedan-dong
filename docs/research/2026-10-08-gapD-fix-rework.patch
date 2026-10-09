@@ -1,0 +1,339 @@
+diff --git a/local-agent/data/admin.py b/local-agent/data/admin.py
+index 55b16b0..db12c37 100644
+--- a/local-agent/data/admin.py
++++ b/local-agent/data/admin.py
+@@ -29,8 +29,9 @@ def init():
+ 
+     迁移是幂等的：新库为空时整体 skip；旧库则补齐 versions 唯一键与冲突编号。
+     """
++    # init_schema() 内部已跑迁移；此处只取结果用于汇报，不重复执行
+     tables = schema.init_schema()
+-    migration = migrate.migrate()
++    migration = migrate.last_result()
+     repo.upsert_agent(
+         agent_id="data_admin",
+         role="架构·数据管理员",
+diff --git a/local-agent/data/db.py b/local-agent/data/db.py
+index beba029..9588c4d 100644
+--- a/local-agent/data/db.py
++++ b/local-agent/data/db.py
+@@ -152,16 +152,34 @@ def transaction():
+ 
+ 
+ class _SQLite_Tx:
+-    """sqlite 事务上下文（延迟提交/回滚）。"""
++    """sqlite 事务上下文（延迟提交/回滚）。
++
++    `tx_depth` 是事务嵌套计数：只有最外层（depth 归零）才真正 commit/rollback。
++    **commit()/rollback() 与 __exit__ 共用同一条收尾路径**——否则非 `with`
++    用法（`tx = db.transaction(); tx.commit()`）会把 depth 永久留在 1，
++    之后 `db.execute` 不再自动提交、`BEGIN IMMEDIATE` 不再取写锁，
++    事务静默失去原子性（正是 M1 要消灭的「假原子性」）。
++    """
+ 
+     def __init__(self, conn):
+         self._conn = conn
++        self._closed = False
+ 
+     def commit(self):
+-        self._conn.commit()
++        self._finish("commit")
+ 
+     def rollback(self):
+-        self._conn.rollback()
++        self._finish("rollback")
++
++    def _finish(self, action):
++        """收尾：depth 递减；最外层才落 commit/rollback。幂等，重复调用无副作用。"""
++        if self._closed:
++            return
++        self._closed = True
++        depth = max(0, getattr(_thread_local, "tx_depth", 1) - 1)
++        _thread_local.tx_depth = depth
++        if depth == 0:
++            getattr(self._conn, action)()
+ 
+     def execute(self, sql, params=()):
+         return self._conn.execute(sql, params)
+@@ -170,8 +188,11 @@ class _SQLite_Tx:
+         return self
+ 
+     def __exit__(self, exc_type, exc, tb):
+-        depth = getattr(_thread_local, "tx_depth", 1) - 1
+-        _thread_local.tx_depth = max(0, depth)
++        if self._closed:
++            return False
++        depth = max(0, getattr(_thread_local, "tx_depth", 1) - 1)
++        _thread_local.tx_depth = depth
++        self._closed = True
+         if depth > 0:
+             return False  # 内层不提交，交给最外层
+         if exc_type is None:
+diff --git a/local-agent/data/migrate.py b/local-agent/data/migrate.py
+index 6d04f4f..d1f5ff5 100644
+--- a/local-agent/data/migrate.py
++++ b/local-agent/data/migrate.py
+@@ -14,6 +14,8 @@
+ 
+ 设计：**幂等 + 可重放**——重复执行不产生副作用；用 `schema_migrations` 记录已应用版本。
+ """
++import threading
++
+ from . import db
+ 
+ SCHEMA_MIGRATIONS_DDL = """
+@@ -26,6 +28,16 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
+ M1 = "2026-10-08-01_versions_unique_branch"
+ M2 = "2026-10-08-02_conflict_vno_to_negative"
+ 
++# 重入守卫：`migrate()` 缺表时会调 `schema.init_schema()`，而后者末尾又会调回
++# `migrate()`（迁移已下沉到 init_schema）。靠本标记挡掉内层重入，避免无限递归。
++_state = threading.local()
++_LAST = {}
++
++
++def last_result():
++    """本进程最近一次迁移结果（供 admin.init 汇报，不重复执行迁移）。"""
++    return dict(_LAST) if _LAST else None
++
+ 
+ def _applied(version):
+     row = db.query_one("SELECT version FROM schema_migrations WHERE version=?", (version,))
+@@ -39,18 +51,32 @@ def _mark(version):
+     )
+ 
+ 
+-def _versions_sql():
+-    row = db.query_one(
+-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='versions'")
+-    return (row or {}).get("sql") or ""
++def _table_exists(name):
++    """表是否存在（走 schema 统一口径，避免各处重复探测）。"""
++    from . import schema
++    return schema.table_exists(name)
++
++
++def _unique_cols(table):
++    """按 PRAGMA 取该表的全部唯一索引列组合（sqlite）。
++
++    不靠 DDL 字符串匹配：把约束写成 `UNIQUE(entity_loc,\n branch, vno)` 之类的
++    换行/多空格写法，字符串匹配会误判成「需迁移」，对已正确的库做无谓重建。
++    """
++    out = []
++    for ix in db.query("PRAGMA index_list(%s)" % table):
++        if not ix["unique"]:
++            continue
++        cols = tuple(r["name"] for r in db.query("PRAGMA index_info(%s)" % ix["name"]))
++        out.append(cols)
++    return out
+ 
+ 
+ def needs_m1():
+-    """唯一键是否还缺 branch 维度。"""
+-    sql = _versions_sql()
+-    if not sql:
++    """唯一键是否还缺 branch 维度（缺则需迁移；无 versions 表则无需迁移）。"""
++    if not _table_exists("versions"):
+         return False
+-    return "UNIQUE(entity_loc, branch, vno)" not in sql.replace("\n", " ").replace("  ", " ")
++    return ("entity_loc", "branch", "vno") not in _unique_cols("versions")
+ 
+ 
+ def migrate_m1_unique_branch():
+@@ -102,20 +128,41 @@ def migrate_m2_conflict_to_negative():
+     return {"migration": M2, "status": "applied" if moved else "skip", "moved": moved}
+ 
+ 
++def _run_migrations():
++    """实际迁移流程（调用方已持重入守卫）。"""
++    # 缺表先建：空库直接跑 `data-cli migrate` 不再崩，也不会留下
++    # 「已记 M1 applied 但 versions 不存在」的半写标记。
++    if not _table_exists("versions"):
++        from . import schema
++        schema.init_schema()   # 内层 migrate() 由重入守卫挡掉
++    db.execute(SCHEMA_MIGRATIONS_DDL)
++    results = []
++    # 迁移步骤与 `_mark` 必须在同一事务：否则中途失败会留下「已标记但未生效」。
++    with db.transaction():
++        if not _applied(M1):
++            results.append(migrate_m1_unique_branch())
++            _mark(M1)
++        else:
++            results.append({"migration": M1, "status": "already"})
++        if not _applied(M2):
++            results.append(migrate_m2_conflict_to_negative())
++            _mark(M2)
++        else:
++            results.append({"migration": M2, "status": "already"})
++    return {"backend": db.backend(), "results": results}
++
++
+ def migrate():
+     """执行全部迁移（幂等，可重复调用）。"""
+     if db.is_remote():
+         return {"backend": db.backend(), "status": "skipped-remote"}
+-    db.execute(SCHEMA_MIGRATIONS_DDL)
+-    results = []
+-    if not _applied(M1):
+-        results.append(migrate_m1_unique_branch())
+-        _mark(M1)
+-    else:
+-        results.append({"migration": M1, "status": "already"})
+-    if not _applied(M2):
+-        results.append(migrate_m2_conflict_to_negative())
+-        _mark(M2)
+-    else:
+-        results.append({"migration": M2, "status": "already"})
+-    return {"backend": db.backend(), "results": results}
++    if getattr(_state, "active", False):
++        return {"backend": db.backend(), "status": "reentrant-skip"}
++    _state.active = True
++    try:
++        result = _run_migrations()
++    finally:
++        _state.active = False
++    _LAST.clear()
++    _LAST.update(result)
++    return result
+diff --git a/local-agent/data/schema.py b/local-agent/data/schema.py
+index ee3dbce..4f506ed 100644
+--- a/local-agent/data/schema.py
++++ b/local-agent/data/schema.py
+@@ -575,9 +575,18 @@ SCHEMA_DDL = [
+ 
+ 
+ def init_schema():
+-    """初始化全部数据表（幂等，可重复调用）。"""
++    """初始化全部数据表（幂等，可重复调用）。
++
++    建表后**自动跑迁移**：迁移下沉到本函数，全仓 11 处入口（dispatcher×5 /
++    gid / sentinel / dev_team / admin）只要走 `init_schema()` 就都会升级既有库，
++    不再依赖各自记得先调 `admin.init()`——否则旧库经 dispatcher 等入口写入
++    仍会撞旧唯一键（差距 H 未修）。
++    """
+     for ddl in SCHEMA_DDL:
+         db.execute(ddl)
++    # 延迟导入：migrate 依赖 schema（建表/探测），模块级互相 import 会成环
++    from . import migrate
++    migrate.migrate()
+     return list_tables()
+ 
+ 
+diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
+index 1a23de9..48d86b0 100755
+--- a/local-agent/tests/test_collab.sh
++++ b/local-agent/tests/test_collab.sh
+@@ -123,4 +123,42 @@ assert engine.read_memory("ctx1", "shared", principal="agent_b")["kind"] == "dec
+ print("  ✅ 需求/skill/记忆 一等实体 通过")
+ EOF
+ 
++echo "===== [collab] 7. 事务底座 · tx_depth 归零（非 with 用法不漏计数） ====="
++$PY - <<'EOF'
++from data import admin, db
++from collab import engine
++admin.init()
++loc = engine.register_entity("task", "g1", "t_tx", {"v": 0}, owner="agent_a")
++engine.grant("agent_a", "agent", "loc://task.g1/*", "rw")
++
++# 非 with 用法：commit()/rollback() 必须把 tx_depth 收回到 0
++# 否则 depth 永久留 1 → db.execute 不再自动提交、BEGIN IMMEDIATE 不再取锁，
++# 事务静默失去原子性（「假原子性」）。
++tx = db.transaction(); tx.commit()
++assert getattr(db._thread_local, "tx_depth", 0) == 0, db._thread_local.tx_depth
++tx = db.transaction(); tx.rollback()
++assert getattr(db._thread_local, "tx_depth", 0) == 0, db._thread_local.tx_depth
++
++# 泄漏过一次后，with 事务抛错必须能回滚（脏数据不落库）
++try:
++    with db.transaction():
++        db.execute("INSERT INTO entities (etype,namespace,entity_id,loc,payload,"
++                   "created_at,updated_at) VALUES ('t','n','dirty','loc://t.n/dirty',"
++                   "'{}','x','x')")
++        raise RuntimeError("boom")
++except RuntimeError:
++    pass
++assert db.query("SELECT loc FROM entities WHERE loc='loc://t.n/dirty'") == [], "回滚失效"
++
++# 嵌套事务仍只由最外层提交
++with db.transaction():
++    with db.transaction():
++        db.execute("INSERT INTO entities (etype,namespace,entity_id,loc,payload,"
++                   "created_at,updated_at) VALUES ('t','n','nested','loc://t.n/nested',"
++                   "'{}','x','x')")
++assert db.query("SELECT loc FROM entities WHERE loc='loc://t.n/nested'"), "嵌套提交失效"
++assert getattr(db._thread_local, "tx_depth", 0) == 0
++print("  ✅ 事务底座 tx_depth 归零 + 回滚/嵌套提交 通过")
++EOF
++
+ echo "===== [collab] 全部通过 ✅ ====="
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index 5de5e05..1a6d01b 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -136,4 +136,66 @@ EOF
+ rm -f "${DB_PATH}"*
+ 
+ echo ""
++echo "===== [data] 8. 迁移 · 空库可跑 + 幂等 + 旧库经 dispatcher 入口可写 ====="
++$PY - <<'EOF'
++import os, sqlite3, subprocess, sys, tempfile
++from data import admin, db, schema, migrate
++
++# (1) 空库直接跑 migrate 不崩、不留半写标记
++p = os.path.join(tempfile.mkdtemp(), "empty.db")
++env = dict(os.environ, DB_PATH=p, PYTHONPATH=".")
++r = subprocess.run([sys.executable, "-m", "data.cli", "migrate"],
++                   capture_output=True, text=True, env=env)
++assert r.returncode == 0, r.stderr[-400:]
++assert '"skip"' in r.stdout, r.stdout
++c = sqlite3.connect(p)
++tables = {x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
++assert "versions" in tables, "空库 migrate 后 versions 仍未建"
++assert "schema_migrations" in tables
++# 真断言：换表迁移的残表不得留存，核心表必须都在（此前 `or True` 恒真，锁不住任何东西）
++assert "versions_old_mig" not in tables, f"迁移残表未清理: {sorted(tables)}"
++assert {"versions", "schema_migrations"} <= tables, sorted(tables)
++c.close()
++print("  ✅ 空库 migrate：不崩、versions 已建、无半写标记")
++
++# (2) 旧库（旧约束 + 冲突占正数 vno）→ 走 schema.init_schema()（dispatcher 同路径）
++p2 = os.path.join(tempfile.mkdtemp(), "legacy.db")
++os.environ["DB_PATH"] = p2
++import importlib
++importlib.reload(db)
++from collab import engine, store
++admin.init()
++loc = engine.register_entity("task", "h", "h", {"v": 0}, owner="agent_a")
++engine.grant("agent_a", "agent", "loc://task.h/*", "rw")
++c = sqlite3.connect(p2)
++c.executescript("""
++DROP TABLE IF EXISTS schema_migrations;
++DROP TABLE versions;
++CREATE TABLE versions (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    entity_loc TEXT NOT NULL, vno INTEGER NOT NULL, payload TEXT DEFAULT '{}',
++    author TEXT DEFAULT '', branch TEXT DEFAULT 'main', parent_vno INTEGER DEFAULT 0,
++    status TEXT DEFAULT 'open', created_at TEXT,
++    UNIQUE(entity_loc, vno)
++);
++INSERT INTO versions (entity_loc, vno, payload, status) VALUES
++ ('loc://task.h/h', 1, '{"v":1}', 'open'),
++ ('loc://task.h/h', 2, '{"c":1}', 'conflict');
++""")
++c.commit(); c.close()
++# dispatcher 入口只调 schema.init_schema()，不调 admin.init()
++schema.init_schema()
++assert ("entity_loc", "branch", "vno") in migrate._unique_cols("versions"), "旧库约束未升级"
++r = engine.update_entity_with_base(loc, {"v": 2}, 1, principal="agent_a")
++assert r["status"] == "ok", r
++assert len(engine.conflicts()["version_conflicts"]) == 1
++print("  ✅ 旧库经 schema.init_schema()（dispatcher 路径）约束已升级、主线可写、冲突不丢")
++
++# (3) 迁移与 _mark 同事务 + 幂等重放
++first = migrate.migrate()["results"]
++second = migrate.migrate()["results"]
++assert all(x["status"] in ("already", "skip") for x in second), second
++print("  ✅ 迁移幂等可重放:", [x["status"] for x in second])
++EOF
++
+ echo "===== 全部 data 层测试通过 ====="

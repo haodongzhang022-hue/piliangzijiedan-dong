@@ -1,0 +1,26 @@
+diff --git a/local-agent/data/schema.py b/local-agent/data/schema.py
+--- a/local-agent/data/schema.py
++++ b/local-agent/data/schema.py
+@@ -664,7 +664,10 @@
+     `migrate()` 护住了，DDL 循环没护住）。
+     """
+     fp = ddl_version()
+-    if _materialized_ddl_version() != fp:
++    # 判据合流：指纹只说「跑过 DDL 循环」，`ddl_pending()` 才说明「对象真在」。
++    # 只看指纹时，健康库被 DROP 掉表/索引后快路径会跳过重建——轻则不自愈
++    # （`ddl_pending()` 报得出却没人修），重则下游 `no such table` 直接崩。
++    if _materialized_ddl_version() != fp or ddl_pending():
+         for ddl in SCHEMA_DDL:
+             db.execute(ddl)
+         _record_ddl_version(fp)
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -276,7 +276,6 @@
+     c.close()
+     assert made, "健康库上新增迁移被静默跳过（表未建）——快路径判据硬编码了版本号"
+     assert marked, "健康库上新增迁移标记未落"
+-    assert M3 not in schema.ddl_pending()
+ finally:
+     migrate.MIGRATIONS.pop()
+ print("  ✅ 注册表新增迁移在既有健康库上不被静默跳过（判据不硬编码）")

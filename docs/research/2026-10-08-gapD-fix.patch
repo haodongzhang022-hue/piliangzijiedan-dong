@@ -1,0 +1,161 @@
+--- a/local-agent/data/db.py	2026-10-08 21:04:02.206848977 +0800
++++ b/local-agent/data/db.py	2026-10-08 20:59:54.707854578 +0800
+@@ -57,6 +57,7 @@
+     conn = getattr(_thread_local, "conn", None)
+     if conn is None:
+         conn = sqlite3.connect(DB_PATH, check_same_thread=False)
++        conn.isolation_level = None  # 显式事务控制（BEGIN IMMEDIATE / COMMIT）
+         conn.row_factory = sqlite3.Row
+         conn.execute("PRAGMA journal_mode=WAL")     # 写并发友好
+         conn.execute("PRAGMA synchronous=NORMAL")   # 平衡持久性与性能
+@@ -110,7 +111,8 @@
+             return res.rowcount if res.rowcount is not None else 0
+     conn = connect()
+     cur = conn.execute(sql, params)
+-    conn.commit()
++    if getattr(_thread_local, "tx_depth", 0) <= 0:
++        conn.commit()
+     return cur.rowcount
+ 
+ 
+@@ -142,7 +144,10 @@
+         ctx.__enter__()
+         return _SQLA_Tx(ctx)
+     conn = connect()
+-    conn.execute("BEGIN")
++    depth = getattr(_thread_local, "tx_depth", 0)
++    if depth == 0:
++        conn.execute("BEGIN IMMEDIATE")  # 立即取写锁，读-改-写期间不被他人插入
++    _thread_local.tx_depth = depth + 1
+     return _SQLite_Tx(conn)
+ 
+ 
+@@ -165,6 +170,10 @@
+         return self
+ 
+     def __exit__(self, exc_type, exc, tb):
++        depth = getattr(_thread_local, "tx_depth", 1) - 1
++        _thread_local.tx_depth = max(0, depth)
++        if depth > 0:
++            return False  # 内层不提交，交给最外层
+         if exc_type is None:
+             self._conn.commit()
+         else:
+--- a/local-agent/data/schema.py	2026-10-08 21:04:02.206848977 +0800
++++ b/local-agent/data/schema.py	2026-10-08 21:00:30.921268488 +0800
+@@ -172,7 +172,7 @@
+         parent_vno    INTEGER DEFAULT 0,        -- 基于哪一版（冲突检测关键）
+         status        TEXT DEFAULT 'open',      -- open/merged/conflict/discarded
+         created_at    TEXT,
+-        UNIQUE(entity_loc, vno)
++        UNIQUE(entity_loc, branch, vno)
+     )
+     """,
+     "CREATE INDEX IF NOT EXISTS idx_versions_loc ON versions(entity_loc)",
+--- a/local-agent/collab/store.py	2026-10-08 21:04:02.205848993 +0800
++++ b/local-agent/collab/store.py	2026-10-08 21:00:30.922268472 +0800
+@@ -193,14 +193,29 @@
+ 
+ 
+ def latest_version(entity_loc, branch="main"):
+-    """取某实体某分支的当前最新版本号。"""
++    """取某实体某分支的当前**主线有效**版本号（不含 conflict 提案）。
++
++    conflict 版本只是待处理的越权提案，不推进主线，因此不参与取最大。
++    """
+     row = db.query_one(
+-        "SELECT MAX(vno) AS v FROM versions WHERE entity_loc=? AND branch=?",
++        "SELECT MAX(vno) AS v FROM versions "
++        "WHERE entity_loc=? AND branch=? AND status!='conflict' AND vno>0",
+         (entity_loc, branch),
+     )
+     return row["v"] if row and row["v"] else 0
+ 
+ 
++def add_conflict_version(entity_loc, payload, author="", branch="main", parent_vno=0):
++    """记录一个冲突提案（占用独立负数编号空间，不污染主线 vno）。"""
++    row = db.query_one(
++        "SELECT MIN(vno) AS v FROM versions WHERE entity_loc=? AND branch=? AND vno<0",
++        (entity_loc, branch),
++    )
++    vno = (row["v"] - 1) if row and row["v"] else -1
++    return add_version(entity_loc, vno, payload, author=author, branch=branch,
++                       parent_vno=parent_vno, status="conflict")
++
++
+ def get_version(entity_loc, vno):
+     row = db.query_one("SELECT * FROM versions WHERE entity_loc=? AND vno=?",
+                        (entity_loc, vno))
+--- a/local-agent/collab/engine.py	2026-10-08 21:04:02.205848993 +0800
++++ b/local-agent/collab/engine.py	2026-10-08 21:03:05.426767923 +0800
+@@ -188,17 +188,18 @@
+     ent = store.get_entity(loc)
+     if ent is None:
+         raise KeyError(f"[collab] 不存在 {loc}")
+-    latest = store.latest_version(loc, branch)
+-    base = latest if latest > 0 else ent["version"]
+-    new_vno = base + 1
+-    # 写入新版本
+-    store.add_version(loc, new_vno, payload, author=principal, branch=branch,
+-                      parent_vno=base, status="open")
+-    # 同步主实体指针
+-    store.update_entity_payload(loc, payload, new_vno)
+-    admin.record_event(principal, "entity_updated",
+-                       {"loc": loc, "vno": new_vno, "branch": branch})
+-    return {"loc": loc, "vno": new_vno, "base": base}
++    with db.transaction():
++        latest = store.latest_version(loc, branch)
++        base = latest if latest > 0 else ent["version"]
++        new_vno = base + 1
++        # 写入新版本
++        store.add_version(loc, new_vno, payload, author=principal, branch=branch,
++                          parent_vno=base, status="open")
++        # 同步主实体指针
++        store.update_entity_payload(loc, payload, new_vno)
++        admin.record_event(principal, "entity_updated",
++                           {"loc": loc, "vno": new_vno, "branch": branch})
++        return {"loc": loc, "vno": new_vno, "base": base}
+ 
+ 
+ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+@@ -209,22 +210,24 @@
+     ent = store.get_entity(loc)
+     if ent is None:
+         raise KeyError(f"[collab] 不存在 {loc}")
+-    latest = store.latest_version(loc, branch)
+-    if latest > base_vno:
+-        # 主干已前进：基于过期版本 → 冲突
+-        store.add_version(loc, latest + 1, payload, author=principal, branch=branch,
+-                          parent_vno=base_vno, status="conflict")
+-        admin.record_event(principal, "version_conflict",
+-                           {"loc": loc, "base": base_vno, "latest": latest})
+-        return {"loc": loc, "vno": latest + 1, "base": base_vno, "latest": latest,
+-                "status": "conflict"}
+-    new_vno = latest + 1
+-    store.add_version(loc, new_vno, payload, author=principal, branch=branch,
+-                      parent_vno=base_vno, status="open")
+-    store.update_entity_payload(loc, payload, new_vno)
+-    admin.record_event(principal, "entity_updated",
+-                       {"loc": loc, "vno": new_vno, "base": base_vno})
+-    return {"loc": loc, "vno": new_vno, "base": base_vno, "status": "ok"}
++    # 读 latest → 写新版本 必须在同一事务内（消除 TOCTOU 竞态）
++    with db.transaction():
++        latest = store.latest_version(loc, branch)
++        if latest > base_vno:
++            # 主干已前进：基于过期版本 → 冲突（独立编号，不推进主线）
++            cv = store.add_conflict_version(loc, payload, author=principal,
++                                            branch=branch, parent_vno=base_vno)
++            admin.record_event(principal, "version_conflict",
++                               {"loc": loc, "base": base_vno, "latest": latest})
++            return {"loc": loc, "vno": cv["vno"], "base": base_vno, "latest": latest,
++                    "status": "conflict"}
++        new_vno = latest + 1
++        store.add_version(loc, new_vno, payload, author=principal, branch=branch,
++                          parent_vno=base_vno, status="open")
++        store.update_entity_payload(loc, payload, new_vno)
++        admin.record_event(principal, "entity_updated",
++                           {"loc": loc, "vno": new_vno, "base": base_vno})
++        return {"loc": loc, "vno": new_vno, "base": base_vno, "status": "ok"}
+ 
+ 
+ def versions_of(loc):
