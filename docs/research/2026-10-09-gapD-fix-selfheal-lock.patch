@@ -1,0 +1,57 @@
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index 855a382..fd7c194 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -346,4 +346,52 @@ print(f"  ✅ DDL 循环快路径：长写事务({HOLD}s)下耗时 {elapsed*1000
+ schema.SCHEMA_DDL[:] = _orig
+ EOF
+ 
++echo "===== [data] 11. DDL 快路径必须自愈 · 对象级判据合流（信号灯） ====="
++$PY - <<'EOF'
++import os, sqlite3, tempfile, importlib, time
++from data import db, schema
++
++# 健康库：指纹在、对象齐 → 走快路径
++os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "heal.db")
++importlib.reload(db); importlib.reload(schema)
++schema.init_schema()
++assert schema.ddl_pending() == [], f"健康库仍有未物化 DDL: {schema.ddl_pending()[:5]}"
++print("  ✅ 健康库 ddl_pending() 为空（走快路径）")
++
++# 对象级探测必须能看见「被删掉的对象」——判据只看指纹时这里就已失明
++c = sqlite3.connect(os.environ["DB_PATH"])
++c.execute("DROP INDEX IF EXISTS idx_versions_branch")
++c.commit(); c.close()
++assert "idx_versions_branch" in schema.ddl_pending(), (
++    "对象级探测失效：DROP 索引后 ddl_pending() 未报"
++)
++print("  ✅ DROP 索引后 ddl_pending() 报出（对象级探测没瞎）")
++
++# 索引缺失必须自愈（判据只看指纹时 → 静默跳过，此断言转红）
++schema.init_schema()
++assert "idx_versions_branch" not in schema.ddl_pending(), (
++    "健康库对象缺失时 init_schema() 不自愈（索引未重建）——判据只看指纹"
++)
++print("  ✅ DROP 索引后 init_schema() 自愈（对象级判据生效）")
++
++# 表缺失不得崩，且必须重建（判据只看指纹时 → 静默不建，下游 no such table）
++c = sqlite3.connect(os.environ["DB_PATH"])
++c.execute("DROP TABLE IF EXISTS versions")
++c.commit(); c.close()
++try:
++    tabs = schema.init_schema()
++except Exception as e:
++    raise AssertionError(f"健康库表缺失时 init_schema() 抛错（应自愈）: {type(e).__name__}: {e}")
++assert "versions" in tabs, f"DROP 表后 init_schema() 未重建 versions: {tabs}"
++print("  ✅ DROP 表后 init_schema() 自愈且不抛错")
++
++# 对象级探测不得拖慢快路径（🔴1 的对照）
++t0 = time.time()
++for _ in range(20):
++    schema.init_schema()
++avg = (time.time() - t0) / 20
++assert avg < 0.05, f"对象级探测拖慢快路径：健康库 init_schema() 平均 {avg*1000:.1f}ms（阈值 50ms）"
++print(f"  ✅ 对象级探测未拖慢快路径：健康库 init_schema() 平均 {avg*1000:.2f}ms")
++EOF
++
+ echo "===== 全部 data 层测试通过 ====="
