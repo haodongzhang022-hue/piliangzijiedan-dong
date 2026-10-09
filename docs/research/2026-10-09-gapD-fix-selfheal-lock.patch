@@ -1,5 +1,5 @@
 diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
-index 855a382..fd7c194 100755
+index 855a382..0000000 100755
 --- a/local-agent/tests/test_data_layer.sh
 +++ b/local-agent/tests/test_data_layer.sh
 @@ -346,4 +346,52 @@ print(f"  ✅ DDL 循环快路径：长写事务({HOLD}s)下耗时 {elapsed*1000
