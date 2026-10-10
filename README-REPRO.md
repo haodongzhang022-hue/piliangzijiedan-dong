@@ -1,6 +1,6 @@
 # 差距 D 复现环境说明（README-REPRO）
 
-> 本 PR 的交付物是 **8 篇报告 + 6 段 patch + 12 个复现脚本**，全部针对上游仓库
+> 本 PR 的交付物是 **10 篇报告 + 7 段 patch + 12 个复现脚本**，全部针对上游仓库
 > `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树。**本仓库不含 `local-agent/`**，
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
@@ -24,7 +24,7 @@ pg 分支脚本另需 `pip install sqlalchemy`。
 
 ---
 
-## 2. 五段 patch 的 apply 顺序（在 `dongjiagoushi/` 内）
+## 2. 七段 patch 的 apply 顺序（在 `dongjiagoushi/` 内）
 
 ```bash
 cd dongjiagoushi
@@ -32,7 +32,9 @@ git apply ../piliang/docs/research/2026-10-08-gapD-fix.patch            # P1 写
 git apply ../piliang/docs/research/2026-10-08-gapD-fix-addendum.patch   # P2 冲突独立编号 + 迁移
 git apply ../piliang/docs/research/2026-10-08-gapD-fix-rework.patch     # P3 事务收尾 + 迁移下沉
 git apply ../piliang/docs/research/2026-10-08-gapD-fix-hotpath.patch    # P4 读热路径快路径
-git apply ../piliang/docs/research/2026-10-08-gapD-fix-registry-ddl.patch  # P5 迁移注册表 + DDL 指纹快路径（本轮返工）
+git apply ../piliang/docs/research/2026-10-08-gapD-fix-registry-ddl.patch  # P5 迁移注册表 + DDL 指纹快路径
+git apply ../piliang/docs/research/2026-10-09-gapD-fix-ddl-selfheal.patch      # P6 判据合流（对象级自愈）
+git apply ../piliang/docs/research/2026-10-09-gapD-fix-selfheal-lock.patch     # P7 自愈回归锁（第 11 组信号灯）（本轮）
 ```
 
 实测行数（`git apply --numstat`，以 patch 为准）：
@@ -44,6 +46,8 @@ git apply ../piliang/docs/research/2026-10-08-gapD-fix-registry-ddl.patch  # P5 
 | P3 `gapD-fix-rework` | `data/admin.py` `data/db.py` `data/migrate.py` `data/schema.py` `tests/test_collab.sh` `tests/test_data_layer.sh` | +206 / −28 |
 | P4 `gapD-fix-hotpath` | `data/migrate.py` `tests/test_data_layer.sh` | +94 / −7 |
 | P5 `gapD-fix-registry-ddl` | `data/migrate.py` `data/schema.py` `tests/test_data_layer.sh` | +197 / −18 |
+| P6 `gapD-fix-ddl-selfheal` | `data/schema.py` `tests/test_data_layer.sh` | +4 / −2 |
+| P7 `gapD-fix-selfheal-lock` | `tests/test_data_layer.sh` | +48 / −0 |
 
 ---
 
