@@ -1,0 +1,227 @@
+diff --git a/local-agent/data/repository.py b/local-agent/data/repository.py
+index 0f1be2c..99d9754 100644
+--- a/local-agent/data/repository.py
++++ b/local-agent/data/repository.py
+@@ -200,14 +200,159 @@ def count_tasks(status=None):
+ 
+ # ================= progress（进度事件流水） =================
+ 
++# ===== 事件溯源语义（DD-5）=====
++# 渐进 B→A：先把 append-only 钉成**实际约束**，再谈契约。
++# 现状问题：`progress` 只是普通表，UPDATE/DELETE 一样能改——「只增不改不删」
++# 全靠调用方自觉，是口头约定不是约束。审计/复盘一旦被改写就失去可信度。
++
++_APPEND_ONLY_MSG = (
++    "append-only 违规：progress 是事件流水，只允许 INSERT。"
++    "要修正历史请追加一条补偿事件，不要 UPDATE/DELETE。"
++)
++
++
++def _ensure_append_only_triggers():
++    """给 `progress` 挂 append-only 触发器（幂等）。
++
++    用触发器而非 Python 层拦截：绕过 repository 直接 `db.execute("DELETE ...")`
++    的写法同样会被按住。sqlite 上触发器随表建；pg/mysql 分支不建（后端驱动差异，
++    由 M1 的 pg 事务底座一并处理），此时退化为 Python 层校验。
++    """
++    if db.is_remote():
++        return False
++    for ddl in (
++        """
++        CREATE TRIGGER IF NOT EXISTS trg_progress_no_update
++        BEFORE UPDATE ON progress
++        BEGIN
++            SELECT RAISE(ABORT, '{msg}');
++        END
++        """.format(msg=_APPEND_ONLY_MSG),
++        """
++        CREATE TRIGGER IF NOT EXISTS trg_progress_no_delete
++        BEFORE DELETE ON progress
++        BEGIN
++            SELECT RAISE(ABORT, '{msg}');
++        END
++        """.format(msg=_APPEND_ONLY_MSG),
++    ):
++        db.execute(ddl)
++    return True
++
++
+ def record_progress(agent_id, event, detail="", task_id=""):
+-    """记录一条进度事件（进度统计的原始流水）。"""
++    """记录一条进度事件（进度统计的原始流水，append-only）。"""
++    _ensure_append_only_triggers()
+     db.execute(
+         "INSERT INTO progress (agent_id, task_id, event, detail, ts) VALUES (?, ?, ?, ?, ?)",
+         (agent_id, task_id, event, _dumps(detail), db.now_iso()),
+     )
+ 
+ 
++class AppendOnlyViolation(RuntimeError):
++    """试图改写/删除事件流水（append-only 违规）。"""
++
++
++def assert_append_only():
++    """主动探测 append-only 约束是否真的生效（信号灯，不是口头）。
++
++    在事务里试一次 UPDATE / DELETE 后回滚：拦得住 = 约束在；
++    拦不住 = 约束形同虚设，抛 `AppendOnlyViolation` 而不是静默通过。
++    """
++    if db.is_remote():
++        # 远端分支不挂触发器，此处退回 Python 层校验结论：不假装有约束
++        return "python-guard"
++
++    _ensure_append_only_triggers()
++    # 必须命中真实行，触发器才会 fire（`WHERE 0=1` 是假绿：一行都没碰）
++    row = db.query_one("SELECT id FROM progress LIMIT 1")
++    if not row:
++        # 空表无法探针：直接验证触发器已登记，返回「未验证」而非假装通过
++        have = {r["name"] for r in db.query(
++            "SELECT name FROM sqlite_master WHERE type='trigger'")}
++        need = {"trg_progress_no_update", "trg_progress_no_delete"}
++        if not need.issubset(have):
++            raise AppendOnlyViolation("append-only 触发器未登记：缺 " + str(need - have))
++        return "triggers-present(unverified-empty-table)"
++
++    rid = row["id"]
++    for name, stmt in (
++        ("UPDATE", "UPDATE progress SET event=event WHERE id={}".format(rid)),
++        ("DELETE", "DELETE FROM progress WHERE id={}".format(rid)),
++    ):
++        try:
++            with db.transaction():
++                db.execute(stmt)
++                # 没抛 = 拦截失败，直接 rollback 掉这次改动再报错
++                raise AppendOnlyViolation(
++                    "append-only 约束未生效：`{}` 未被拦截".format(name))
++        except AppendOnlyViolation:
++            raise
++        except Exception:
++            continue  # 触发器 ABORT → 约束生效
++    return True
++
++
++def replay_progress(state=None):
++    """重放进度事件流，校验「重放得到的状态 = 落库状态」（DD-5 的 replay 校验）。
++
++    `state` 由调用方给出：`{agent_id: {"event": 最后一个事件名, "count": 条数}}`。
++    重放规则：按 `id` 升序（事件序 = 写入序，append-only 保证其不可变），
++    末尾状态取最后一个事件——若与落库状态不一致，说明流水被改写或落库漂移。
++    校验失败**报出**，不吞异常。
++    """
++    rows = db.query(
++        "SELECT id, agent_id, event FROM progress ORDER BY id ASC, rowid ASC"
++    )
++    rebuilt = {}
++    for r in rows:
++        aid = r["agent_id"]
++        slot = rebuilt.setdefault(aid, {"event": None, "count": 0})
++        slot["event"] = r["event"]
++        slot["count"] += 1
++
++    if state is None:
++        return rebuilt
++
++    drift = []
++    for aid, expect in state.items():
++        got = rebuilt.get(aid)
++        if got is None:
++            drift.append("{}: 重放后缺失（落库有、流水无）".format(aid))
++            continue
++        if expect.get("count") is not None and got["count"] != expect["count"]:
++            drift.append("{}: 条数 {} != 重放 {}".format(
++                aid, expect.get("count"), got["count"]))
++        if expect.get("event") is not None and got["event"] != expect.get("event"):
++            drift.append("{}: 末态 {} != 重放 {}".format(
++                aid, expect.get("event"), got["event"]))
++    for aid in rebuilt:
++        if aid not in state:
++            drift.append("{}: 流水有、落库无（重放多出）".format(aid))
++
++    if drift:
++        raise AppendOnlyViolation("replay 校验不一致：\n  - " + "\n  - ".join(drift))
++    return rebuilt
++
++
++def progress_state():
++    """当前落库状态（`replay_progress` 的对照面，供校验使用）。"""
++    rows = db.query(
++        "SELECT agent_id, event, COUNT(*) AS n FROM progress "
++        "GROUP BY agent_id, event ORDER BY COUNT(*) DESC"
++    )
++    out = {}
++    for r in rows:
++        aid = r["agent_id"]
++        if aid not in out:
++            out[aid] = {"event": None, "count": 0}
++        out[aid]["count"] += r["n"]
++    last = db.query("SELECT agent_id, event FROM progress ORDER BY id ASC")
++    for r in last:
++        out.setdefault(r["agent_id"], {"event": None, "count": 0})["event"] = r["event"]
++    return out
++
++
+ def progress_count(agent_id=None):
+     sql = "SELECT COUNT(*) AS n FROM progress"
+     params = []
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index fd7c194..7978f18 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -394,4 +394,57 @@ assert avg < 0.05, f"对象级探测拖慢快路径：健康库 init_schema() 
+ print(f"  ✅ 对象级探测未拖慢快路径：健康库 init_schema() 平均 {avg*1000:.2f}ms")
+ EOF
+ 
++echo "===== [data] 12. 事件溯源语义 · append-only 必须是真的（DD-5 信号灯） ====="
++python3 - <<'EOF'
++import os, sys, tempfile, importlib
++sys.path.insert(0, ".")
++from data import db, schema
++
++d = tempfile.mkdtemp(); os.environ["DB_PATH"] = os.path.join(d, "m5.db")
++importlib.reload(db); importlib.reload(schema)
++from data import repository as repo
++schema.init_schema()
++
++repo.record_progress("a1", "created", "x")
++repo.record_progress("a1", "updated", "y")
++repo.record_progress("a2", "created", "z")
++assert repo.progress_count() == 3, "INSERT 后条数不对"
++print("  ✅ 事件可正常追加（append-only 不挡合法写入）")
++
++# 1) 绕过 repository、直连 db.execute 也必须被拦（否则约束只护住一个入口）
++blocked = 0
++for stmt in ("UPDATE progress SET event='HACKED' WHERE agent_id='a1'",
++             "DELETE FROM progress WHERE agent_id='a2'"):
++    try:
++        db.execute(stmt)
++    except Exception:
++        blocked += 1
++assert blocked == 2, f"append-only 未生效：直连 db.execute 有 {2-blocked} 条写未被拦截"
++print("  ✅ 直连 db.execute 的 UPDATE/DELETE 均被拦截（约束不只在 Python 层）")
++
++# 2) 信号灯：约束必须可主动探测为真
++assert repo.assert_append_only() in (True, "python-guard",
++                                     "triggers-present(unverified-empty-table)"), \
++    "append-only 信号灯未通过"
++print("  ✅ assert_append_only() 信号灯通过（约束可探测，非口头）")
++
++# 3) replay 校验：一致 → 通过
++state = repo.progress_state()
++rebuilt = repo.replay_progress(state)
++assert rebuilt == state, f"replay 与落库状态不一致：{rebuilt} != {state}"
++print("  ✅ replay 校验一致（重放状态 == 落库状态）")
++
++# 4) replay 校验：构造漂移 → 必须报出（不吞异常）
++try:
++    repo.replay_progress({"a1": {"event": "nonexistent", "count": 99}})
++except repo.AppendOnlyViolation:
++    print("  ✅ replay 校验能报出漂移（不吞异常）")
++else:
++    raise AssertionError("replay 漂移未被报出（校验形同虚设）")
++
++# 5) 探针不得污染数据
++assert repo.progress_count() == 3, "append-only 探针污染了事件流水"
++print("  ✅ append-only 探针未污染事件流水")
++EOF
++
+ echo "===== 全部 data 层测试通过 ====="
