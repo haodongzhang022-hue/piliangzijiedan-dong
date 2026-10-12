@@ -150,12 +150,14 @@ current **0.45** / goal_total 1.0 → distance **0.55**（本 ADR 只完成裁�
 | **CP1-a** | sqlite 写路径事务化（D/E/F/G/H） | ✅ **放行** | M1（#7）· 见 `2026-10-11-CP1-split-and-M1-cp1a-verification.md` |
 | **CP1-b** | pg 事务底座（发现 I） | 🔜 **独立立项** | #14 |
 
-**CP1-a 放行凭据**（本机实跑）：7 段 patch apply 7/7 clean · 双套件 RC=0 ·
+**CP1-a 放行凭据**（本机实跑）：7 段 patch apply 7/7 clean（+773/−103）· 双套件 RC=0 ·
 12 支脚本 11 PASS · 变异三发 RED · M1 验收 5/5 达标。
 
-> 口径：数字从 `README-REPRO.md` 第 4 节矩阵抄，与本 ADR 同批的验证报告
-> `2026-10-11-CP1-split-and-M1-cp1a-verification.md` 逐项一致（12 支 = 11 PASS +
-> `pg_tx_path` fail-loud）。
+> 口径：数字**唯一源 = `README-REPRO.md` 第 4 节矩阵**，本 ADR 与本批次报告
+> 一律引用它，不另起口径；要改先改矩阵。
+> 复核凭据见 `2026-10-13-CP1a-closeout-verification.md`（12 支 = 11 PASS +
+> `pg_tx_path` fail-loud；该脚本 `rc=2` = 环境缺 `sqlalchemy` 早退、`rc=1` = 缺陷本体，
+> 两层是同一件事，不是打架）。
 
 **下一段**：按依赖顺序触发 M2（#8）→ M3（#9）→ M4（#10）→ M6（#12）；
 CP1-b（#14）与 M5（#11）可并行。
