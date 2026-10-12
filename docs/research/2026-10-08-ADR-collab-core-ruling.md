@@ -81,11 +81,11 @@
 
 | 模块 | 输入 | 输出 | 依赖 | 风险 | 状态 |
 |---|---|---|---|---|---|
-| M1 写路径事务化（差距 D） | `collab/store.py` | 原子化 `update_entity_with_base` | `db.transaction()` | LOW | `todo` |
-| M2 写路径接线（差距 C） | `orchestrator` 写路径 | 写入走 `checkout→update→merge` | M1 | HIGH | `todo` |
+| M1 写路径事务化（差距 D） | `collab/store.py` | 原子化 `update_entity_with_base` | `db.transaction()` | LOW | `done`（CP1-a 放行） |
+| M2 写路径接线（差距 C） | `orchestrator` 写路径 | 写入走 `checkout→update→merge` | M1 | HIGH | `done`（#8 · patch 交上游） |
 | M3 血缘字段（差距 B） | `store` schema | plan/提交带 `derived_from` | M2 | MEDIUM | `todo` |
 | M4 decision conflict（差距 A） | `collab/engine.py` | 阻断/重规划两态 | M3 | MEDIUM | `todo` |
-| M5 事件溯源语义（DD-5） | `data/repository.py` | append-only + replay 校验 | — | LOW | `todo` |
+| M5 事件溯源语义（DD-5） | `data/repository.py` | append-only + replay 校验 | — | LOW | `done`（#11 · 已合入 main） |
 | M6 回归测试 | `tests/test_collab.sh` | 并发写入不产生重复 vno | M1-M4 | HIGH | `todo` |
 
 **分工**：总师定方向与边界（本 ADR）→ 总师助理落地改框架 → 总师把关每个 CP。
@@ -161,3 +161,26 @@ current **0.45** / goal_total 1.0 → distance **0.55**（本 ADR 只完成裁�
 
 **下一段**：按依赖顺序触发 M2（#8）→ M3（#9）→ M4（#10）→ M6（#12）；
 CP1-b（#14）与 M5（#11）可并行。
+
+---
+
+## 11. M2 交付记录（2026-10-13 补记）
+
+M2（写路径接线 · 差距 C / DD-4）已落地为 patch，**在 P1..P7 基线上 apply clean**。
+
+| 项 | 结果 |
+|---|---|
+| 净增量 | **+537 / −18**（6 文件） |
+| 改道入口 | `collab/engine.py: submit_entity_write()`（checkout→update→commit→merge） |
+| 受理闸门 | `conflict_gate()` / `pending_conflicts()`；新增 `conflict_gates` 表 |
+| 静默吞异常清零 | `collab/peer.py` 4 处裸 `except: pass` → `_degraded()` 留痕 |
+| 回归 | `test_collab.sh`（8 组）/ `test_data_layer.sh`（11 组）**双 RC=0** |
+| 变异测试 | **7 发全 RED**（判据/闸门/权限/静默吞异常各有锁） |
+
+**顺带修掉 M1 遗留缺陷**：`update_entity_with_base` 判据 `latest > base_vno`
+漏掉「基线**领先**主线」→ **静默覆盖**主线。已改 `!=`（三处判据同源：
+`_current_baseline` / `_baseline_mismatch` / `merge_commit`），并钉成回归锁。
+
+> 凭据全文 → `docs/research/2026-10-13-M2-write-path-routing.md`
+> patch → `docs/research/2026-10-13-M2-write-path-routing.patch`
+> 口径：数字**唯一源 = `README-REPRO.md` 第 4 节**。

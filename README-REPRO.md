@@ -1,6 +1,6 @@
 # 差距 D 复现环境说明（README-REPRO）
 
-> 本 PR 的交付物是 **12 篇报告 + 8 段 patch + 12 个复现脚本**，全部针对上游仓库
+> 交付物：**报告 + 9 段 patch（P1..P7 差距 D 修法 · M5 · M2 写路径接线）+ 12 个复现脚本**，全部针对上游仓库
 > `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树。**本仓库不含 `local-agent/`**，
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
@@ -24,7 +24,7 @@ pg 分支脚本另需 `pip install sqlalchemy`。
 
 ---
 
-## 2. 七段 patch 的 apply 顺序（在 `dongjiagoushi/` 内）
+## 2. patch 的 apply 顺序（在 `dongjiagoushi/` 内）
 
 ```bash
 cd dongjiagoushi
@@ -35,11 +35,13 @@ git apply ../piliang/docs/research/2026-10-08-gapD-fix-hotpath.patch    # P4 读
 git apply ../piliang/docs/research/2026-10-08-gapD-fix-registry-ddl.patch  # P5 迁移注册表 + DDL 指纹快路径
 git apply ../piliang/docs/research/2026-10-09-gapD-fix-ddl-selfheal.patch      # P6 判据合流（对象级自愈）
 git apply ../piliang/docs/research/2026-10-09-gapD-fix-selfheal-lock.patch     # P7 自愈回归锁（第 11 组信号灯）
-git apply ../piliang/docs/research/2026-10-11-M5-event-sourcing.patch           # M5 事件溯源语义（第 12 组信号灯）（本轮）
+git apply ../piliang/docs/research/2026-10-11-M5-event-sourcing.patch           # M5 事件溯源语义（第 12 组信号灯）
+git apply ../piliang/docs/research/2026-10-13-M2-write-path-routing.patch       # M2 写路径接线（DD-4 · 改道 + 冲突闸门）
 ```
 
 > 注：P1..P7 是**差距 D（M1）**的交付物；`M5` 是**独立旁链**（`data/repository.py`，
-> 与主链无代码耦合），在 P1..P7 基线上 apply。M1-M6 主链尚未放行（等 CP1）。
+> 与主链无代码耦合）；**M2 是主链接线**（`collab/` + `orchestrator.py`）。
+> 三者基线都是 **P1..P7**，`M2` 需**最后** apply。
 
 实测行数（`git apply --numstat`，以 patch 为准）：
 
@@ -52,6 +54,7 @@ git apply ../piliang/docs/research/2026-10-11-M5-event-sourcing.patch           
 | P5 `gapD-fix-registry-ddl` | `data/migrate.py` `data/schema.py` `tests/test_data_layer.sh` | +197 / −18 |
 | P6 `gapD-fix-ddl-selfheal` | `data/schema.py` `tests/test_data_layer.sh` | +4 / −2 |
 | P7 `gapD-fix-selfheal-lock` | `tests/test_data_layer.sh` | +48 / −0 |
+| **M2** `M2-write-path-routing` | `collab/engine.py` `collab/store.py` `collab/peer.py` `data/schema.py` `orchestrator.py` `tests/test_collab.sh` | **+537 / −18** |
 | M5 `2026-10-11-M5-event-sourcing` | `data/repository.py` `tests/test_data_layer.sh` | +199 / −1 |
 
 ---
@@ -117,10 +120,15 @@ done
 ## 5. 测试套件（在 `dongjiagoushi/local-agent/` 内）
 
 ```bash
-PYTHONPATH=. bash tests/test_collab.sh        # 含第 7 组 tx_depth 归零
-PYTHONPATH=. bash tests/test_data_layer.sh    # 含第 8 组迁移 / 第 9 组迁移快路径 / 第 10 组 DDL 快路径
+PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth 归零 / 第 8 组写路径接线（M2）
+PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移 / 第 9 组迁移快路径 / 第 10 组 DDL 快路径 / 第 11 组 DDL 自愈
 ```
 
 - 第 9 组是 🔴1 的回归锁：去掉 `migrate.py` 的只读快路径 → **RED**；
   把快路径判据改回硬编码 `M1/M2` → 新增的「注册表迁移不被静默跳过」断言 **RED**。
 - 第 10 组是 DDL 循环的回归锁：去掉 `schema.py` 的 DDL 指纹快路径 → **RED**。
+- 第 11 组是 DDL 自愈的回归锁：判据退回只看指纹 / `ddl_pending()` 变瞎 → **RED**。
+- **第 8 组（M2）是写路径接线的回归锁**，9 条断言覆盖：改道有调用痕迹、
+  同 base 并发不静默覆盖、**基线领先主线也判冲突**、冲突进闸门不落主线、
+  `accept` 过 base 校验（过期 → stale）、越权写被拒、`peer.py` 无裸 `except: pass`。
+  对应 7 发变异（判据 `!=` / 基线口径 / 闸门 / 权限 / 降级留痕）**全部 RED**。
