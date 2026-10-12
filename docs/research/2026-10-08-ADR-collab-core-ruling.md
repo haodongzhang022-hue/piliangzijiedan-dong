@@ -153,5 +153,9 @@ current **0.45** / goal_total 1.0 → distance **0.55**（本 ADR 只完成裁�
 **CP1-a 放行凭据**（本机实跑）：7 段 patch apply 7/7 clean · 双套件 RC=0 ·
 12 支脚本 11 PASS · 变异三发 RED · M1 验收 5/5 达标。
 
+> 口径：数字从 `README-REPRO.md` 第 4 节矩阵抄，与本 ADR 同批的验证报告
+> `2026-10-11-CP1-split-and-M1-cp1a-verification.md` 逐项一致（12 支 = 11 PASS +
+> `pg_tx_path` fail-loud）。
+
 **下一段**：按依赖顺序触发 M2（#8）→ M3（#9）→ M4（#10）→ M6（#12）；
 CP1-b（#14）与 M5（#11）可并行。
