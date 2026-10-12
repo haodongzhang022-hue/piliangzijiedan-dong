@@ -7,6 +7,8 @@
 > 计数口径：**12 支复现脚本 = 11 PASS + 1 支 `pg_tx_path` fail-loud（rc=2）**；
 > 数字统一从 `README-REPRO.md` 第 4 节矩阵抄，不在本报告里另起口径
 > 结论：**CP1-a 证据充分，M1 可放行**；CP1-b（pg 事务底座）独立立项
+> ⚠️ **续篇**：本报告的部分数字在评审后被独立复核订正（脚本数、`pg_tx_path` 双 rc、
+> `conflict` 计数），**以 `2026-10-13-CP1a-closeout-verification.md` 为准**。
 
 ---
 

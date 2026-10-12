@@ -1,6 +1,6 @@
 # 差距 D 复现环境说明（README-REPRO）
 
-> 本 PR 的交付物是 **11 篇报告 + 8 段 patch + 12 个复现脚本**，全部针对上游仓库
+> 本 PR 的交付物是 **12 篇报告 + 8 段 patch + 12 个复现脚本**，全部针对上游仓库
 > `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树。**本仓库不含 `local-agent/`**，
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
@@ -13,7 +13,7 @@
 # 上游目标仓库（patch 的落点）
 git clone https://cnb.cool/dongdongxiaozu/dongjiagoushi.git
 cd dongjiagoushi
-git checkout e087f5f          # 全部 patch 的基线 commit（P1..P5 依次 apply）
+git checkout e087f5f          # 全部 patch 的基线 commit（P1..P7 依次 apply）
 
 # 本仓库的交付物（报告 / patch / 脚本）
 git clone https://cnb.cool/dongdongxiaozu/piliangzijiedan-dong.git piliang
@@ -83,7 +83,10 @@ done
 
 ---
 
-## 4. 脚本 × 修前/修后 矩阵（本机 python3.11.17 / sqlite 3.46.1 实跑）
+> **口径唯一源**：本节矩阵是全部报告/ADR 的数字来源。报告里不再另起口径，
+> 要改先改本节。**12 支 = 11 PASS + 1 支 `pg_tx_path` fail-loud。**
+
+## 4. 脚本 × 修前/修后 矩阵（本机 python3.11 / sqlite ≥ 3.35 实跑）
 
 | 脚本 | 基线 `e087f5f` | P1+P2+P3 | P1..P5（本 PR） |
 |---|---|---|---|
@@ -100,8 +103,11 @@ done
 | `repro_gapD_ddl_pending.py`（新🔴） | N/A（无 ddl_pending） | FAIL | **PASS**（0.000s） |
 | `repro_gapD_pg_tx_path.py` | FAIL | FAIL | **FAIL（预期 · 已知未修）** |
 
-> `pg_tx_path` 是 **fail-loud**：pg 分支事务底座缺陷（发现 I）归 M1 / ADR-0013 跟踪项，
-> 本 PR 未修，脚本故意保持 FAIL 并 exit 1——不让「pg 可用」的假象静默通过。
+> `pg_tx_path` 是 **fail-loud**：pg 分支事务底座缺陷（发现 I，旧报告里记作发现 J——
+> 同一件事两个别名）归 M1 / ADR-0013 跟踪项，本 PR 未修，脚本故意保持 FAIL——不让
+> 「pg 可用」的假象静默通过。**两个 rc 都是「预期失败」**：`rc=2` = 缺 `sqlalchemy`
+> 时的环境早退（脚本 L20-26）；`rc=1` = 装了依赖后跑出的缺陷本体（属性错误 ×3）。
+> 新增报告 `2026-10-13-CP1a-closeout-verification.md` 两种都实跑过。
 
 ---
 
