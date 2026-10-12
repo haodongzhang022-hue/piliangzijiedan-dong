@@ -4,7 +4,7 @@
 > 角色：CodeBuddy（管理/驱动方）
 > 方法：**不采信自述，全部本机实跑**（上游 `dongjiagoushi@e087f5f` 真仓库）
 > 前置：`python3.11` + `sqlite3 ≥ 3.35`（同 `README-REPRO.md`）；
-> 计数口径：**12 支复现脚本 = 11 PASS + 1 支 `pg_tx_path` fail-loud（rc=2）**；
+> 计数口径：**12 支复现脚本 = 11 PASS + 1 支 `pg_tx_path` fail-loud（双 rc：缺依赖 rc=2 早退 / 缺陷本体 rc=1）**；
 > 数字统一从 `README-REPRO.md` 第 4 节矩阵抄，不在本报告里另起口径
 > 结论：**CP1-a 证据充分，M1 可放行**；CP1-b（pg 事务底座）独立立项
 > ⚠️ **续篇**：本报告的部分数字在评审后被独立复核订正（脚本数、`pg_tx_path` 双 rc、

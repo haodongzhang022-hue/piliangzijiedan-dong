@@ -85,23 +85,26 @@ done
 
 > **口径唯一源**：本节矩阵是全部报告/ADR 的数字来源。报告里不再另起口径，
 > 要改先改本节。**12 支 = 11 PASS + 1 支 `pg_tx_path` fail-loud。**
+> 列口径：`P1..P5` 是三段返工后的中间态（历史列，保留），
+> **`P1..P7` 才是本 PR 的结论列**——两列对本批 12 支结论相同，差异只在
+> `hotpath_lock` / `ddl_pending` 的初值（它们分别随 P4 / P5 转 PASS）。
 
 ## 4. 脚本 × 修前/修后 矩阵（本机 python3.11 / sqlite ≥ 3.35 实跑）
 
-| 脚本 | 基线 `e087f5f` | P1+P2+P3 | P1..P5（本 PR） |
-|---|---|---|---|
-| `repro_gapD_hotpath_lock.py`（🔴1） | N/A（无 migrate） | **FAIL**（1.93s 阻塞） | **PASS**（0.001s） |
-| `repro_gapD_stress.py` | FAIL | PASS | PASS |
-| `repro_gapD_race.py` | FAIL | PASS | PASS |
-| `repro_gapD_toctou.py` | FAIL | PASS | PASS |
-| `repro_gapD_conflict_pollution.py` | FAIL | PASS | PASS |
-| `repro_gapD_conflicts_blind.py` | FAIL | PASS | PASS |
-| `repro_gapD_branch.py` | FAIL | PASS | PASS |
-| `repro_gapD_tx_base.py` | FAIL | PASS | PASS |
-| `repro_gapD_update_entity.py` | FAIL | PASS | PASS |
-| `repro_gapD_legacy_conflict.py` | FAIL（无 migrate） | PASS | PASS |
-| `repro_gapD_ddl_pending.py`（新🔴） | N/A（无 ddl_pending） | FAIL | **PASS**（0.000s） |
-| `repro_gapD_pg_tx_path.py` | FAIL | FAIL | **FAIL（预期 · 已知未修）** |
+| 脚本 | 基线 `e087f5f` | P1+P2+P3 | P1..P5 | P1..P7（本 PR） |
+|---|---|---|---|---|
+| `repro_gapD_hotpath_lock.py`（🔴1） | N/A（无 migrate） | **FAIL**（1.93s 阻塞） | **PASS**（0.001s） | **PASS**（0.001s） |
+| `repro_gapD_stress.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_race.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_toctou.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_conflict_pollution.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_conflicts_blind.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_branch.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_tx_base.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_update_entity.py` | FAIL | PASS | PASS | PASS |
+| `repro_gapD_legacy_conflict.py` | FAIL（无 migrate） | PASS | PASS | PASS |
+| `repro_gapD_ddl_pending.py`（新🔴） | N/A（无 ddl_pending） | FAIL | **PASS**（0.000s） | **PASS**（0.000s） |
+| `repro_gapD_pg_tx_path.py` | FAIL | FAIL | **FAIL（预期 · 已知未修）** | **FAIL（预期 · 已知未修）** |
 
 > `pg_tx_path` 是 **fail-loud**：pg 分支事务底座缺陷（发现 I，旧报告里记作发现 J——
 > 同一件事两个别名）归 M1 / ADR-0013 跟踪项，本 PR 未修，脚本故意保持 FAIL——不让
