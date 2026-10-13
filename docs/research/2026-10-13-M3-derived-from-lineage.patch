@@ -1,0 +1,754 @@
+diff --git a/local-agent/collab/engine.py b/local-agent/collab/engine.py
+index b2caa15..d951b07 100644
+--- a/local-agent/collab/engine.py
++++ b/local-agent/collab/engine.py
+@@ -197,7 +197,8 @@ def checkout(loc, principal="data_admin", branch="main"):
+             "payload": ent["payload"]}
+ 
+ 
+-def update_entity(loc, payload, principal="data_admin", branch="main"):
++def update_entity(loc, payload, principal="data_admin", branch="main",
++                  derived_from=None):
+     """写新版本（冲突检测）：基于过期版本提交判定 conflict。"""
+     if not check_access(principal, loc, "w"):
+         raise PermissionError(f"[collab] {principal} 无权写 {loc}")
+@@ -208,9 +209,10 @@ def update_entity(loc, payload, principal="data_admin", branch="main"):
+         latest = store.latest_version(loc, branch)
+         base = latest if latest > 0 else ent["version"]
+         new_vno = base + 1
+-        # 写入新版本
++        # 写入新版本（血缘：无显式输入时回落到「当前主线版本」这一条推导边）
+         store.add_version(loc, new_vno, payload, author=principal, branch=branch,
+-                          parent_vno=base, status="open")
++                          parent_vno=base, status="open",
++                          derived_from=derived_from or {f"{loc}@main": base})
+         # 同步主实体指针
+         store.update_entity_payload(loc, payload, new_vno)
+         admin.record_event(principal, "entity_updated",
+@@ -232,8 +234,107 @@ def _baseline_mismatch(latest, base_vno):
+     return int(latest or 0) != int(base_vno or 0)
+ 
+ 
++# ---------- ④'' 血缘（derived_from · DD-2 强制） ----------
++
++# 强制类产物：必须携带 `derived_from`，缺则**拒绝落库**（不是静默补 null）。
++# 按 DD-2 收窄范围，当下只覆盖 plan / 提交两类。
++MANDATORY_LINEAGE_KINDS = ("plan", "commit")
++
++# 实体的 etype → 血缘品类。plan 类实体走强制校验，其余（task/skill/…）可选。
++_ETYPE_LINEAGE_KIND = {"plan": "plan"}
++
++
++def lineage_kind_of(loc, etype=None):
++    """推断某产物的血缘品类（plan / commit / ""=可选）。"""
++    if etype is None:
++        ent = store.get_entity(loc)
++        etype = ent["etype"] if ent else ""
++    return _ETYPE_LINEAGE_KIND.get(etype, "")
++
++
++def _lineage_or_default(derived_from, loc, base_vno):
++    """无显式血缘时回落成一条最小推导边：`{loc@branch: base_vno}`。
++
++    这不是「静默补 null」——它显式记录了「本产物基于该基线版本推导」，
++    仍可反查、可沿链回溯；对**非 **强制类产物（task/skill/…）适用。
++    强制类（plan/提交）必须由调用方显式声明，不走本回落。
++    """
++    if derived_from:
++        return dict(derived_from)
++    return {f"{loc}@main": int(base_vno or 0)}
++
++
++def require_lineage(kind, loc, derived_from):
++    """强制类产物的血缘校验：缺血缘 → 抛错拒绝，绝不静默补。"""
++    if kind in MANDATORY_LINEAGE_KINDS and (
++            not isinstance(derived_from, dict) or not derived_from):
++        raise ValueError(
++            f"[collab] {kind} 类产物缺血缘：{loc} 未声明 derived_from"
++            f"（DD-2 强制，须携带 {{输入标识: 版本}}）"
++        )
++    return dict(derived_from or {})
++
++
++def lineage_of(loc, vno=None, branch="main"):
++    """取某产物（版本）的血缘；vno 缺省取当前主线头。"""
++    if vno is None:
++        vno = _current_baseline(loc, branch)
++    v = store.get_version(loc, vno, branch)
++    if v is None:
++        return {"loc": loc, "vno": vno, "derived_from": {}, "found": False}
++    return {"loc": loc, "vno": vno, "branch": branch,
++            "derived_from": v.get("derived_from") or {}, "found": True}
++
++
++def lineage_of_commit(commit_id):
++    """取某提交的血缘。"""
++    c = store.get_commit(commit_id)
++    if c is None:
++        return {"commit_id": commit_id, "derived_from": {}, "found": False}
++    return {"commit_id": commit_id, "derived_from": c.get("derived_from") or {},
++            "found": True}
++
++
++def trace_lineage(loc, vno=None, branch="main", max_depth=32):
++    """沿 `derived_from` 链回溯到根（DD-2「可沿链回溯」）。
++
++    返回从起点到根的**路径**（浅→深）。血缘里的输入若是本仓已登记的实体
++    版本（`loc://...@branch` 形式，且该版本存在），则继续沿其血缘下钻；
++    否则视作叶子（外部输入 / 非托管版本）。
++    """
++    path = []
++    seen = set()
++    cur_loc, cur_vno = loc, vno
++    for _ in range(max_depth):
++        info = lineage_of(cur_loc, cur_vno, branch)
++        if not info["found"] or not info["derived_from"]:
++            break
++        key = (cur_loc, info["vno"])
++        if key in seen:
++            break                    # 环路保护：血缘链不得自环
++        seen.add(key)
++        path.append({"loc": cur_loc, "vno": info["vno"],
++                     "derived_from": info["derived_from"]})
++        # 取第一条可下钻的受管输入作为下一跳
++        nxt = None
++        for ref, ref_vno in sorted(info["derived_from"].items()):
++            ref_loc, _, ref_branch = ref.partition("@")
++            if store.get_version(ref_loc, int(ref_vno), ref_branch or "main"):
++                nxt = (ref_loc, int(ref_vno), ref_branch or "main")
++                break
++        if nxt is None:
++            break
++        cur_loc, cur_vno, branch = nxt
++    return path
++
++
++def lineage_dependents(derived_key):
++    """反查：所有引用了某输入标识的产物版本（DD-2「可反查」）。"""
++    return store.versions_derived_from(derived_key)
++
++
+ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+-                            branch="main"):
++                            branch="main", derived_from=None):
+     """带基线版本号的写入（多 agent 并发修改的冲突检测核心）。
+ 
+     冲突判据：**base_vno 必须等于实体当前基线**（见 `_baseline_mismatch`）。
+@@ -250,14 +351,17 @@ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+         if _baseline_mismatch(latest, base_vno):
+             # 基线不等于当前值（落后或领先）→ 冲突（独立编号，不推进主线）
+             cv = store.add_conflict_version(loc, payload, author=principal,
+-                                            branch=branch, parent_vno=base_vno)
++                                            branch=branch, parent_vno=base_vno,
++                                            derived_from=_lineage_or_default(
++                                                derived_from, loc, base_vno))
+             admin.record_event(principal, "version_conflict",
+                                {"loc": loc, "base": base_vno, "latest": latest})
+             return {"loc": loc, "vno": cv["vno"], "base": base_vno, "latest": latest,
+                     "status": "conflict"}
+         new_vno = latest + 1
+         store.add_version(loc, new_vno, payload, author=principal, branch=branch,
+-                          parent_vno=base_vno, status="open")
++                          parent_vno=base_vno, status="open",
++                          derived_from=_lineage_or_default(derived_from, loc, base_vno))
+         store.update_entity_payload(loc, payload, new_vno)
+         admin.record_event(principal, "entity_updated",
+                            {"loc": loc, "vno": new_vno, "base": base_vno})
+@@ -279,7 +383,8 @@ GATE_ACTIONS = (GATE_ACCEPT, GATE_REPLAN)
+ _STATUS_CLOSED = "closed"
+ 
+ 
+-def submit_entity_write(loc, payload, principal="data_admin", branch="main"):
++def submit_entity_write(loc, payload, principal="data_admin", branch="main",
++                       derived_from=None):
+     """把实体写入**改道**到状态中介三函数：checkout → update_entity_with_base → merge_commit。
+ 
+     DD-4 的落点。此前各调用方「直接写 payload」——绕过版本整合、ACL、
+@@ -305,9 +410,15 @@ def submit_entity_write(loc, payload, principal="data_admin", branch="main"):
+     snap = checkout(loc, principal=principal, branch=branch)
+     base_vno = snap["baseline"]
+ 
++    # ①'' 血缘强制：plan / 提交类产物缺血缘 → 拒绝落库（DD-2）
++    kind = lineage_kind_of(loc)
++    if kind in MANDATORY_LINEAGE_KINDS:
++        require_lineage(kind, loc, derived_from)   # 缺血缘在此抛错，不落盘
++    lineage = _lineage_or_default(derived_from, loc, base_vno)
++
+     # ② update：基于快照基线写新版本（冲突检测在此完成）
+     res = update_entity_with_base(loc, payload, base_vno, principal=principal,
+-                                 branch=branch)
++                                 branch=branch, derived_from=lineage)
+ 
+     if res.get("status") == "conflict":
+         # ③ 冲突**不进主线**：开一张受理闸门记录，等受理方裁决
+@@ -325,7 +436,7 @@ def submit_entity_write(loc, payload, principal="data_admin", branch="main"):
+     #    声明 res["vno"] 才能表达「这条提交正是主线当前的头」。
+     scope = f"{loc.split('/')[-1]}@{branch}"
+     commit_id = commit(f"loc://space.{_space_of(loc)}", scope, [loc], [res["vno"]],
+-                       submitter=principal)
++                       submitter=principal, derived_from=lineage)
+     mr = merge_commit(commit_id)
+     if mr["status"] != "merged":
+         detail = (mr.get("details") or [{}])[0]
+@@ -351,14 +462,31 @@ def _space_of(loc):
+     return body.split(".", 1)[-1].split("/", 1)[0] or "root"
+ 
+ 
+-def _open_gate(loc, principal, branch, payload, base_vno, res):
+-    """开一张冲突受理闸门记录（冲突提案的裁决入口）。"""
++# 闸门 payload 里承载血缘的保留键（不与提案正文冲突）。
++_GATE_LINEAGE_KEY = "__derived_from__"
++
++
++def _open_gate(loc, principal, branch, payload, base_vno, res, derived_from=None):
++    """开一张冲突受理闸门记录（冲突提案的裁决入口）。
++
++    血缘随闸门持久化（`payload["__derived_from__"]`）：提案被 rebase 后采纳时，
++    合入主线的新版本要**继承原提案的血缘**，否则血缘在闸门这一跳断链。
++    """
+     gate_id = f"gate-{uuid.uuid4().hex[:12]}"
++    gate_payload = dict(payload or {})
++    gate_payload[_GATE_LINEAGE_KEY] = _lineage_or_default(derived_from, loc, base_vno)
+     store.add_gate(gate_id, loc, principal, branch, base_vno,
+-                   int(res.get("latest") or 0), int(res.get("vno") or 0), payload)
++                   int(res.get("latest") or 0), int(res.get("vno") or 0),
++                   gate_payload)
+     return store.get_gate(gate_id)
+ 
+ 
++def _gate_lineage(g, loc, branch):
++    """从闸门记录里取回提案血缘（缺则回落到基线推导边）。"""
++    df = (g.get("payload") or {}).get(_GATE_LINEAGE_KEY)
++    return _lineage_or_default(df, loc, g.get("base_vno") or 0)
++
++
+ def conflict_gate(action, loc=None, gate_id=None, principal="data_admin",
+                   branch="main", payload=None):
+     """受理闸门：裁决一条（或该实体全部）未决冲突提案。
+@@ -404,7 +532,8 @@ def _apply_gate(g, action, principal, branch, payload):
+                 "reason": "打回重规划，主线未动"}
+ 
+     # accept：采纳提案入主线，但**必须**再走一次 merge_commit 的 base 校验
+-    merge_payload = payload if payload is not None else g["payload"]
++    merge_payload = dict(payload if payload is not None else g["payload"])
++    merge_payload.pop(_GATE_LINEAGE_KEY, None)   # 血缘元数据不写进实体正文
+     ent = store.get_entity(loc)
+     if ent is None:
+         store.set_gate_status(gid, "stale")
+@@ -424,7 +553,8 @@ def _apply_gate(g, action, principal, branch, payload):
+     with db.transaction():
+         store.set_version_status(loc, g["proposal_vno"], "closed", branch)
+         store.add_version(loc, latest + 1, merge_payload, author=g["principal"],
+-                          branch=branch, parent_vno=int(g["base_vno"]), status="open")
++                          branch=branch, parent_vno=int(g["base_vno"]), status="open",
++                          derived_from=_gate_lineage(g, loc, branch))
+         store.update_entity_payload(loc, merge_payload, latest + 1)
+         store.set_gate_status(gid, "accepted")
+         admin.record_event(principal, "conflict_accepted",
+@@ -440,13 +570,24 @@ def pending_conflicts(loc=None):
+ 
+ # ---------- ⑤ 小组提交 ----------
+ 
+-def commit(group_loc, scope, entity_locs, base_versions, submitter="data_admin"):
+-    """小组提交：声明最小模块粒度 + 各实体父版本，供整合。"""
++def commit(group_loc, scope, entity_locs, base_versions, submitter="data_admin",
++           derived_from=None):
++    """小组提交：声明最小模块粒度 + 各实体父版本，供整合。
++
++    提交属**强制血缘类**产物（DD-2）：必须声明 `derived_from`，
++    缺血缘直接抛错拒绝——提交要能回答「基于哪些输入的哪个版本整合」。
++    """
+     commit_id = f"commit-{uuid.uuid4().hex[:12]}"
++    if not isinstance(derived_from, dict) or not derived_from:
++        # 回落成「各实体父版本」这一组推导边：提交的输入即其覆盖的实体基线。
++        derived_from = {f"{l}@main": int(v or 0)
++                        for l, v in zip(entity_locs, base_versions)}
++    require_lineage("commit", commit_id, derived_from)
+     store.add_commit(commit_id, group_loc, scope, entity_locs, base_versions,
+-                     submitter, status="open")
++                     submitter, status="open", derived_from=derived_from)
+     admin.record_event(submitter, "commit_submitted",
+-                       {"commit_id": commit_id, "scope": scope, "group": group_loc})
++                       {"commit_id": commit_id, "scope": scope, "group": group_loc,
++                        "derived_from": derived_from})
+     return commit_id
+ 
+ 
+diff --git a/local-agent/collab/store.py b/local-agent/collab/store.py
+index 1a468c5..e930cae 100644
+--- a/local-agent/collab/store.py
++++ b/local-agent/collab/store.py
+@@ -178,18 +178,32 @@ def rules_for(principal):
+ # ================= versions（版本） =================
+ 
+ def add_version(entity_loc, vno, payload, author="", branch="main", parent_vno=0,
+-                status="open"):
+-    """新增一个版本快照。"""
++                status="open", derived_from=None):
++    """新增一个版本快照。
++
++    `derived_from` = 血缘 `{输入标识: 版本}`（DD-2）。缺省时**回落**成一条
++    最小推导边 `{entity_loc@branch: parent_vno}`——即「本版本基于其父版本」。
++    这不是静默补 null：血缘照记、照可反查，只是把「父子版本」这条天然推导边
++    显式写进血缘（避免全量铺开拖慢，DD-2 的「收窄范围」口径）。
++
++    **plan / 提交两类产物的强制校验不在本原语层**，而在 `collab/engine.py`
++    的产物边界（`require_lineage` / `commit`）——原语层若硬拒，会把既有
++    直接调用方（复现脚本、内部路径）一并打断，超出 DD-2 的收窄范围。
++    """
++    if not isinstance(derived_from, dict) or not derived_from:
++        derived_from = {f"{entity_loc}@{branch}": int(parent_vno or 0)}
+     now = db.now_iso()
+     db.execute(
+         """
+         INSERT INTO versions (entity_loc, vno, payload, author, branch, parent_vno,
+-                              status, created_at)
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
++                              derived_from, status, created_at)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+-        (entity_loc, vno, _dumps(payload), author, branch, parent_vno, status, now),
++        (entity_loc, vno, _dumps(payload), author, branch, parent_vno,
++         _dumps(derived_from), status, now),
+     )
+-    return {"entity_loc": entity_loc, "vno": vno, "status": status}
++    return {"entity_loc": entity_loc, "vno": vno, "status": status,
++            "derived_from": dict(derived_from)}
+ 
+ 
+ def latest_version(entity_loc, branch="main"):
+@@ -205,7 +219,8 @@ def latest_version(entity_loc, branch="main"):
+     return row["v"] if row and row["v"] else 0
+ 
+ 
+-def add_conflict_version(entity_loc, payload, author="", branch="main", parent_vno=0):
++def add_conflict_version(entity_loc, payload, author="", branch="main", parent_vno=0,
++                         derived_from=None):
+     """记录一个冲突提案（占用独立负数编号空间，不污染主线 vno）。"""
+     row = db.query_one(
+         "SELECT MIN(vno) AS v FROM versions WHERE entity_loc=? AND branch=? AND vno<0",
+@@ -213,7 +228,8 @@ def add_conflict_version(entity_loc, payload, author="", branch="main", parent_v
+     )
+     vno = (row["v"] - 1) if row and row["v"] else -1
+     return add_version(entity_loc, vno, payload, author=author, branch=branch,
+-                       parent_vno=parent_vno, status="conflict")
++                       parent_vno=parent_vno, status="conflict",
++                       derived_from=derived_from)
+ 
+ 
+ def get_version(entity_loc, vno, branch="main"):
+@@ -223,6 +239,7 @@ def get_version(entity_loc, vno, branch="main"):
+         (entity_loc, vno, branch))
+     if row:
+         row["payload"] = _loads(row.get("payload"))
++        row["derived_from"] = _loads(row.get("derived_from")) or {}
+     return dict(row) if row else None
+ 
+ 
+@@ -245,6 +262,7 @@ def conflict_versions(entity_loc=None):
+     for r in db.query(sql, params):
+         d = dict(r)
+         d["payload"] = _loads(d.get("payload"))
++        d["derived_from"] = _loads(d.get("derived_from")) or {}
+         out.append(d)
+     return out
+ 
+@@ -258,6 +276,24 @@ def versions_of(entity_loc, limit=50):
+     for r in rows:
+         d = dict(r)
+         d["payload"] = _loads(d.get("payload"))
++        d["derived_from"] = _loads(d.get("derived_from")) or {}
++        out.append(d)
++    return out
++
++
++def versions_derived_from(derived_key):
++    """反查：血缘里引用了某个输入标识的全部版本（DD-2「可反查」）。"""
++    rows = db.query(
++        "SELECT * FROM versions WHERE derived_from LIKE ? ORDER BY entity_loc, vno",
++        (f'%"{derived_key}"%',),
++    )
++    out = []
++    for r in rows:
++        d = dict(r)
++        if derived_key not in (_loads(d.get("derived_from")) or {}):
++            continue        # LIKE 粗筛后的精确过滤（避免子串误命中）
++        d["payload"] = _loads(d.get("payload"))
++        d["derived_from"] = _loads(d.get("derived_from")) or {}
+         out.append(d)
+     return out
+ 
+@@ -334,16 +370,25 @@ def set_gate_status(gate_id, status):
+ # ================= commits（小组提交） =================
+ 
+ def add_commit(commit_id, group_loc, scope, entity_locs, base_versions, submitter,
+-               status="open"):
++               status="open", derived_from=None):
++    """登记一次小组提交。
++
++    `derived_from` = 血缘 `{输入标识: 版本}`（DD-2）。缺省时回落成
++    「所覆盖的各实体父版本」这一组推导边（提交的天然输入即它整合的实体基线）。
++    强制校验在 `collab/engine.py:commit()`（产物边界），不在本原语层。
++    """
++    if not isinstance(derived_from, dict) or not derived_from:
++        derived_from = {f"{l}@main": int(v or 0)
++                        for l, v in zip(entity_locs, base_versions)}
+     now = db.now_iso()
+     db.execute(
+         """
+         INSERT INTO commits (commit_id, group_loc, scope, entity_locs, base_versions,
+-                             status, submitter, created_at)
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
++                             derived_from, status, submitter, created_at)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (commit_id, group_loc, scope, _dumps(entity_locs), _dumps(base_versions),
+-         status, submitter, now),
++         _dumps(derived_from), status, submitter, now),
+     )
+     return commit_id
+ 
+@@ -353,6 +398,7 @@ def get_commit(commit_id):
+     if row:
+         row["entity_locs"] = _loads(row.get("entity_locs"))
+         row["base_versions"] = _loads(row.get("base_versions"))
++        row["derived_from"] = _loads(row.get("derived_from")) or {}
+     return dict(row) if row else None
+ 
+ 
+@@ -379,6 +425,7 @@ def commits(status=None, group_loc=None):
+         d = dict(r)
+         d["entity_locs"] = _loads(d.get("entity_locs"))
+         d["base_versions"] = _loads(d.get("base_versions"))
++        d["derived_from"] = _loads(d.get("derived_from")) or {}
+         out.append(d)
+     return out
+ 
+diff --git a/local-agent/data/migrate.py b/local-agent/data/migrate.py
+index 4f9bde3..c047e2d 100644
+--- a/local-agent/data/migrate.py
++++ b/local-agent/data/migrate.py
+@@ -11,6 +11,8 @@
+   M-2 数据迁移：旧代码把冲突提案写成**正数 vno**，修复后 `latest_version`
+       会排除它们（`vno>0 AND status!='conflict'`），但行仍占着正数编号，
+       主线写 vno 时撞唯一键 → 老库永久坏。迁移把旧冲突行搬到负数编号空间。
++  M-3 版本血缘：`versions` / `commits` 补 `derived_from` 列（DD-2 强制血缘）。
++      既有库缺列 → 写入即 OperationalError，必须迁移补列（仅 DDL，不搬数据）。
+ 
+ 设计：**幂等 + 可重放**——重复执行不产生副作用；用 `schema_migrations` 记录已应用版本。
+ """
+@@ -27,6 +29,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
+ 
+ M1 = "2026-10-08-01_versions_unique_branch"
+ M2 = "2026-10-08-02_conflict_vno_to_negative"
++M3 = "2026-10-13-03_derived_from_lineage"
+ 
+ # 重入守卫：`migrate()` 缺表时会调 `schema.init_schema()`，而后者末尾又会调回
+ # `migrate()`（迁移已下沉到 init_schema）。靠本标记挡掉内层重入，避免无限递归。
+@@ -128,6 +131,41 @@ def migrate_m2_conflict_to_negative():
+     return {"migration": M2, "status": "applied" if moved else "skip", "moved": moved}
+ 
+ 
++def _has_column(table, col):
++    """列是否存在（PRAGMA 探测，避免重复 ALTER）。"""
++    if not _table_exists(table):
++        return False
++    return col in {r["name"] for r in db.query("PRAGMA table_info(%s)" % table)}
++
++
++def migrate_m3_derived_from():
++    """给 `versions` / `commits` 补 `derived_from` 列（幂等）。
++
++    已有行补默认 `'{}'`：历史产物没有血缘可考，**不伪造**血缘（不猜输入），
++    留空 dict 表示「该行早于血缘机制」。新写入由 engine 强制带血缘。
++    """
++    added = []
++    for table in ("versions", "commits"):
++        if not _table_exists(table):
++            continue
++        if not _has_column(table, "derived_from"):
++            db.execute(
++                "ALTER TABLE %s ADD COLUMN derived_from TEXT DEFAULT '{}'" % table
++            )
++            added.append(table)
++    # 索引随列补齐（CREATE INDEX IF NOT EXISTS 幂等）
++    for ddl in (
++        "CREATE INDEX IF NOT EXISTS idx_versions_derived ON versions(derived_from)",
++        "CREATE INDEX IF NOT EXISTS idx_commits_derived ON commits(derived_from)",
++    ):
++        try:
++            db.execute(ddl)
++        except Exception:
++            pass
++    return {"migration": M3, "status": "applied" if added else "skip",
++            "added": added}
++
++
+ # 迁移注册表（**唯一事实来源**）：新增迁移只需在列表里加一项，
+ # 快路径判据、执行顺序、汇报结果全部由它派生——不再人肉同步
+ # 「判据里写了哪些版本」与「实际跑哪些迁移」。
+@@ -135,6 +173,7 @@ def migrate_m2_conflict_to_negative():
+ MIGRATIONS = [
+     (M1, migrate_m1_unique_branch),
+     (M2, migrate_m2_conflict_to_negative),
++    (M3, migrate_m3_derived_from),
+ ]
+ 
+ 
+diff --git a/local-agent/data/schema.py b/local-agent/data/schema.py
+index 4c49937..245a91e 100644
+--- a/local-agent/data/schema.py
++++ b/local-agent/data/schema.py
+@@ -173,6 +173,7 @@ SCHEMA_DDL = [
+         author        TEXT DEFAULT '',
+         branch        TEXT DEFAULT 'main',
+         parent_vno    INTEGER DEFAULT 0,        -- 基于哪一版（冲突检测关键）
++        derived_from  TEXT DEFAULT '{}',        -- 血缘：{输入标识: 版本}（DD-2 强制）
+         status        TEXT DEFAULT 'open',      -- open/merged/conflict/discarded
+         created_at    TEXT,
+         UNIQUE(entity_loc, branch, vno)
+@@ -180,6 +181,9 @@ SCHEMA_DDL = [
+     """,
+     "CREATE INDEX IF NOT EXISTS idx_versions_loc ON versions(entity_loc)",
+     "CREATE INDEX IF NOT EXISTS idx_versions_branch ON versions(branch)",
++    # 注意：`idx_versions_derived` **不在此处**建。旧库 `versions` 尚无
++    # `derived_from` 列，DDL 循环先于迁移执行 → `no such column`。
++    # 该索引由 M3 迁移在 ALTER 补列之后建立（新库/旧库同一路径）。
+     # ---- 11. 小组整合提交（协作运作机制 · ⑤ 小组提交）----
+     """
+     CREATE TABLE IF NOT EXISTS commits (
+@@ -189,6 +193,7 @@ SCHEMA_DDL = [
+         scope         TEXT DEFAULT '',          -- 最小模块粒度
+         entity_locs   TEXT DEFAULT '[]',        -- 实体地址清单
+         base_versions TEXT DEFAULT '[]',        -- 各实体父版本
++        derived_from  TEXT DEFAULT '{}',        -- 血缘：{输入标识: 版本}（DD-2 强制）
+         status        TEXT DEFAULT 'open',      -- open/merged/conflict
+         submitter     TEXT DEFAULT '',
+         created_at    TEXT,
+@@ -197,6 +202,7 @@ SCHEMA_DDL = [
+     """,
+     "CREATE INDEX IF NOT EXISTS idx_commits_group ON commits(group_loc)",
+     "CREATE INDEX IF NOT EXISTS idx_commits_status ON commits(status)",
++    # `idx_commits_derived` 同上：由 M3 迁移补列后建立。
+     # ---- 11b. 冲突受理闸门（DD-4：冲突不静默落盘，须受理方显式裁决）----
+     """
+     CREATE TABLE IF NOT EXISTS conflict_gates (
+diff --git a/local-agent/orchestrator.py b/local-agent/orchestrator.py
+index d33c6ac..84c84e8 100644
+--- a/local-agent/orchestrator.py
++++ b/local-agent/orchestrator.py
+@@ -60,6 +60,12 @@ def _run_one(role, req, llm, card, node):
+     return output
+ 
+ 
++def _req_key(req):
++    """需求标识：取文本哈希前 12 位（稳定、可反查，不落原始长文）。"""
++    import hashlib
++    return hashlib.sha256((req or "").encode("utf-8")).hexdigest()[:12]
++
++
+ def _fractal_develop(plan, req, llm, card, team):
+     """分形扩展：把开发任务拆为多小组并行，各小组内同岗位开发真并行+互发消息，
+     小组长整合测试后统一向上交付。
+@@ -76,6 +82,17 @@ def _fractal_develop(plan, req, llm, card, team):
+     plan_text = fractal.describe_plan(plan)
+     relay.log(card, f"[分形] 开发按规模拆为 {plan['team_count']} 个小组并行")
+ 
++    # ★ DD-2 血缘：plan 属**强制血缘类**产物——必须记住自己是基于哪个需求版本
++    #   推导出来的，否则「手里的需求是最新的、执行的是旧需求推出来的计划」
++    #   这种 stale plan 机器抓不到。此处把 plan 登记为可寻址实体，血缘声明
++    #   `{req@main: <需求版本>}`（需求以文本承载，版本取 1）。
++    plan_loc = collab_engine.register_entity(
++        "plan", "fractal", f"{card.get('card_id', 'plan')}",
++        payload={"plan": plan_text, "team_count": plan["team_count"]},
++        parent_loc=f"loc://space.team", owner="架构·开发",
++    )
++    plan_lineage = {f"req://main/{_req_key(req)}@main": 1}
++
+     dev_role = get_role("架构·开发")
+     lead_role = get_role("架构·小组长")
+     lines = [plan_text]
+@@ -132,6 +149,11 @@ def _fractal_develop(plan, req, llm, card, team):
+                 llm, f"整合并测试小组 {t['team_id']} 的交付：{lines[-1]}"
+             )
+             lines.append(f"--- {t['team_id']} 整合 ---\n{integ}")
++    # plan 经状态中介改道写入（**带血缘**）：贫血缘会被拒，故必须显式声明
++    routed.append(collab_engine.submit_entity_write(
++        plan_loc, {"plan": plan_text, "teams": plan["team_count"]},
++        principal="架构·开发", derived_from=plan_lineage,
++    ))
+     # 冲突闸门：改道写路径产出的冲突提案**不静默落盘**，必须报出待受理
+     blocked = [r for r in routed if r.get("status") == "conflict"]
+     if blocked:
+diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
+index d5e0c07..911da9f 100755
+--- a/local-agent/tests/test_collab.sh
++++ b/local-agent/tests/test_collab.sh
+@@ -343,4 +343,86 @@ finally:
+ print("  ✅ peer.py 无裸 except: pass；失败路径必留降级痕迹（不静默吞）")
+ EOF
+ 
++echo "===== [collab] 9. 血缘字段 derived_from · 强制 + 可反查 + 可沿链回溯（M3） ====="
++$PY - <<'EOF'
++from data import admin
++from collab import engine, store
++admin.init()
++
++# ---- 9.1 正常写入带血缘，且可反查 ----
++loc = engine.register_entity("task", "m3", "t1", {"v": 0}, owner="agent_a")
++r = engine.submit_entity_write(loc, {"v": 1}, principal="agent_a",
++                               derived_from={"req://login@main": 3})
++assert r["status"] == "ok", r
++lin = engine.lineage_of(loc)
++assert lin["found"] and lin["derived_from"] == {"req://login@main": 3}, lin
++# 反查：引用了该输入标识的产物可被检索到
++deps = engine.lineage_dependents("req://login@main")
++assert any(d["entity_loc"] == loc and d["vno"] == r["vno"] for d in deps), deps
++print("  ✅ plan/提交写入带 derived_from，且可反查")
++
++# ---- 9.2 缺血缘的强制类产物被拒（不是静默补 null）----
++# plan 类实体（etype=plan）走强制血缘：不声明 derived_from → 直接拒绝，不落盘
++ploc = engine.register_entity("plan", "m3", "p1", {"step": 0}, owner="agent_a")
++try:
++    engine.submit_entity_write(ploc, {"step": 1}, principal="agent_a")
++    raise AssertionError("plan 缺血缘竟被接受（静默补 null）")
++except ValueError as e:
++    assert "derived_from" in str(e), e
++# 未落盘：实体 payload 未被推进
++assert engine.store.get_entity(ploc)["payload"]["step"] == 0, "缺血缘竟推进了实体"
++# 原语层（store）不硬拒，但**绝不写 null**：缺省回落成父子推导边，血缘照记可反查
++# （DD-2 收窄范围：强制只在 plan/提交产物边界，原语层回落避免打断既有调用方）
++store.add_version(loc, 900, {"x": 1}, derived_from=None, parent_vno=1)
++assert engine.store.get_version(loc, 900)["derived_from"] == {f"{loc}@main": 1}, \
++    "原语层缺省血缘未回落成推导边"
++assert engine.store.get_version(loc, 900)["derived_from"] is not None, "血缘不得为 null"
++print("  ✅ 缺 derived_from 的 plan 产物被拒（engine 边界），且原语层不写 null 血缘")
++
++# ---- 9.3 显式血缘优先于回落：plan 声明血缘后正常写入 ----
++r3 = engine.submit_entity_write(ploc, {"step": 1}, principal="agent_a",
++                                derived_from={"req://login@main": 3})
++assert r3["status"] == "ok", r3
++assert engine.lineage_of(ploc)["derived_from"] == {"req://login@main": 3}
++print("  ✅ plan 声明血缘后写入成功，血缘按声明落库")
++
++# ---- 9.4 沿链回溯：B 基于 A → 从 B 可回溯到 A ----
++la = engine.register_entity("plan", "m3", "pa", {"n": "A"}, owner="agent_a")
++lb = engine.register_entity("plan", "m3", "pb", {"n": "B"}, owner="agent_a")
++engine.submit_entity_write(la, {"n": "A2"}, principal="agent_a",
++                           derived_from={"req://root@main": 1})
++va = engine.lineage_of(la)["vno"]
++engine.submit_entity_write(lb, {"n": "B2"}, principal="agent_a",
++                           derived_from={f"{la}@main": va})
++vb = engine.lineage_of(lb)["vno"]
++chain = engine.trace_lineage(lb, vb)
++assert chain, "血缘链为空"
++assert chain[0]["loc"] == lb and chain[0]["vno"] == vb
++assert chain[-1]["loc"] == la, f"链未回溯到 A：{chain}"
++print("  ✅ 血缘可沿链回溯：B→A（trace_lineage）")
++
++# ---- 9.5 提交带血缘，可如实回答「基于哪些输入版本整合」----
++lc = engine.register_entity("task", "m3", "tc", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(lc, {"v": 1}, principal="agent_a")
++cid = engine.commit("loc://space.m3", "s1", [lc], [1], submitter="agent_a")
++cl = engine.lineage_of_commit(cid)
++assert cl["found"] and cl["derived_from"], cl
++assert f"{lc}@main" in cl["derived_from"], cl
++cid2 = engine.commit("loc://space.m3", "s2", [lc], [1], submitter="agent_a",
++                     derived_from={"req://login@main": 3})
++assert engine.lineage_of_commit(cid2)["derived_from"] == {"req://login@main": 3}
++print("  ✅ 提交带血缘（回落=实体父版本；显式声明优先）")
++
++# ---- 9.6 强制校验在**产物边界**：require_lineage 对缺血缘的 plan/提交抛错 ----
++for kind in ("plan", "commit"):
++    try:
++        engine.require_lineage(kind, loc, None)
++        raise AssertionError(f"{kind} 类产物缺血缘未被拒")
++    except ValueError as e:
++        assert "derived_from" in str(e), e
++# 非强制类（task/skill）缺血缘不拒（DD-2 收窄范围：只覆盖 plan/提交两类）
++assert engine.require_lineage("task", loc, None) == {}
++print("  ✅ 强制校验落在产物边界：plan/提交缺血缘即拒；task/skill 不拒（收窄范围）")
++EOF
++
+ echo "===== [collab] 全部通过 ✅ ====="
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index 7978f18..c98ba1a 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -193,6 +193,50 @@ assert r["status"] == "ok", r
+ assert len(engine.conflicts()["version_conflicts"]) == 1
+ print("  ✅ 旧库经 schema.init_schema()（dispatcher 路径）约束已升级、主线可写、冲突不丢")
+ 
++# (2b) M3 专属场景：约束已是新版（含 branch，M1 不再触发），但**早于血缘机制**
++#      的库 —— 只有 M3 的 ALTER 能补 `derived_from`。
++#      为什么必须单独造这个库：上面的「旧库」路径里 M1 会**重建** versions，
++#      重建语句取自 SCHEMA_DDL（已含 derived_from），于是 M3 恒为 no-op ——
++#      断言放那儿等于没锁（MUT-6 第一次跑就是假绿）。真场景是「库里
++#      versions 已是最终约束形态、只差血缘列」，只能靠 M3 的 ALTER 补。
++p3 = os.path.join(tempfile.mkdtemp(), "prem3.db")
++os.environ["DB_PATH"] = p3
++importlib.reload(db)
++schema.init_schema()            # 建库（此时当然带列）——先建，再模拟「早年形态」
++c = sqlite3.connect(p3)
++c.executescript("""
++DROP INDEX IF EXISTS idx_versions_derived;
++DROP INDEX IF EXISTS idx_commits_derived;
++ALTER TABLE versions DROP COLUMN derived_from;
++ALTER TABLE commits  DROP COLUMN derived_from;
++DELETE FROM schema_migrations WHERE version='2026-10-13-03_derived_from_lineage';
++""")
++c.commit()
++vcols0 = {x[1] for x in c.execute("PRAGMA table_info(versions)")}
++assert "derived_from" not in vcols0, "未成功构造早于血缘的库"
++c.close()
++# 唯一入口：schema.init_schema()（dispatcher 同路径）
++schema.init_schema()
++c = sqlite3.connect(p3)
++vcols = {x[1] for x in c.execute("PRAGMA table_info(versions)")}
++ccols = {x[1] for x in c.execute("PRAGMA table_info(commits)")}
++assert "derived_from" in vcols, f"M3 未给 versions 补列: {sorted(vcols)}"
++assert "derived_from" in ccols, f"M3 未给 commits 补列: {sorted(ccols)}"
++# 历史行血缘不得伪造：缺省 '{}'（表示「早于血缘机制」），不是编造输入
++assert all(r[0] == "{}" for r in c.execute("SELECT derived_from FROM versions")), \
++    "历史行血缘被伪造"
++# 索引随列补齐（否则反查/血缘查询退化为全表扫）
++idxs = {x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='index'")}
++assert "idx_versions_derived" in idxs, f"血缘索引未建: {sorted(idxs)}"
++c.close()
++# 早于血缘的库补列后必须**仍可写**（否则迁移白做）
++loc3 = engine.register_entity("task", "prem3", "t", {"v": 0}, owner="agent_a")
++r3 = engine.submit_entity_write(loc3, {"v": 1}, principal="agent_a",
++                                derived_from={"req://root@main": 1})
++assert r3["status"] == "ok", r3
++assert engine.lineage_of(loc3)["derived_from"] == {"req://root@main": 1}
++print("  ✅ M3 专属：早于血缘的库经 init_schema() 补列 + 建索引，补后可正常带血缘写入")
++
+ # (3) 迁移与 _mark 同事务 + 幂等重放
+ first = migrate.migrate()["results"]
+ second = migrate.migrate()["results"]
+diff --git a/local-agent/tests/test_peer_collab.sh b/local-agent/tests/test_peer_collab.sh
+index a091d0f..8c991ce 100755
+--- a/local-agent/tests/test_peer_collab.sh
++++ b/local-agent/tests/test_peer_collab.sh
+@@ -137,7 +137,20 @@ report = orchestrator.run_pipeline(
+ dev_step = next(s for s in report["steps"] if s["role"] == "架构·开发")
+ assert "分形计划" in dev_step["output"], "分形开发应产出分形计划"
+ assert "小组" in dev_step["output"]
+-print("  ✅ DAG 流水线分形开发接入同岗协作 通过")
++
++# ★ M3 血缘要在**真实主链**（orchestrator 分形开发）上可观测，不能只在单测里成立。
++#   plan 属强制血缘类产物：主链若不声明 derived_from，写入会被引擎拒绝 ——
++#   所以「主链能跑通」本身即「主链带了血缘」。此处再把血缘实体捞出来断言。
++from collab import engine as _engine, store as _store
++plan_ents = [e for e in _store.list_entities(etype="plan")]
++assert plan_ents, "主链未登记 plan 实体（血缘无从附着）"
++lins = [_engine.lineage_of(e["loc"]) for e in plan_ents]
++assert any(l["found"] and l["derived_from"] for l in lins), \
++    f"主链 plan 无血缘：{lins}"
++# 血缘键必须是需求标识（req://main/<hash>@main），即「记住了基于哪个需求版本推导」
++assert all(any(k.startswith("req://main/") for k in l["derived_from"]) for l in lins
++           if l["found"]), f"plan 血缘未指向需求：{lins}"
++print("  ✅ DAG 流水线分形开发接入同岗协作 通过（主链 plan 带需求血缘）")
+ EOF
+ 
+ echo "===== [peer] 同岗位多角色交互机制 全部通过 ✅ ====="

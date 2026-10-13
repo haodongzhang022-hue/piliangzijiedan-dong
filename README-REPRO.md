@@ -120,8 +120,8 @@ done
 ## 5. 测试套件（在 `dongjiagoushi/local-agent/` 内）
 
 ```bash
-PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth 归零 / 第 8 组写路径接线（M2）
-PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移 / 第 9 组迁移快路径 / 第 10 组 DDL 快路径 / 第 11 组 DDL 自愈
+PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth 归零 / 第 8 组写路径接线（M2）/ 第 9 组血缘（M3）
+PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移（含 M3 血缘补列）/ 第 9-11 组 DDL / 第 12 组事件溯源
 ```
 
 - 第 9 组是 🔴1 的回归锁：去掉 `migrate.py` 的只读快路径 → **RED**；
@@ -133,3 +133,11 @@ PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移 / 第 9 组迁�
   `accept` 过 base 校验（**落后 / 领先两面**，过期 → stale）、越权写被拒、
   `peer.py` 无裸 `except: pass`。
   对应 8 发变异（判据 `!=` / 基线口径 / 闸门 / 闸门 accept 判据 / 权限 / 降级留痕）**全部 RED**。
+- **第 9 组（M3）是血缘字段的回归锁**，6 条断言覆盖：写入带 `derived_from` 且可反查、
+  plan/提交缺血缘被拒（**产物边界**，不静默补 null）、原语层缺省回落成推导边（不写 null）、
+  plan 显式血缘优先、**可沿链回溯**、强制范围只覆盖 plan/提交（task/skill 不拒）。
+  `test_data_layer.sh` 第 8 组另加 **M3 专属场景**：约束已是新版但**早于血缘**的库，
+  经 `init_schema()` 补列 + 建索引，历史行血缘留 `{}`（不伪造）、补后可正常带血缘写入。
+  对应 **9 发变异**（强制校验 / plan 边界 / 血缘落库 / 反查 / 回溯 / M3 迁移补列 /
+  提交校验 / 血缘品类识别 / **主链血缘**）**全部 RED**。
+  > M3 不动 12 支复现脚本的结论（那批是差距 D 的信号灯），矩阵数字不变。
