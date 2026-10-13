@@ -22,7 +22,7 @@
 |---|---|---|
 | 22 篇 arXiv | `export.arxiv.org/api/query?id_list=` 逐条取标题 | 22/22 命中，含 STORM/Planfence/ATR/ESAA/Reject-and-Rerun |
 | 9 个开源库 | `api.github.com/repos/<r>` 取 stargazers | 9/9 星数一致 |
-| 差距 A（冲突检测弱） | 读 `collab/engine.py:204` | ✅ 属实：`if latest > base_vno` 仅比版本号 |
+| 差距 A（冲突检测弱） | 读 `collab/engine.py:204` | ✅ 属实：复核时 `if latest > base_vno` 仅比版本号（M2 改道后已收敛为 `_baseline_mismatch()`（`!=`，三处同源），差距 A 的**识别面**由 M4 补齐） |
 | 差距 B（零血缘） | 全仓 grep `derived_from\|lineage\|derivation` | ✅ 属实：0 命中 |
 | 差距 C（未接主链） | grep 全仓 `update_entity_with_base\|merge_commit\|check_access` | ⚠️ 部分属实，见 §2 |
 | 差距 D（写路径竞态） | 读 `collab/store.py:180/195` + `data/db.py` | 🔴 **新发现，属实** |
@@ -84,7 +84,7 @@
 | M1 写路径事务化（差距 D） | `collab/store.py` | 原子化 `update_entity_with_base` | `db.transaction()` | LOW | `done`（CP1-a 放行） |
 | M2 写路径接线（差距 C） | `orchestrator` 写路径 | 写入走 `checkout→update→merge` | M1 | HIGH | `done`（#8 · patch 交上游） |
 | M3 血缘字段（差距 B） | `store` schema | plan/提交带 `derived_from` | M2 | MEDIUM | `done`（#9 · patch 交上游） |
-| M4 decision conflict（差距 A） | `collab/engine.py` | 阻断/重规划两态 | M3 | MEDIUM | `todo` |
+| M4 decision conflict（差距 A） | `collab/engine.py` | 阻断/重规划两态 | M3 | MEDIUM | `done` |
 | M5 事件溯源语义（DD-5） | `data/repository.py` | append-only + replay 校验 | — | LOW | `done`（#11 · 已合入 main） |
 | M6 回归测试 | `tests/test_collab.sh` | 并发写入不产生重复 vno | M1-M4 | HIGH | `todo` |
 
@@ -118,7 +118,7 @@
 ## 8. 二级信息快照（供人类俯瞰）
 
 **📊 架构师 · 状态快照**
-- ▶ 模块状态：M1-M6 全部 `todo`，0/6 完成
+- ▶ 模块状态：M1/M2/M3/M4 已落地（patch 形态）；M5 独立旁链已落地；M6 待触发（5/6）
 - ▶ 风险：HIGH×2（竞态、接线破坏）、MEDIUM×3
 - ▶ 阻塞点：CP1 待人类批准；差距 D 修复方式待确认
 - ▶ 决策摘要：DD-1~DD-6 **全部已定**（补完/强制血缘/两态冲突/接线/渐进溯源/不引 DATS）
@@ -204,3 +204,27 @@ M3（血缘字段 · 差距 B / DD-2）已落地为 patch，在 **P1..P7 + M5 + 
 > 凭据全文 → `docs/research/2026-10-13-M3-derived-from-lineage.md`
 > patch → `docs/research/2026-10-13-M3-derived-from-lineage.patch`
 > 口径：数字**唯一源 = `README-REPRO.md` 第 4 节**。
+
+---
+
+## 13. M4 交付记录（2026-10-13 补记）
+
+M4（decision conflict 两态 · 差距 A / DD-3）已落地为 patch，
+在 **P1..P7 + M5 + M2 + M3 基线**上 `git apply` **clean**。
+
+| 项 | 结果 |
+|---|---|
+| 净增量 | **+393 / −21**（6 文件） |
+| 冲突结果全集 | `CONFLICT_OUTCOMES` 唯一规范表：`block`/`replan` 生效；`defer`/`escalate`/`vote` **预留**（`enabled=False`，DD-3 全量位） |
+| 内容级识别 | `content_conflict()`：与在途提案**同键不同值**即分叉（版本号判据抓不到的面） |
+| 血缘级识别 | `lineage_stale()`：**复用 M3 血缘**做消费面——受管输入当前头 ≠ 声明版本 → derivation currency 落后 |
+| 两态分流 | `classify_conflict()`：**血缘级 > 内容级 > 版本号级**，落到两态之一，带 `reasons` 证据 |
+| 两态牙齿 | `_apply_gate()`：`replan` 态**不可 accept 强合**（防 stale 产物落主线）；`block` 态正常合入 |
+| 存储与迁移 | `conflict_gates` 加 `outcome`；M4 迁移补列 + 建索引；历史行留空（不伪造） |
+| 回归 | `test_collab.sh`（10 组）/ `test_data_layer.sh`（含 M4 专属场景）**双 RC=0**；主链等 5 套件 RC=0 |
+| 变异测试 | **7 发全 RED**（血缘级 / 内容级 / replan 强合 / 一态化 / 预留位 / outcome 落库 / M4 迁移） |
+
+> 凭据全文 → `docs/research/2026-10-13-M4-decision-conflict.md`
+> patch → `docs/research/2026-10-13-M4-decision-conflict.patch`
+> 口径：数字**唯一源 = `README-REPRO.md` 第 4 节**。
+> M4 只做**两态**（DD-3 收窄），全量结果位仅预留；不引 DATS，不新增平行核心层（§3 划界）。

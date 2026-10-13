@@ -1,6 +1,6 @@
 # 差距 D 复现环境说明（README-REPRO）
 
-> 交付物：**报告 + 11 段 patch（P1..P7 差距 D 修法 · M5 · M2 写路径接线 · M3 血缘 · CP1-b pg 事务底座）+ 14 个复现脚本**，全部针对上游仓库
+> 交付物：**报告 + 12 段 patch（P1..P7 差距 D 修法 · M5 独立旁链 · M2 写路径接线 · M3 血缘 · M4 冲突两态 · CP1-b pg 事务底座）+ 14 个复现脚本**，全部针对上游仓库
 > `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树。**本仓库不含 `local-agent/`**，
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
@@ -37,13 +37,17 @@ git apply ../piliang/docs/research/2026-10-09-gapD-fix-ddl-selfheal.patch      #
 git apply ../piliang/docs/research/2026-10-09-gapD-fix-selfheal-lock.patch     # P7 自愈回归锁（第 11 组信号灯）
 git apply ../piliang/docs/research/2026-10-11-M5-event-sourcing.patch           # M5 事件溯源语义（第 12 组信号灯）
 git apply ../piliang/docs/research/2026-10-13-M2-write-path-routing.patch       # M2 写路径接线（DD-4 · 改道 + 冲突闸门）
-git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch    # M3 血缘字段 derived_from（DD-2 · 强制 + 反查 + 回溯）
-git apply ../piliang/docs/research/2026-10-14-CP1b-pg-tx-base.patch            # CP1-b pg 事务底座（发现 I · 第 12 组信号灯）（本轮）
+git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch      # M3 血缘字段 derived_from（DD-2 · 强制 + 反查 + 回溯）
+git apply ../piliang/docs/research/2026-10-13-M4-decision-conflict.patch         # M4 decision conflict 两态（DD-3 · 内容级/血缘级 + 阻断·重规划）
+git apply ../piliang/docs/research/2026-10-14-CP1b-pg-tx-base.patch              # CP1-b pg 事务底座（发现 I · 第 13 组信号灯）
 ```
 
-> 注：P1..P7 是**差距 D（M1）**的交付物；`M5` 是**独立旁链**（`data/repository.py`，
-> 与主链无代码耦合）；**M2 是主链接线**（`collab/` + `orchestrator.py`）。
-> 三者基线都是 **P1..P7**，`M2` → `M3` 依次**最后** apply（M3 基线 = P1..P7 + M5 + M2）。
+> 注：P1..P7 是**差距 D（M1）**的交付物（7 段）；`M5` 是**独立旁链**（`data/repository.py`，
+> 与主链无代码耦合）；**M2 是主链接线**（`collab/` + `orchestrator.py`）；
+> `M3` / `M4` / `CP1-b` 依次叠在主链上。**12 段 = P1..P7（7） + M5（1） + M2/M3/M4（3） + CP1-b（1）**。
+> 基线：`M2`、`CP1-b` 都是 **P1..P7**；`M3` 基线 = P1..P7 + M5 + M2；
+> **`M4` 基线 = P1..P7 + M5 + M2 + M3**；`CP1-b` 与 `M4` **互不依赖**（两者都只叠在 P1..P7 主链上，
+> 顺序可换），故 apply 顺序按上图 **M4 → CP1-b** 排列即可，两边都 clean。
 
 实测行数（`git apply --numstat`，以 patch 为准）：
 
@@ -59,6 +63,7 @@ git apply ../piliang/docs/research/2026-10-14-CP1b-pg-tx-base.patch            #
 | **M2** `M2-write-path-routing` | `collab/engine.py` `collab/store.py` `collab/peer.py` `data/schema.py` `orchestrator.py` `tests/test_collab.sh` | **+560 / −18** |
 | M5 `2026-10-11-M5-event-sourcing` | `data/repository.py` `tests/test_data_layer.sh` | +199 / −1 |
 | **M3** `2026-10-13-M3-derived-from-lineage` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `orchestrator.py` `tests/test_collab.sh` `tests/test_data_layer.sh` `tests/test_peer_collab.sh` | **+425 / −31** |
+| **M4** `2026-10-13-M4-decision-conflict` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `tests/test_collab.sh` `tests/test_data_layer.sh` | **+393 / −21** |
 | **CP1-b** `2026-10-14-CP1b-pg-tx-base` | `data/db.py` `data/schema.py` `tests/test_data_layer.sh` | **+247 / −34** |
 
 ---
@@ -82,7 +87,8 @@ python3 scripts/repro_gapD_stress.py               # 通过 → exit 0；失败 
 
 ```bash
 for s in hotpath_lock stress race toctou conflict_pollution conflicts_blind \
-         branch tx_base update_entity legacy_conflict ddl_pending pg_tx_path; do
+         branch tx_base update_entity legacy_conflict ddl_pending \
+         pg_tx_path pg_tx_semantics pg_tx_concurrency; do
   python3 scripts/repro_gapD_$s.py > /dev/null 2>&1 \
     && echo "PASS $s" || echo "FAIL $s"
 done
@@ -91,41 +97,45 @@ done
 ---
 
 > **口径唯一源**：本节矩阵是全部报告/ADR 的数字来源。报告里不再另起口径，
-> 要改先改本节。**12 支 = 11 PASS + 1 支 `pg_tx_path` fail-loud。**
+> 要改先改本节。**14 支复现脚本 = 14/14 PASS**（CP1-b 修好后 `pg_tx_path` 不再 fail-loud；
+> `repro_common.py` 是公共装配模块，不计入脚本支数）。
 > 列口径：`P1..P5` 是三段返工后的中间态（历史列，保留），
-> **`P1..P7` 才是本 PR 的结论列**——两列对本批 12 支结论相同，差异只在
-> `hotpath_lock` / `ddl_pending` 的初值（它们分别随 P4 / P5 转 PASS）。
+> **`P1..P7` 才是差距 D（M1）的结论列**——两列对差距 D 那批结论相同，差异只在
+> `hotpath_lock` / `ddl_pending` 的初值（它们分别随 P4 / P5 转 PASS）；
+> 主链段（`M2`/`M3`/`M4`/`CP1-b`）**不改这批脚本的结论**，矩阵数字不变。
 
 ## 4. 脚本 × 修前/修后 矩阵（本机 python3.11 / sqlite ≥ 3.35 实跑）
 
-| 脚本 | 基线 `e087f5f` | P1+P2+P3 | P1..P5 | P1..P7（本 PR） |
+| 脚本 | 基线 `e087f5f` | P1+P2+P3 | P1..P5 | P1..P7 | 全链 + CP1-b |
 |---|---|---|---|---|
-| `repro_gapD_hotpath_lock.py`（🔴1） | N/A（无 migrate） | **FAIL**（1.93s 阻塞） | **PASS**（0.001s） | **PASS**（0.001s） |
-| `repro_gapD_stress.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_race.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_toctou.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_conflict_pollution.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_conflicts_blind.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_branch.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_tx_base.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_update_entity.py` | FAIL | PASS | PASS | PASS |
-| `repro_gapD_legacy_conflict.py` | FAIL（无 migrate） | PASS | PASS | PASS |
-| `repro_gapD_ddl_pending.py`（新🔴） | N/A（无 ddl_pending） | FAIL | **PASS**（0.000s） | **PASS**（0.000s） |
-| `repro_gapD_pg_tx_path.py` | FAIL | FAIL | **FAIL（预期 · 已知未修）** | **FAIL（预期 · 已知未修）** |
+| `repro_gapD_hotpath_lock.py`（🔴1） | N/A（无 migrate） | **FAIL**（1.93s 阻塞） | **PASS**（0.001s） | **PASS**（0.001s） | PASS |
+| `repro_gapD_stress.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_race.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_toctou.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_conflict_pollution.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_conflicts_blind.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_branch.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_tx_base.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_update_entity.py` | FAIL | PASS | PASS | PASS | PASS |
+| `repro_gapD_legacy_conflict.py` | FAIL（无 migrate） | PASS | PASS | PASS | PASS |
+| `repro_gapD_ddl_pending.py`（新🔴） | N/A（无 ddl_pending） | FAIL | **PASS**（0.000s） | **PASS**（0.000s） | PASS |
+| `repro_gapD_pg_tx_path.py` | FAIL | FAIL | FAIL | **FAIL**（CP1-b 前）| **PASS**（CP1-b · 3/3） |
+| `repro_gapD_pg_tx_semantics.py`（新 · CP1-b） | N/A | N/A | N/A | N/A | **PASS**（11 项语义信号灯） |
+| `repro_gapD_pg_tx_concurrency.py`（新 · CP1-b） | N/A | N/A | N/A | N/A | **PASS**（双通道并发） |
 
-> `pg_tx_path` 是 **fail-loud**：pg 分支事务底座缺陷（发现 I，旧报告里记作发现 J——
-> 同一件事两个别名）归 M1 / ADR-0013 跟踪项，本 PR 未修，脚本故意保持 FAIL——不让
-> 「pg 可用」的假象静默通过。**两个 rc 都是「预期失败」**：`rc=2` = 缺 `sqlalchemy`
-> 时的环境早退（脚本 L20-26）；`rc=1` = 装了依赖后跑出的缺陷本体（属性错误 ×3）。
-> 新增报告 `2026-10-13-CP1a-closeout-verification.md` 两种都实跑过。
+> `pg_tx_path` 曾 **fail-loud**（pg 分支事务底座缺陷 · 发现 I，旧报告记作发现 J——
+> 同一件事两个别名）：M1 阶段**绕开**它、脚本故意保持 FAIL，不让「pg 可用」的假象静默通过。
+> **CP1-b 已从根上修好**（`data/db.py` 事务底座重写）：`pg_tx_path` 由 **3/3 FAIL 转 3/3 PASS**，
+> 全链 **14 支一次全绿**。凭据 → `docs/research/2026-10-14-CP1b-pg-tx-base.md` §6。
+> 注：`pg_*` 三支需 `pip install sqlalchemy`；未装时脚本**优雅早退**（`rc=2`，不计通过也不计失败）。
 
 ---
 
 ## 5. 测试套件（在 `dongjiagoushi/local-agent/` 内）
 
 ```bash
-PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth 归零 / 第 8 组写路径接线（M2）/ 第 9 组血缘（M3）
-PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移（含 M3 血缘补列）/ 第 9-11 组 DDL / 第 12 组事件溯源
+PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth / 第 8 组 M2 / 第 9 组 M3 血缘 / 第 10 组 M4 冲突两态
+PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移（含 M3 补列 + M4 补列）/ 第 9-11 组 DDL / 第 12 组事件溯源（M5）/ 第 13 组 pg 事务底座（CP1-b）
 PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 plan 血缘**（M3 第 9 发变异的唯一牙齿）
 ```
 
@@ -150,7 +160,19 @@ PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 pl
   经 `init_schema()` 补列 + 建索引，历史行血缘留 `{}`（不伪造）、补后可正常带血缘写入。
   对应 **9 发变异**（强制校验 / plan 边界 / 血缘落库 / 反查 / 回溯 / M3 迁移补列 /
   提交校验 / 血缘品类识别 / **主链血缘**）**全部 RED**。
-  > M3 不动 12 支复现脚本的结论（那批是差距 D 的信号灯），矩阵数字不变。
+  > M3 不动复现脚本的结论（那批是差距 D 的信号灯），矩阵数字不变。
+- **第 10 组（M4）是冲突两态的回归锁**，8 条断言覆盖：结果全集（`block`/`replan` 生效、
+  预留位未启用）、阻断态（版本号竞态 → `outcome=block`）、重规划态（血缘过期 → `outcome=replan`，
+  与 block 队列不混）、**内容级识别**（同键不同值 → block；同值不误报）、
+  **血缘级识别**（受管输入 currency 落后被识别；外部输入不计）、
+  **两态牙齿**（`replan` 不可 accept 强合、主线未动；`block` 可正常合入）、
+  **契约牙齿**（分类器出口受 `assert` 约束，违规 fail-loud；归类桶为闭集；
+  `content_conflict` 无死参数）。
+  `test_data_layer.sh` 第 8 组另加 **M4 专属场景**：早于两态的库（缺 `outcome` 列）
+  经 `init_schema()` 补列 + 建索引，历史行 `outcome` 留空（不伪造）、补后可正常产出带 outcome 的冲突。
+  对应 **8 发变异**（拆血缘级 / 拆内容级 / replan 可强合 / 冲突一态化 / 预留位误启用 /
+  闸门 outcome 不落库 / M4 迁移未注册 / 分类器契约断言移除）**全部 RED**。
+  > M4 复用 M3 血缘做**消费面**（`lineage_stale`），不新增平行核心层；不动复现脚本的结论。
 
 ---
 

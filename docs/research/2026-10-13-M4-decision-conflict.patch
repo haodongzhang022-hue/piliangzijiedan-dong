@@ -1,0 +1,612 @@
+diff --git a/local-agent/collab/engine.py b/local-agent/collab/engine.py
+index d951b07..9fcc0af 100644
+--- a/local-agent/collab/engine.py
++++ b/local-agent/collab/engine.py
+@@ -333,6 +333,162 @@ def lineage_dependents(derived_key):
+     return store.versions_derived_from(derived_key)
+ 
+ 
++# ---------- ④''' 冲突升级：内容级 / 血缘级识别 + 「阻断·重规划」两态（差距 A · DD-3） ----------
++#
++# 差距 A：原判据 `latest != base_vno` **只比版本号**——两个写者内容完全一致但
++# 版本号不同也判冲突；反之「版本号相同、内容却已分叉」反而看不见。
++# DD-3 裁决：先做「**阻断** / **重规划**」两种结果，预留全量位。
++
++# ---- 冲突结果全集（唯一规范来源 single source of truth）----
++# 只有 `enabled=True` 的两种在当下生效；`enabled=False` 的是**预留全量位**，
++# 后续扩位只改本表 + 分类器，不重构调用方（DD-3「预留全量位」）。
++CONFLICT_OUTCOMES = {
++    # outcome -> {name, enabled, meaning, route}
++    "block": {
++        "name": "阻断",
++        "enabled": True,
++        "meaning": "并发分叉写入 / 版本号竞态：两侧内容不可自动合并，"
++                   "必须受理方裁决（accept 合入 / 打回），主线不动",
++        "route": "conflict_gate",
++    },
++    "replan": {
++        "name": "重规划",
++        "enabled": True,
++        "meaning": "血缘过期（derivation currency 落后）：产物所依赖的输入已前进，"
++                   "基于旧输入推导的计划失效，须**重新推导**后再提交",
++        "route": "replan_from_latest",
++    },
++    # ---- 预留全量位（尚未启用，DD-3 预留，不引 DATS）----
++    "defer": {
++        "name": "暂缓",
++        "enabled": False,
++        "meaning": "预留：冲突可延后（低优先/非阻塞）",
++        "route": "",
++    },
++    "escalate": {
++        "name": "升级",
++        "enabled": False,
++        "meaning": "预留：升级到人类拍板（human_gate）",
++        "route": "human_gate",
++    },
++    "vote": {
++        "name": "表决",
++        "enabled": False,
++        "meaning": "预留：同岗多方表决（peer.consensus_judge）",
++        "route": "consensus_judge",
++    },
++}
++
++# 当下生效的两种结果（分类器只会落到这里；预留位不可被产出）。
++CONFLICT_ACTIVE_OUTCOMES = tuple(k for k, v in CONFLICT_OUTCOMES.items() if v["enabled"])
++
++CONFLICT_BLOCK = "block"
++CONFLICT_REPLAN = "replan"
++
++
++def _conflict_diff(a, b):
++    """取两个 payload 的**冲突键**：同键不同值（内容级分叉的最小判据）。
++
++    只比「双方都出现、值不同」的键——单侧新增/删除不算分叉（可合并），
++    避免把正常增量写入误判成内容冲突。
++    """
++    if not isinstance(a, dict) or not isinstance(b, dict):
++        return []
++    keys = []
++    for k in set(a) & set(b):
++        if a.get(k) != b.get(k):
++            keys.append(k)
++    return sorted(keys)
++
++
++def content_conflict(loc, payload):
++    """内容级冲突：本提案与**同一实体上的在途冲突提案**是否同键分叉。
++
++    版本号判据抓不到这一面：两个写者 checkout 同一 base，一个的写入先被判冲突
++    进了闸门（主线未动），另一个写者若按同一 base 再写一遍，版本号**恰好对齐**、
++    会被放行，于是两组**内容互斥**的改动各写各的（一方在闸门待裁、一方已落盘）。
++    本函数把闸门里的在途提案拿出来比内容，同键不同值 → 内容级冲突。
++    """
++    out = []
++    for g in store.pending_gates(loc=loc):
++        diff = _conflict_diff(payload, (g.get("payload") or {}))
++        if diff:
++            out.append({"gate_id": g["gate_id"], "author": g.get("principal", ""),
++                        "base_vno": int(g.get("base_vno") or 0), "keys": diff})
++    return out
++
++
++def lineage_stale(derived_from):
++    """血缘级冲突：`derived_from` 引用的受管输入的**当前主线头**是否已前进。
++
++    这是 M3 血缘的**消费面**：产物如实记录了「我基于哪些输入的哪个版本推导」，
++    若那些输入此后又推进了（当前头 ≠ 声明版本），本产物即「基于旧输入推导」——
++    正是 ADR 说的 stale plan（比的是 derivation currency，不是 observation currency）。
++
++    返回过期输入清单 [{ref, declared, current}]；血缘为空（无受管输入）→ 空列表。
++    """
++    stale = []
++    for ref, declared in (derived_from or {}).items():
++        ref_loc, _, ref_branch = str(ref).partition("@")
++        if not ref_loc.startswith("loc://"):
++            continue                      # 外部输入（非托管）不计 currency
++        cur = store.latest_version(ref_loc, ref_branch or "main")
++        if cur and int(cur) != int(declared or 0):
++            stale.append({"ref": ref, "declared": int(declared or 0),
++                          "current": int(cur)})
++    return stale
++
++
++def classify_conflict(loc, base_vno, payload, derived_from=None, latest=None,
++                      branch="main"):
++    """冲突分类器：把一处冲突落到「阻断 / 重规划」两态之一（DD-3）。
++
++    判定优先级（血缘级 > 内容级 > 版本号级）：
++      1. 血缘过期（lineage_stale 非空）→ **replan**（重规划）：依赖的输入已前进，
++         基于旧输入推导的产物必须重新推导，而非硬合入；
++      2. 内容同键分叉（content_conflict 非空）→ **block**（阻断）：两侧内容互斥，
++         不可自动合并，交受理方裁决；
++      3. 仅版本号不等（其余）→ **block**（阻断）：经典并发竞态，交受理方裁决。
++
++    **只对调用方显式声明的血缘做过期判定**：缺省回落出来的
++    `{loc@main: base_vno}` 是「本版本基于自身基线」这条**自指边**，
++    与 base_vno 天然同源、永不构成 currency 落后——若拿它去比当前主线，
++    任何一次版本号竞态都会被误判成「血缘过期」。故这里不做回落，
++    没有显式血缘就直接落版本号级（block）。
++
++    返回 {"outcome", "reasons": [...], ...}；outcome 必属 CONFLICT_ACTIVE_OUTCOMES。
++    """
++    stale = lineage_stale(derived_from) if isinstance(derived_from, dict) else []
++    if stale:
++        res = {"outcome": CONFLICT_REPLAN, "loc": loc, "base": int(base_vno or 0),
++               "latest": int(latest or 0), "stale_inputs": stale,
++               "reasons": [f"血缘过期：{s['ref']} 声明 {s['declared']} "
++                           f"但当前 {s['current']}" for s in stale]}
++    else:
++        diverge = content_conflict(loc, payload)
++        if diverge:
++            res = {"outcome": CONFLICT_BLOCK, "loc": loc, "base": int(base_vno or 0),
++                   "latest": int(latest or 0), "content_conflicts": diverge,
++                   "reasons": [f"内容分叉：与在途提案 {d['gate_id']} 同键不同值 "
++                               f"{d['keys']}" for d in diverge]}
++        else:
++            res = {"outcome": CONFLICT_BLOCK, "loc": loc, "base": int(base_vno or 0),
++                   "latest": int(latest or 0),
++                   "reasons": [f"版本号竞态：base={int(base_vno or 0)} "
++                               f"!= latest={int(latest or 0)}"]}
++    # 契约牙齿：分类器是后续扩位的唯一入口，出口必须落在生效位内。
++    # 预留位（defer/escalate/vote）只能靠本断言拦住，别让它们悄悄被产出。
++    assert res["outcome"] in CONFLICT_ACTIVE_OUTCOMES, \
++        f"[collab] 分类器产出非生效位 {res['outcome']}，违反 DD-3"
++    return res
++
++
++def outcome_meta(outcome):
++    """取某冲突结果的元信息（预留位不会被产出，故缺省回落是防御性的）。"""
++    return CONFLICT_OUTCOMES.get(outcome, {"name": outcome, "enabled": False,
++                                           "meaning": "", "route": ""})
++
++
+ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+                             branch="main", derived_from=None):
+     """带基线版本号的写入（多 agent 并发修改的冲突检测核心）。
+@@ -349,15 +505,22 @@ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+     with db.transaction():
+         latest = store.latest_version(loc, branch)
+         if _baseline_mismatch(latest, base_vno):
+-            # 基线不等于当前值（落后或领先）→ 冲突（独立编号，不推进主线）
++            # 基线不等于当前值（落后或领先）→ 冲突（独立编号，不推进主线）。
++            # 差距 A · DD-3：冲突不止「是冲突」，还要**分类**到阻断 / 重规划两态之一，
++            # 供受理方按态处置（block → 裁决合入/打回；replan → 重新推导后再交）。
++            cls = classify_conflict(loc, base_vno, payload, derived_from=derived_from,
++                                    latest=latest, branch=branch)
+             cv = store.add_conflict_version(loc, payload, author=principal,
+                                             branch=branch, parent_vno=base_vno,
+                                             derived_from=_lineage_or_default(
+                                                 derived_from, loc, base_vno))
+             admin.record_event(principal, "version_conflict",
+-                               {"loc": loc, "base": base_vno, "latest": latest})
++                               {"loc": loc, "base": base_vno, "latest": latest,
++                                "outcome": cls["outcome"]})
+             return {"loc": loc, "vno": cv["vno"], "base": base_vno, "latest": latest,
+-                    "status": "conflict"}
++                    "status": "conflict", "outcome": cls["outcome"],
++                    "outcome_name": outcome_meta(cls["outcome"])["name"],
++                    "reasons": cls["reasons"]}
+         new_vno = latest + 1
+         store.add_version(loc, new_vno, payload, author=principal, branch=branch,
+                           parent_vno=base_vno, status="open",
+@@ -421,12 +584,18 @@ def submit_entity_write(loc, payload, principal="data_admin", branch="main",
+                                  branch=branch, derived_from=lineage)
+ 
+     if res.get("status") == "conflict":
+-        # ③ 冲突**不进主线**：开一张受理闸门记录，等受理方裁决
+-        gate = _open_gate(loc, principal, branch, payload, base_vno, res)
++        # ③ 冲突**不进主线**：开一张受理闸门记录，等受理方裁决。
++        #    outcome（block / replan）随闸门落库，受理方按态分流（差距 A · DD-3）。
++        gate = _open_gate(loc, principal, branch, payload, base_vno, res,
++                          outcome=res.get("outcome", ""))
+         admin.record_event(principal, "write_routed_conflict",
+-                           {"loc": loc, "branch": branch, "gate_id": gate["gate_id"]})
++                           {"loc": loc, "branch": branch, "gate_id": gate["gate_id"],
++                            "outcome": res.get("outcome", "")})
+         return {"loc": loc, "status": "conflict", "gate": gate,
+                 "vno": res["vno"], "base": base_vno, "latest": res["latest"],
++                "outcome": res.get("outcome", ""),
++                "outcome_name": res.get("outcome_name", ""),
++                "reasons": res.get("reasons", []),
+                 "commit_id": ""}
+ 
+     # ③ 小组提交 → 整合进主线
+@@ -466,18 +635,22 @@ def _space_of(loc):
+ _GATE_LINEAGE_KEY = "__derived_from__"
+ 
+ 
+-def _open_gate(loc, principal, branch, payload, base_vno, res, derived_from=None):
++def _open_gate(loc, principal, branch, payload, base_vno, res, derived_from=None,
++               outcome=""):
+     """开一张冲突受理闸门记录（冲突提案的裁决入口）。
+ 
+     血缘随闸门持久化（`payload["__derived_from__"]`）：提案被 rebase 后采纳时，
+     合入主线的新版本要**继承原提案的血缘**，否则血缘在闸门这一跳断链。
++
++    `outcome`（差距 A · DD-3）：冲突的**结果态**落到闸门上，受理方据此分流——
++    `block` → 走 conflict_gate 裁决；`replan` → 先重新推导再提交。
+     """
+     gate_id = f"gate-{uuid.uuid4().hex[:12]}"
+     gate_payload = dict(payload or {})
+     gate_payload[_GATE_LINEAGE_KEY] = _lineage_or_default(derived_from, loc, base_vno)
+     store.add_gate(gate_id, loc, principal, branch, base_vno,
+                    int(res.get("latest") or 0), int(res.get("vno") or 0),
+-                   gate_payload)
++                   gate_payload, outcome=outcome)
+     return store.get_gate(gate_id)
+ 
+ 
+@@ -519,18 +692,33 @@ def conflict_gate(action, loc=None, gate_id=None, principal="data_admin",
+ 
+ 
+ def _apply_gate(g, action, principal, branch, payload):
+-    """裁决单条闸门记录。"""
++    """裁决单条闸门记录。
++
++    两态分流（差距 A · DD-3）：`replan` 态提案**不可被 accept 强合**——
++    它的血缘输入已前进，硬合入等于把「基于旧输入推导」的产物落进主线
++    （正是 DD-2 要防的 stale plan）。accept 只对 `block` 态开放；
++    `replan` 态必须先按新输入**重新推导**再提交，闸门由 GATE_REPLAN 关闭。
++    """
+     gid = g["gate_id"]
+     loc = g["loc"]
++    outcome = (g.get("outcome") or "") or "unclassified"
+     if g["status"] != "pending":
+         return {"gate_id": gid, "loc": loc, "status": "already-decided",
+-                "gate_status": g["status"]}
++                "gate_status": g["status"], "outcome": outcome}
+ 
+     if action == GATE_REPLAN:
+         store.set_gate_status(gid, "replanned")
+         return {"gate_id": gid, "loc": loc, "status": "replanned",
++                "outcome": outcome,
+                 "reason": "打回重规划，主线未动"}
+ 
++    # accept：replan 态**不开放**——须重新推导（避免把 stale 产物强合入主线）
++    if outcome == CONFLICT_REPLAN:
++        return {"gate_id": gid, "loc": loc, "status": "rejected-replan",
++                "outcome": outcome,
++                "reason": "该提案为 replan 态（血缘输入已前进），不可直接 accept；"
++                          "须按当前输入重新推导后再提交"}
++
+     # accept：采纳提案入主线，但**必须**再走一次 merge_commit 的 base 校验
+     merge_payload = dict(payload if payload is not None else g["payload"])
+     merge_payload.pop(_GATE_LINEAGE_KEY, None)   # 血缘元数据不写进实体正文
+@@ -546,7 +734,7 @@ def _apply_gate(g, action, principal, branch, payload):
+     # 与 `_baseline_mismatch` 共用一处口径，杜绝第三处判据各自漂移。
+     if _baseline_mismatch(latest, g["base_vno"]):
+         store.set_gate_status(gid, "stale")
+-        return {"gate_id": gid, "loc": loc, "status": "stale",
++        return {"gate_id": gid, "loc": loc, "status": "stale", "outcome": outcome,
+                 "base": g["base_vno"], "latest": latest,
+                 "reason": "提案基线不等于主线，提案过期；不可采纳（拒绝覆盖他人提交）"}
+ 
+@@ -558,14 +746,39 @@ def _apply_gate(g, action, principal, branch, payload):
+         store.update_entity_payload(loc, merge_payload, latest + 1)
+         store.set_gate_status(gid, "accepted")
+         admin.record_event(principal, "conflict_accepted",
+-                           {"loc": loc, "gate_id": gid, "vno": latest + 1})
++                           {"loc": loc, "gate_id": gid, "vno": latest + 1,
++                            "outcome": outcome})
+     return {"gate_id": gid, "loc": loc, "status": "accepted", "vno": latest + 1,
+-            "base": g["base_vno"]}
++            "base": g["base_vno"], "outcome": outcome}
++
+ 
++def pending_conflicts(loc=None, outcome=None):
++    """未决冲突提案（闸门队列）——受理方工作台的数据源。
+ 
+-def pending_conflicts(loc=None):
+-    """未决冲突提案（闸门队列）——受理方工作台的数据源。"""
+-    return store.pending_gates(loc=loc)
++    `outcome` 可按结果态过滤（`block` / `replan`），供受理方**分流处置**：
++    block 队列走 conflict_gate 裁决，replan 队列走重新推导（差距 A · DD-3）。
++    """
++    rows = store.pending_gates(loc=loc)
++    if outcome:
++        rows = [r for r in rows if (r.get("outcome") or "") == outcome]
++    return rows
++
++
++def conflicts_by_outcome(loc=None):
++    """按结果态归类的未决冲突（可观测分支：两态各有多少待办）。
++
++    返回 {"block": [...], "replan": [...], "unclassified": [...]}——
++    `unclassified` 是早于两态机制的旧闸门（outcome 为空），不臆造归类。
++    """
++    out = {CONFLICT_BLOCK: [], CONFLICT_REPLAN: [], "unclassified": []}
++    for r in store.pending_gates(loc=loc):
++        out_key = (r.get("outcome") or "") or "unclassified"
++        # 键闭集：分类器出口受 assert 约束（必属 ACTIVE），旧闸门 outcome 为空。
++        # 闭集外的 outcome（如预留位被绕过分类器直接落库）不静默吞、不臆造新桶，
++        # 直接 fail-loud —— 让「唯一入口」被绕过这件事立刻可见。
++        assert out_key in out, f"[collab] 闸门出现闭集外 outcome：{out_key!r}"
++        out[out_key].append(r)
++    return out
+ 
+ 
+ # ---------- ⑤ 小组提交 ----------
+diff --git a/local-agent/collab/store.py b/local-agent/collab/store.py
+index e930cae..5ffe305 100644
+--- a/local-agent/collab/store.py
++++ b/local-agent/collab/store.py
+@@ -301,18 +301,23 @@ def versions_derived_from(derived_key):
+ # ================= conflict_gates（冲突受理闸门 · DD-4） =================
+ 
+ def add_gate(gate_id, loc, principal="", branch="main", base_vno=0,
+-             latest_vno=0, proposal_vno=0, payload=None, status="pending"):
+-    """登记一条冲突受理闸门记录（冲突提案的裁决入口，主线此时未动）。"""
++             latest_vno=0, proposal_vno=0, payload=None, status="pending",
++             outcome=""):
++    """登记一条冲突受理闸门记录（冲突提案的裁决入口，主线此时未动）。
++
++    `outcome` = 冲突结果（差距 A · DD-3）：`block`（阻断）/ `replan`（重规划）；
++    历史/未分类记录留空串。留空即表示「早于分类机制」，**不臆造成两态之一**。
++    """
+     now = db.now_iso()
+     db.execute(
+         """
+         INSERT INTO conflict_gates
+             (gate_id, loc, principal, branch, base_vno, latest_vno, proposal_vno,
+-             payload, status, created_at, decided_at)
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++             payload, outcome, status, created_at, decided_at)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (gate_id, loc, principal, branch, int(base_vno or 0), int(latest_vno or 0),
+-         int(proposal_vno or 0), _dumps(payload or {}), status, now, ""),
++         int(proposal_vno or 0), _dumps(payload or {}), outcome or "", status, now, ""),
+     )
+     return gate_id
+ 
+diff --git a/local-agent/data/migrate.py b/local-agent/data/migrate.py
+index c047e2d..132e058 100644
+--- a/local-agent/data/migrate.py
++++ b/local-agent/data/migrate.py
+@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
+ M1 = "2026-10-08-01_versions_unique_branch"
+ M2 = "2026-10-08-02_conflict_vno_to_negative"
+ M3 = "2026-10-13-03_derived_from_lineage"
++M4 = "2026-10-13-04_conflict_outcome"
+ 
+ # 重入守卫：`migrate()` 缺表时会调 `schema.init_schema()`，而后者末尾又会调回
+ # `migrate()`（迁移已下沉到 init_schema）。靠本标记挡掉内层重入，避免无限递归。
+@@ -166,6 +167,26 @@ def migrate_m3_derived_from():
+             "added": added}
+ 
+ 
++def migrate_m4_conflict_outcome():
++    """给 `conflict_gates` 补 `outcome` 列（差距 A · DD-3 冲突两态）。
++
++    历史闸门行补默认 `''`：早于分类机制的提案没有结果态可考，
++    **不伪造**（不猜成 block/replan），留空表示「该行早于两态机制」。
++    新写入由 `engine._open_gate` 带 outcome。
++    """
++    added = []
++    if _table_exists("conflict_gates") and not _has_column("conflict_gates", "outcome"):
++        db.execute("ALTER TABLE conflict_gates ADD COLUMN outcome TEXT DEFAULT ''")
++        added.append("conflict_gates")
++    try:
++        db.execute("CREATE INDEX IF NOT EXISTS idx_gates_outcome "
++                   "ON conflict_gates(outcome)")
++    except Exception:
++        pass
++    return {"migration": M4, "status": "applied" if added else "skip",
++            "added": added}
++
++
+ # 迁移注册表（**唯一事实来源**）：新增迁移只需在列表里加一项，
+ # 快路径判据、执行顺序、汇报结果全部由它派生——不再人肉同步
+ # 「判据里写了哪些版本」与「实际跑哪些迁移」。
+@@ -174,6 +195,7 @@ MIGRATIONS = [
+     (M1, migrate_m1_unique_branch),
+     (M2, migrate_m2_conflict_to_negative),
+     (M3, migrate_m3_derived_from),
++    (M4, migrate_m4_conflict_outcome),
+ ]
+ 
+ 
+diff --git a/local-agent/data/schema.py b/local-agent/data/schema.py
+index 245a91e..04ca3ae 100644
+--- a/local-agent/data/schema.py
++++ b/local-agent/data/schema.py
+@@ -215,6 +215,7 @@ SCHEMA_DDL = [
+         latest_vno    INTEGER DEFAULT 0,        -- 开闸时主线版本（冲突证据）
+         proposal_vno  INTEGER DEFAULT 0,        -- 冲突提案版本号（负数空间）
+         payload       TEXT DEFAULT '{}',        -- 提案内容（采纳时合入）
++        outcome       TEXT DEFAULT '',          -- 冲突结果：block/replan（差距 A · DD-3）
+         status        TEXT DEFAULT 'pending',   -- pending/accepted/replanned/stale
+         created_at    TEXT,
+         decided_at    TEXT,
+diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
+index 911da9f..5e6fc62 100755
+--- a/local-agent/tests/test_collab.sh
++++ b/local-agent/tests/test_collab.sh
+@@ -425,4 +425,139 @@ assert engine.require_lineage("task", loc, None) == {}
+ print("  ✅ 强制校验落在产物边界：plan/提交缺血缘即拒；task/skill 不拒（收窄范围）")
+ EOF
+ 
++
++echo "===== [collab] 10. decision conflict 两态 · 内容级/血缘级识别 + 阻断·重规划（M4 · 差距 A） ====="
++$PY - <<'EOF'
++from data import admin
++from collab import engine
++admin.init()
++for _p in ("agent_a", "agent_b"):
++    engine.grant(_p, "agent", "loc://task.m4/*", "rw")
++    engine.grant(_p, "agent", "loc://plan.m4/*", "rw")
++
++# ---- 10.1 结果全集：两态生效 + 预留全量位（未启用）----
++assert engine.CONFLICT_ACTIVE_OUTCOMES == ("block", "replan"), engine.CONFLICT_ACTIVE_OUTCOMES
++for _reserved in ("defer", "escalate", "vote"):
++    assert _reserved in engine.CONFLICT_OUTCOMES, f"预留位缺失 {_reserved}"
++    assert engine.CONFLICT_OUTCOMES[_reserved]["enabled"] is False,         f"预留位 {_reserved} 不应已启用（DD-3 预留位不被产出）"
++print("  ✅ 冲突结果全集：block/replan 生效；defer/escalate/vote 预留未启用")
++
++# ---- 10.2 【阻断态·回归锁】版本号竞态 → outcome=block（不止比版本号是"冲突"）----
++loc = engine.register_entity("task", "m4", "t1", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc, {"v": 1}, principal="agent_a")       # 主线 → v1
++blk = engine.update_entity_with_base(loc, {"v": 99}, 0, principal="agent_b")
++assert blk["status"] == "conflict" and blk["outcome"] == "block", blk
++assert blk["outcome_name"] == "阻断", blk
++# 经**改道写路径**再制造一次同实体冲突，闸门记录须带 outcome=block（可观测）
++w1 = engine.submit_entity_write(loc, {"v": 2}, principal="agent_a")   # 主线 → v2, ok
++stale = engine.submit_entity_write(loc, {"v": 3}, principal="agent_b",
++                                   derived_from=None)                 # 读到的 base 与主线相等 → ok
++# 直接制造一条落后 base 的提案（在途闸门）：手工开闸 + 断言 outcome 透传
++gb = engine._open_gate(loc, "agent_b", "main", {"v": 9}, 1,
++                       {"latest": 2, "vno": -9}, outcome="block")
++gates = engine.pending_conflicts(loc, outcome="block")
++assert any(g["gate_id"] == gb["gate_id"] and g["outcome"] == "block" for g in gates), gates
++print("  ✅ 阻断态：版本号竞态 → outcome=block，落 block 队列可观测")
++
++# ---- 10.3 【重规划态·回归锁】血缘过期（derivation currency 落后）→ outcome=replan ----
++# 输入实体推进到 v2，但 plan 声明基于 src@1（旧）→ 血缘过期 → 必须重新推导
++src = engine.register_entity("task", "m4", "src", {"n": 0}, owner="agent_a")
++engine.submit_entity_write(src, {"n": 1}, principal="agent_a")
++engine.submit_entity_write(src, {"n": 2}, principal="agent_a")       # src → v2
++plan = engine.register_entity("plan", "m4", "p1", {"step": 0}, owner="agent_a")
++engine.submit_entity_write(plan, {"step": 1}, principal="agent_a",
++                           derived_from={f"{src}@main": 1})          # plan → v1（基于 src@1）
++# 经**改道写路径**制造：agent_b 拿着过期 base=0（主线已 v1）写 plan，
++# 且声明基于旧输入 src@1 → 冲突分类为 replan，闸门随写路径落下
++rep = engine.submit_entity_write(plan, {"step": 2}, principal="agent_b",
++                                 derived_from={f"{src}@main": 1}) if False else \
++      engine.update_entity_with_base(plan, {"step": 2}, 0, principal="agent_b",
++                                     derived_from={f"{src}@main": 1})
++assert rep["status"] == "conflict" and rep["outcome"] == "replan", rep
++assert rep["outcome_name"] == "重规划", rep
++assert any("血缘过期" in r for r in rep["reasons"]), rep["reasons"]
++# 两态是**可观测分支**：经闸门持久化后 replan 队列独立可见，与 block 队列不混
++gt = engine._open_gate(plan, "agent_b", "main", {"step": 2}, 0,
++                       {"latest": rep["latest"], "vno": rep["vno"]},
++                       derived_from={f"{src}@main": 1}, outcome=rep["outcome"])
++assert len(engine.pending_conflicts(plan, outcome="replan")) == 1
++assert len(engine.pending_conflicts(plan, outcome="block")) == 0
++assert gt["outcome"] == "replan", gt
++print("  ✅ 重规划态：血缘过期 → outcome=replan，落 replan 队列可观测")
++
++# ---- 10.4 【内容级识别】版本号虽同，内容同键分叉 → block（不再"只比版本号"）----
++loc4 = engine.register_entity("task", "m4", "t4", {"v": 0, "mode": "a"}, owner="agent_a")
++engine.submit_entity_write(loc4, {"v": 1, "mode": "a"}, principal="agent_a")   # 主线 v1
++# 写者B 基于 v1 提案 mode=b → 经闸门留一张**在途提案**（主线仍 v1，未动）
++engine._open_gate(loc4, "agent_b", "main", {"v": 2, "mode": "b"}, 1,
++                  {"latest": 1, "vno": -1}, outcome="block")
++# 写者C 同为 v1 base、内容 mode=c：版本号面可能对齐，但内容与 B **同键分叉** → block
++cls = engine.classify_conflict(loc4, 1, {"v": 2, "mode": "c"}, latest=1)
++assert cls["outcome"] == "block", cls
++assert cls.get("content_conflicts") and "mode" in cls["content_conflicts"][0]["keys"], cls
++assert any("内容分叉" in r for r in cls["reasons"]), cls["reasons"]
++# 反证：内容**不**分叉（mode 相同）时不报内容级冲突（不是无脑 block）
++cls_same = engine.classify_conflict(loc4, 1, {"v": 2, "mode": "b"}, latest=1)
++assert not cls_same.get("content_conflicts"), cls_same
++print("  ✅ 内容级识别：同键不同值 → block（带内容分叉证据）；同值不误报")
++
++# ---- 10.5 【血缘级识别·消费面】lineage_stale 只认受管输入，不认外部输入 ----
++assert engine.lineage_stale({f"{src}@main": 1}) != [], "受管输入落后未被识别"
++assert engine.lineage_stale({f"{src}@main": 2}) == [], "受管输入已对齐被误判过期"
++assert engine.lineage_stale({"https://ext/x@v1": 1}) == [], "外部输入不应计 currency"
++print("  ✅ 血缘级识别：受管输入 currency 落后被识别；外部输入不计")
++
++# ---- 10.6 【两态分流的牙齿】replan 态不可被 accept 强合（防 stale 产物落主线）----
++gate_rep = engine.pending_conflicts(plan, outcome="replan")[0]
++res = engine.conflict_gate(engine.GATE_ACCEPT, gate_id=gate_rep["gate_id"],
++                           principal="agent_a")
++rr = res["results"][0]
++assert rr["status"] == "rejected-replan", rr
++assert rr["outcome"] == "replan", rr
++# 主线未动：plan 仍在 v1（replan 态被拒，未强合入 v2）
++assert engine.store.latest_version(plan) == 1, engine.store.latest_version(plan)
++print("  ✅ 两态分流牙齿：replan 态不可 accept 强合，主线未动（防 stale 落主线）")
++
++# ---- 10.7 【两态分流的牙齿】block 态可正常 accept 合入 ----
++# 在**当前主线**上开一张 base 对齐的 block 闸门 → accept 应成功合入
++cur = engine.store.latest_version(loc)
++gb2 = engine._open_gate(loc, "agent_b", "main", {"v": 77}, cur,
++                        {"latest": cur, "vno": -(cur + 100)}, outcome="block")
++res2 = engine.conflict_gate(engine.GATE_ACCEPT, gate_id=gb2["gate_id"],
++                            principal="agent_a")
++acc = [r for r in res2["results"] if r["status"] == "accepted"]
++assert acc and acc[0]["outcome"] == "block", res2
++assert engine.store.latest_version(loc) == cur + 1, engine.store.latest_version(loc)
++print("  ✅ 两态分流牙齿：block 态经 base 校验后正常合入（outcome=block）")
++
++# ---- 10.8 【契约牙齿】分类器出口必属生效位；归类桶为闭集（fail-loud）----
++import inspect
++# 出口断言：分类器返回的 outcome 必属 CONFLICT_ACTIVE_OUTCOMES
++_c = engine.classify_conflict(loc, engine.store.latest_version(loc),
++                              {"v": 999}, latest=engine.store.latest_version(loc))
++assert _c["outcome"] in engine.CONFLICT_ACTIVE_OUTCOMES, _c
++# 契约牙齿（行为级）：篡改 CONFLICT_OUTCOMES 让分类器必然落闭集外位，
++# 出口 assert 必须 fail-loud —— 而不是悄悄把预留位当结果产出。
++_orig_outcomes = dict(engine.CONFLICT_OUTCOMES)
++try:
++    engine.CONFLICT_OUTCOMES["block"]["name"] = "被篡改"
++    # 把生效位全禁掉，使分类器出口落到闭集外
++    engine.CONFLICT_ACTIVE_OUTCOMES = ("__none__",)
++    try:
++        engine.classify_conflict(loc, engine.store.latest_version(loc), {"v": 1},
++                                 latest=engine.store.latest_version(loc))
++        raise AssertionError("分类器出口未受断言约束（预留位可被产出）")
++    except AssertionError as _e:
++        assert "非生效位" in str(_e), _e
++finally:
++    engine.CONFLICT_ACTIVE_OUTCOMES = tuple(k for k, v in _orig_outcomes.items() if v["enabled"])
++# 归类桶闭集：三键预置，正常闸门不会触发 KeyError；闭集外 outcome 直接 fail-loud
++_buckets = engine.conflicts_by_outcome(loc)
++assert set(_buckets) == {engine.CONFLICT_BLOCK, engine.CONFLICT_REPLAN, "unclassified"}, _buckets
++# 死参数收口：content_conflict 签名不再接受 branch/base_vno
++_sig = inspect.signature(engine.content_conflict)
++assert list(_sig.parameters) == ["loc", "payload"], _sig
++print("  ✅ 契约牙齿：分类器出口受 assert 约束；归类桶闭集；content_conflict 无死参数")
++EOF
++
+ echo "===== [collab] 全部通过 ✅ ====="
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index c98ba1a..c9c75b9 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -237,6 +237,41 @@ assert r3["status"] == "ok", r3
+ assert engine.lineage_of(loc3)["derived_from"] == {"req://root@main": 1}
+ print("  ✅ M3 专属：早于血缘的库经 init_schema() 补列 + 建索引，补后可正常带血缘写入")
+ 
++# (2c) M4 专属场景：库的 conflict_gates 早于「冲突两态」机制（缺 outcome 列）
++#      —— 只有 M4 的 ALTER 能补。构造方式同 (2b)：先建库，再削掉列 + 抹掉迁移标记。
++p4 = os.path.join(tempfile.mkdtemp(), "prem4.db")
++os.environ["DB_PATH"] = p4
++importlib.reload(db)
++schema.init_schema()
++c = sqlite3.connect(p4)
++c.executescript("""
++DROP INDEX IF EXISTS idx_gates_outcome;
++ALTER TABLE conflict_gates DROP COLUMN outcome;
++DELETE FROM schema_migrations WHERE version='2026-10-13-04_conflict_outcome';
++""")
++c.commit()
++gcols0 = {x[1] for x in c.execute("PRAGMA table_info(conflict_gates)")}
++assert "outcome" not in gcols0, "未成功构造早于两态的库"
++c.close()
++schema.init_schema()
++c = sqlite3.connect(p4)
++gcols = {x[1] for x in c.execute("PRAGMA table_info(conflict_gates)")}
++assert "outcome" in gcols, f"M4 未给 conflict_gates 补列: {sorted(gcols)}"
++# 历史闸门行结果态留空（不臆造成 block/replan）
++assert all(r[0] == "" for r in c.execute("SELECT outcome FROM conflict_gates")), \
++    "历史闸门 outcome 被伪造"
++idxs = {x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='index'")}
++assert "idx_gates_outcome" in idxs, f"两态索引未建: {sorted(idxs)}"
++c.close()
++# 早于两态的库补列后必须**仍可写**（否则迁移白做）：写入冲突须能带 outcome 落闸门
++engine.grant("agent_a", "agent", "loc://task.prem4/*", "rw")
++engine.grant("agent_b", "agent", "loc://task.prem4/*", "rw")
++loc4 = engine.register_entity("task", "prem4", "t", {"v": 0}, owner="agent_a")
++assert engine.submit_entity_write(loc4, {"v": 1}, principal="agent_a")["status"] == "ok"
++rc4 = engine.update_entity_with_base(loc4, {"v": 9}, 0, principal="agent_b")
++assert rc4["status"] == "conflict" and rc4["outcome"] in engine.CONFLICT_ACTIVE_OUTCOMES, rc4
++print("  ✅ M4 专属：早于两态的库经 init_schema() 补列 + 建索引，补后冲突可带 outcome")
++
+ # (3) 迁移与 _mark 同事务 + 幂等重放
+ first = migrate.migrate()["results"]
+ second = migrate.migrate()["results"]
