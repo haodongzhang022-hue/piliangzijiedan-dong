@@ -1,8 +1,7 @@
-diff --git a/local-agent/collab/engine.py b/local-agent/collab/engine.py
-index 0a27eb9..6ff8006 100644
---- a/local-agent/collab/engine.py
-+++ b/local-agent/collab/engine.py
-@@ -169,16 +169,32 @@ def acl_rules():
+diff -ruN /tmp/m2gen/local-agent/collab/engine.py /tmp/dongjiagoushi/local-agent/collab/engine.py
+--- a/local-agent/collab/engine.py	2026-10-13 11:51:37.780414740 +0800
++++ b/local-agent/collab/engine.py	2026-10-13 11:51:11.200824888 +0800
+@@ -169,16 +169,32 @@
  
  # ---------- ④ 版本整合 ----------
  
@@ -39,7 +38,7 @@ index 0a27eb9..6ff8006 100644
  
  
  def update_entity(loc, payload, principal="data_admin", branch="main"):
-@@ -202,9 +218,27 @@ def update_entity(loc, payload, principal="data_admin", branch="main"):
+@@ -202,9 +218,27 @@
          return {"loc": loc, "vno": new_vno, "base": base}
  
  
@@ -68,7 +67,7 @@ index 0a27eb9..6ff8006 100644
      if not check_access(principal, loc, "w"):
          raise PermissionError(f"[collab] {principal} 无权写 {loc}")
      ent = store.get_entity(loc)
-@@ -213,8 +247,8 @@ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+@@ -213,8 +247,8 @@
      # 读 latest → 写新版本 必须在同一事务内（消除 TOCTOU 竞态）
      with db.transaction():
          latest = store.latest_version(loc, branch)
@@ -79,7 +78,7 @@ index 0a27eb9..6ff8006 100644
              cv = store.add_conflict_version(loc, payload, author=principal,
                                              branch=branch, parent_vno=base_vno)
              admin.record_event(principal, "version_conflict",
-@@ -234,6 +268,172 @@ def versions_of(loc):
+@@ -234,6 +268,176 @@
      return store.versions_of(loc)
  
  
@@ -226,11 +225,15 @@ index 0a27eb9..6ff8006 100644
 +        return {"gate_id": gid, "loc": loc, "status": "stale",
 +                "reason": "实体已不存在"}
 +    latest = store.latest_version(loc, branch)
-+    if latest > int(g["base_vno"]):
++    # 与 update_entity_with_base 同源判据（`!=`）：base 必须**恰好**等于主线。
++    # 不能用 `latest > base`——那样「base 领先主线」（快照过期到未来）会被
++    # 误判为可采纳，带着 parent_vno=base 写进主线，**静默覆盖**他人提交。
++    # 与 `_baseline_mismatch` 共用一处口径，杜绝第三处判据各自漂移。
++    if _baseline_mismatch(latest, g["base_vno"]):
 +        store.set_gate_status(gid, "stale")
 +        return {"gate_id": gid, "loc": loc, "status": "stale",
 +                "base": g["base_vno"], "latest": latest,
-+                "reason": "主线已前进，提案过期；不可采纳（拒绝覆盖他人提交）"}
++                "reason": "提案基线不等于主线，提案过期；不可采纳（拒绝覆盖他人提交）"}
 +
 +    with db.transaction():
 +        store.set_version_status(loc, g["proposal_vno"], "closed", branch)
@@ -252,7 +255,7 @@ index 0a27eb9..6ff8006 100644
  # ---------- ⑤ 小组提交 ----------
  
  def commit(group_loc, scope, entity_locs, base_versions, submitter="data_admin"):
-@@ -262,8 +462,8 @@ def merge_commit(commit_id):
+@@ -262,8 +466,8 @@
              details.append({"loc": loc, "status": "missing"})
              continue
          latest = store.latest_version(loc, "main")
@@ -263,10 +266,9 @@ index 0a27eb9..6ff8006 100644
              merged = False
              details.append({"loc": loc, "status": "conflict",
                              "base": base, "latest": latest})
-diff --git a/local-agent/collab/peer.py b/local-agent/collab/peer.py
-index ec70b77..2fbff07 100644
---- a/local-agent/collab/peer.py
-+++ b/local-agent/collab/peer.py
+diff -ruN /tmp/m2gen/local-agent/collab/peer.py /tmp/dongjiagoushi/local-agent/collab/peer.py
+--- a/local-agent/collab/peer.py	2026-10-13 11:51:35.828444861 +0800
++++ b/local-agent/collab/peer.py	2026-10-13 11:50:42.191269141 +0800
 @@ -26,6 +26,7 @@
  与 data/admin（消息管线）、scale/broker（横向消息）、data 实体（共享上下文）配合。
  """
@@ -275,7 +277,7 @@ index ec70b77..2fbff07 100644
  import threading
  import time
  
-@@ -41,6 +42,40 @@ except Exception:  # noqa: BLE001
+@@ -41,6 +42,40 @@
          collab_engine = None
  
  _lock = threading.Lock()
@@ -316,7 +318,7 @@ index ec70b77..2fbff07 100644
  # cohort 注册表: cohort_id -> { role, members:{agent_id:{specialty,status}}, mode, ... }
  _COHORTS = {}
  
-@@ -63,13 +98,16 @@ def _gid_for(etype, biz_key):
+@@ -63,13 +98,16 @@
          try:
              gid, _new = data_admin.register_gid(etype, biz_key)
              return gid
@@ -336,7 +338,7 @@ index ec70b77..2fbff07 100644
      return f"{etype}-{abs(hash(biz_key)) % 999999}"
  
  
-@@ -125,8 +163,10 @@ def spawn_cohort(role, lead_agent, size=1, mode="single",
+@@ -125,8 +163,10 @@
                  payload={"role": role, "mode": mode, "req": req},
                  parent_loc=f"loc://space.{space}", owner="data_admin",
              )
@@ -349,7 +351,7 @@ index ec70b77..2fbff07 100644
      return cohort_id
  
  
-@@ -249,8 +289,10 @@ def peer_message(cohort_id, from_agent, to_agent, body, topic="peer"):
+@@ -249,8 +289,10 @@
                  f"cohort:{cohort_id}:{topic}", {"from": from_agent, "body": body},
                  from_agent=from_agent, to_agent=to_agent,
              )
@@ -362,7 +364,7 @@ index ec70b77..2fbff07 100644
      return {"cohort": cohort_id, "from": from_agent, "to": to_agent, "body": body}
  
  
-@@ -306,8 +348,10 @@ def _agent_opinion(agent_id, specialty, problem, llm):
+@@ -306,8 +348,10 @@
                  f"问题：{problem}\n请给出 结论(可行/不可行/存疑) + 理由。",
              )
              return ("存疑", out) if "存疑" in out else ("可行", out)
@@ -375,11 +377,10 @@ index ec70b77..2fbff07 100644
      # 无 LLM 占位：按 agent 序号错开意见，制造可判定的分歧/共识场景
      h = abs(hash(f"{agent_id}:{problem}")) % 3
      if h == 0:
-diff --git a/local-agent/collab/store.py b/local-agent/collab/store.py
-index 2c5c4c9..1a468c5 100644
---- a/local-agent/collab/store.py
-+++ b/local-agent/collab/store.py
-@@ -262,6 +262,75 @@ def versions_of(entity_loc, limit=50):
+diff -ruN /tmp/m2gen/local-agent/collab/store.py /tmp/dongjiagoushi/local-agent/collab/store.py
+--- a/local-agent/collab/store.py	2026-10-13 11:51:37.780414740 +0800
++++ b/local-agent/collab/store.py	2026-10-13 11:50:42.191269141 +0800
+@@ -262,6 +262,75 @@
      return out
  
  
@@ -455,11 +456,10 @@ index 2c5c4c9..1a468c5 100644
  # ================= commits（小组提交） =================
  
  def add_commit(commit_id, group_loc, scope, entity_locs, base_versions, submitter,
-diff --git a/local-agent/data/schema.py b/local-agent/data/schema.py
-index 38a3e10..4c49937 100644
---- a/local-agent/data/schema.py
-+++ b/local-agent/data/schema.py
-@@ -197,6 +197,26 @@ SCHEMA_DDL = [
+diff -ruN /tmp/m2gen/local-agent/data/schema.py /tmp/dongjiagoushi/local-agent/data/schema.py
+--- a/local-agent/data/schema.py	2026-10-13 11:51:37.789414601 +0800
++++ b/local-agent/data/schema.py	2026-10-13 11:50:42.191269141 +0800
+@@ -197,6 +197,26 @@
      """,
      "CREATE INDEX IF NOT EXISTS idx_commits_group ON commits(group_loc)",
      "CREATE INDEX IF NOT EXISTS idx_commits_status ON commits(status)",
@@ -486,11 +486,10 @@ index 38a3e10..4c49937 100644
      # ---- 12. 需求（协作运作机制 · 一等实体，与任务/agent 解耦）----
      """
      CREATE TABLE IF NOT EXISTS requirements (
-diff --git a/local-agent/orchestrator.py b/local-agent/orchestrator.py
-index e49d85c..d33c6ac 100644
---- a/local-agent/orchestrator.py
-+++ b/local-agent/orchestrator.py
-@@ -70,6 +70,7 @@ def _fractal_develop(plan, req, llm, card, team):
+diff -ruN /tmp/m2gen/local-agent/orchestrator.py /tmp/dongjiagoushi/local-agent/orchestrator.py
+--- a/local-agent/orchestrator.py	2026-10-13 11:51:35.839444691 +0800
++++ b/local-agent/orchestrator.py	2026-10-13 11:50:42.191269141 +0800
+@@ -70,6 +70,7 @@
        - 支持按信号（专长缺口/卡点/高风险）触发差异化补位。
      """
      import fractal
@@ -498,7 +497,7 @@ index e49d85c..d33c6ac 100644
      from collab import peer
  
      plan_text = fractal.describe_plan(plan)
-@@ -78,6 +79,7 @@ def _fractal_develop(plan, req, llm, card, team):
+@@ -78,6 +79,7 @@
      dev_role = get_role("架构·开发")
      lead_role = get_role("架构·小组长")
      lines = [plan_text]
@@ -506,7 +505,7 @@ index e49d85c..d33c6ac 100644
  
      # ★ Issue #74：为每个小组建同岗位 cohort（差异化编队），
      #   开发实例数按 devs_per_team 恒定（"一套循环 N 个开发"），不按任务数膨胀——
-@@ -98,6 +100,12 @@ def _fractal_develop(plan, req, llm, card, team):
+@@ -98,6 +100,12 @@
      for t in plan["teams"]:
          cid = cohorts[t["team_id"]]
          sub_req = f"{req}\n（分形小组 {t['team_id']}，任务：{t['tasks']}）"
@@ -519,7 +518,7 @@ index e49d85c..d33c6ac 100644
          # 小组内同岗位开发真并行 + 互发消息（不再是串行 for）
          agents = peer.cohort_members(cid)
          if len(agents) <= 1:
-@@ -112,13 +120,28 @@ def _fractal_develop(plan, req, llm, card, team):
+@@ -112,13 +120,28 @@
              team_out = peer.team_parallel_execute(cid, t["tasks"], _dev)
              for aid, out in team_out.items():
                  lines.append(f"--- {t['team_id']}·{aid} 开发输出 ---\n{out}")
@@ -548,11 +547,10 @@ index e49d85c..d33c6ac 100644
      relay.log(card, "[分形] 多小组同岗并行开发+整合完成，统一向上交付")
      return card["output"]
  
-diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
-index 48d86b0..818b150 100755
---- a/local-agent/tests/test_collab.sh
-+++ b/local-agent/tests/test_collab.sh
-@@ -161,4 +161,167 @@ assert getattr(db._thread_local, "tx_depth", 0) == 0
+diff -ruN /tmp/m2gen/local-agent/tests/test_collab.sh /tmp/dongjiagoushi/local-agent/tests/test_collab.sh
+--- a/local-agent/tests/test_collab.sh	2026-10-13 11:51:37.783414694 +0800
++++ b/local-agent/tests/test_collab.sh	2026-10-13 11:51:04.716924366 +0800
+@@ -161,4 +161,186 @@
  print("  ✅ 事务底座 tx_depth 归零 + 回滚/嵌套提交 通过")
  EOF
  
@@ -628,6 +626,25 @@ index 48d86b0..818b150 100755
 +assert d4["results"][0]["status"] == "stale", d4
 +assert engine.store.get_entity(loc4)["payload"]["v"] == 2, "过期提案覆盖了主线"
 +print("  ✅ accept 过 base 校验：主线已前进则 stale，不覆盖他人提交")
++
++# ---- 8.4b accept 的 base 校验必须与 update 同口径（!=）----
++#      8.4 只覆盖了「base 落后主线」（latest > base 也能抓住）；
++#      真正漏网的是「base **领先**主线」这一面 —— 闸门里出现这种记录是
++#      真实可达的（_open_gate 把 base_vno 原样落库），而 `latest > base`
++#      在此为 False → 误判可采纳 → 带 parent_vno=base 写进主线 → 静默覆盖。
++#      教训同 8.2b：只覆盖判据一面 = 假绿，两面都要钉。
++loc4b = engine.register_entity("task", "m2", "t_stale_ahead", {"v": 1}, owner="agent_a")
++r4b = engine.update_entity_with_base(loc4b, {"v": 7}, 5, principal="agent_a")
++assert r4b["status"] == "conflict", r4b          # base(5) 领先主线(1)
++g4b = engine._open_gate(loc4b, "agent_a", "main", {"v": 7}, 5, r4b)
++assert g4b["base_vno"] == 5 and engine.store.get_entity(loc4b)["payload"]["v"] == 1
++d4b = engine.conflict_gate(engine.GATE_ACCEPT, gate_id=g4b["gate_id"],
++                           principal="architect")
++assert d4b["results"][0]["status"] == "stale", \
++    f"base(5) 领先主线(1) 的提案被 {d4b['results'][0]['status']} —— 判据漏网，覆盖主线"
++assert engine.store.get_entity(loc4b)["payload"]["v"] == 1, "领先基线的过期提案覆盖了主线"
++assert engine.store.get_gate(g4b["gate_id"])["status"] == "stale", "闸门未置 stale"
++print("  ✅ accept 过 base 校验：base 领先主线也 stale，不覆盖主线")
 +
 +# ---- 8.5 accept 在 base 有效时合入主线（提案必须「已被 rebase 到主线」）----
 +#      合法可采纳的提案 = 提案 base 等于当前主线。构造法：

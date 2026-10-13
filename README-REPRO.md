@@ -54,7 +54,7 @@ git apply ../piliang/docs/research/2026-10-13-M2-write-path-routing.patch       
 | P5 `gapD-fix-registry-ddl` | `data/migrate.py` `data/schema.py` `tests/test_data_layer.sh` | +197 / −18 |
 | P6 `gapD-fix-ddl-selfheal` | `data/schema.py` `tests/test_data_layer.sh` | +4 / −2 |
 | P7 `gapD-fix-selfheal-lock` | `tests/test_data_layer.sh` | +48 / −0 |
-| **M2** `M2-write-path-routing` | `collab/engine.py` `collab/store.py` `collab/peer.py` `data/schema.py` `orchestrator.py` `tests/test_collab.sh` | **+537 / −18** |
+| **M2** `M2-write-path-routing` | `collab/engine.py` `collab/store.py` `collab/peer.py` `data/schema.py` `orchestrator.py` `tests/test_collab.sh` | **+560 / −18** |
 | M5 `2026-10-11-M5-event-sourcing` | `data/repository.py` `tests/test_data_layer.sh` | +199 / −1 |
 
 ---
@@ -128,7 +128,8 @@ PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移 / 第 9 组迁�
   把快路径判据改回硬编码 `M1/M2` → 新增的「注册表迁移不被静默跳过」断言 **RED**。
 - 第 10 组是 DDL 循环的回归锁：去掉 `schema.py` 的 DDL 指纹快路径 → **RED**。
 - 第 11 组是 DDL 自愈的回归锁：判据退回只看指纹 / `ddl_pending()` 变瞎 → **RED**。
-- **第 8 组（M2）是写路径接线的回归锁**，9 条断言覆盖：改道有调用痕迹、
+- **第 8 组（M2）是写路径接线的回归锁**，10 条断言覆盖：改道有调用痕迹、
   同 base 并发不静默覆盖、**基线领先主线也判冲突**、冲突进闸门不落主线、
-  `accept` 过 base 校验（过期 → stale）、越权写被拒、`peer.py` 无裸 `except: pass`。
-  对应 7 发变异（判据 `!=` / 基线口径 / 闸门 / 权限 / 降级留痕）**全部 RED**。
+  `accept` 过 base 校验（**落后 / 领先两面**，过期 → stale）、越权写被拒、
+  `peer.py` 无裸 `except: pass`。
+  对应 8 发变异（判据 `!=` / 基线口径 / 闸门 / 闸门 accept 判据 / 权限 / 降级留痕）**全部 RED**。

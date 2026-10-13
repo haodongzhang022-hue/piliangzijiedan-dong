@@ -10,7 +10,7 @@
 
 ## 0. 结论先说
 
-M2 交付 **+537 / −18**（6 文件），在 P1..P7 基线上 `git apply` **clean**。
+M2 交付 **+560 / −18**（6 文件），在 P1..P7 基线上 `git apply` **clean**。
 `test_collab.sh`（含新增第 8 组）/`test_data_layer.sh` **双 RC=0**；
 7 发变异测试**全部 RED**（有牙齿）；11 支复现脚本无回退。
 
@@ -43,7 +43,7 @@ checkout → update_entity_with_base → commit → merge_commit
 | 新增 | 作用 |
 |---|---|
 | `submit_entity_write(loc, payload, principal, branch)` | **唯一写入入口**：checkout 取基线 → update 写版本（带冲突检测）→ commit+merge 整合进主线；冲突则开闸门 |
-| `conflict_gate(action, loc/gate_id, principal)` | 受理闸门裁决：`accept`（经 base 校验合入）/ `replan`（打回，主线不动） |
+| `conflict_gate(action, loc/gate_id, principal)` | 受理闸门裁决：`accept`（经 base 校验合入，判据复用 `_baseline_mismatch`）/ `replan`（打回，主线不动） |
 | `pending_conflicts(loc)` | 未决冲突队列（受理方工作台数据源） |
 | `_current_baseline(loc, branch)` | **基线唯一定义**，`checkout` 与 `update` 共用（杜绝两处口径分歧） |
 | `_baseline_mismatch(latest, base)` | 冲突判据 `!=`（见 §3） |
@@ -82,9 +82,9 @@ peer_message（消息未落库） / _agent_opinion（LLM 故障降级占位）
 `admin.record_event`（数据层可用时落库）。**不抛异常**（同岗协作是尽力而为），
 但**绝不静默**。
 
-### 2.6 `tests/test_collab.sh` —— 新增第 8 组（+163/−0）
+### 2.6 `tests/test_collab.sh` —— 新增第 8 组
 
-9 条断言，见 §4。
+**10 条断言**，见 §4。
 
 ---
 
@@ -122,18 +122,27 @@ return int(latest or 0) != int(base_vno or 0)   # base 必须恰好等于主线
 同时把 `checkout()` 的基线口径收敛到 `_current_baseline()`（只认版本表主线，
 新实体 base=0），`merge_commit()` 的 base 校验也统一为 `!=`。
 
-**三处判据同源**，M2 的改道链路才自洽。
+**四处判据同源**（`update` / `checkout` / `merge_commit` / **闸门 `accept`**），
+M2 的改道链路才自洽。
+
+> **复审补齐（本 PR 内第二次返工）**：`_apply_gate()` 的 accept 校验最初**没跟上**
+> `!=`，仍是 `latest > base` —— 这是同一漏洞的**第三处现场**。代码评审实跑抓到：
+> 走真实公开入口（`update_entity_with_base(base=5)` → `conflict` → `_open_gate`
+> → `conflict_gate(accept)`）得到 **`accepted`，主线 payload 从 `{'v':1}` 被覆盖成
+> `{'v':7}`**。已改为复用 `_baseline_mismatch()`（与 `update` 逐字同源），
+> 并补 8.4b 断言钉死。**教训复用 §7：只覆盖判据一面 = 假绿；这次多覆盖了「领先」面。**
 
 ---
 
-## 4. 第 8 组回归（9 条断言，逐条都有实跑）
+## 4. 第 8 组回归（10 条断言，逐条都有实跑）
 
 ```
 ✅ 改道 checkout→update→merge 有真实调用痕迹（commit 真进了 merged 队列）
 ✅ 同 base 三写者：1 ok + 2 conflict，主线不被静默覆盖
 ✅ 基线领先主线时判 conflict，不静默覆盖            ← §3 缺陷的回归锁
 ✅ 冲突进闸门不落主线；replan 后主线仍未动
-✅ accept 过 base 校验：主线已前进则 stale，不覆盖他人提交
+✅ accept 过 base 校验：主线已前进则 stale，不覆盖他人提交   （判据「落后」面）
+✅ accept 过 base 校验：base 领先主线也 stale，不覆盖主线    ← 复审补钉（判据「领先」面）
 ✅ accept 过 base 校验：未 rebase → stale；rebase 后 → 合入并置 closed
 ✅ 无写权限写入被拒，未产生落盘
 ✅ merge_commit 的 base 校验与 update 同口径：落后/领先都 conflict，相等才 merged
@@ -142,7 +151,7 @@ return int(latest or 0) != int(base_vno or 0)   # base 必须恰好等于主线
 
 ---
 
-## 5. 变异测试（拆掉修法，看转不转红）—— 7 发全部 RED
+## 5. 变异测试（拆掉修法，看转不转红）—— 8 发全部 RED
 
 前置：P1..P7 → 再打 M2 → 对生产代码注入变异 → 跑第 8 组。
 
@@ -155,6 +164,9 @@ return int(latest or 0) != int(base_vno or 0)   # base 必须恰好等于主线
 | MUT-E | `peer.py` 恢复裸 `except: pass` | **RED** `失败被静默吞掉，未登记降级：[]` |
 | MUT-F | `merge_commit` 口径退回 `>` | **RED** `声明 base=2 领先主线=1 却 merged` |
 | MUT-G | 改道绕过写权限校验 | **RED** 越权写进了库 |
+| MUT-H | 闸门 `accept` 判据退回 `>` | **RED** `base(5) 领先主线(1) 的提案被 accepted —— 判据漏网，覆盖主线` |
+
+> **8 发全 RED**（复审补 MUT-H：把 `_apply_gate` 改回 `latest > base` → 8.4b 立刻转红）。
 
 > 变异已全部回滚，工作树干净（复跑第 8 组恢复全绿）。
 
@@ -184,6 +196,10 @@ test_dispatch_engine.sh RC=0
 
 **M2 未引入任何回退** —— 与 P1..P7 基线逐支一致。
 
+> **复审口径（本次返工后重跑）**：全新 `git clone` → `e087f5f` → **9 段 patch 逐段
+> `git apply` clean**（P1..P7 → M5 → M2）→ 8 套测试全 `RC=0`（第 8 组 10 条断言）
+> → 12 支脚本 11 PASS + `pg_tx_path` rc=2（环境早退，归 CP1-b）。数字无变化。
+
 ---
 
 ## 7. 诚实的弯路（没瞒）
@@ -200,8 +216,13 @@ test_dispatch_engine.sh RC=0
    误以为「主线停在 base 就能采纳」——实际要把提案 base **rebase 到主线**才可采纳，
    否则按设计就该 `stale`。改对了，且顺手把 `stale` 也变成断言。
 
+5. **闸门 `accept` 判据漏网（第三处现场）**。我在 PR 里高调宣布「三处判据已统一为
+   `!=`」，但**闸门里那处没改**。更糟的是 8.4/8.5 只覆盖了「落后」面，
+   所以漏网**又被自己的测试放过一次** —— 直到代码评审走真实公开入口实跑才暴露。
+   补法：`_apply_gate` 直接复用 `_baseline_mismatch()`（不再抄判据），并加 8.4b 钉「领先」面。
+
 教训写进第 8 组注释：**回归锁要构造「判据两面都对不上」的用例才有牙齿**，
-只覆盖正确路径=假绿。
+只覆盖正确路径=假绿。**同一条判据有 N 处现场时，光看「我改了几处」不算数 —— 要看「还有几处能漂移」。**
 
 ---
 
@@ -224,4 +245,5 @@ CP1-b(#14) ∥ 并行，不挡主链
 ```
 
 一句话：**写路径这次是真接上了 —— 有调用痕迹、冲突有闸门、失败会喊。
-顺手揪出 M1 漏掉的一面：基线领先也会静默覆盖，已钉成回归锁。**
+顺手揪出 M1 漏掉的一面：基线领先也会静默覆盖；复审又揪出闸门里那处判据没跟上
+同一修的第三处现场 —— 两处都已钉成回归锁（8.2b / 8.4b）。**
