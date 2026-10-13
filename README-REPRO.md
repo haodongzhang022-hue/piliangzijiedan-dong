@@ -1,6 +1,6 @@
 # 差距 D 复现环境说明（README-REPRO）
 
-> 交付物：**报告 + 9 段 patch（P1..P7 差距 D 修法 · M5 · M2 写路径接线）+ 12 个复现脚本**，全部针对上游仓库
+> 交付物：**报告 + 10 段 patch（P1..P7 差距 D 修法 · M5 · M2 写路径接线 · M3 血缘）+ 12 个复现脚本**，全部针对上游仓库
 > `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树。**本仓库不含 `local-agent/`**，
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
@@ -37,11 +37,12 @@ git apply ../piliang/docs/research/2026-10-09-gapD-fix-ddl-selfheal.patch      #
 git apply ../piliang/docs/research/2026-10-09-gapD-fix-selfheal-lock.patch     # P7 自愈回归锁（第 11 组信号灯）
 git apply ../piliang/docs/research/2026-10-11-M5-event-sourcing.patch           # M5 事件溯源语义（第 12 组信号灯）
 git apply ../piliang/docs/research/2026-10-13-M2-write-path-routing.patch       # M2 写路径接线（DD-4 · 改道 + 冲突闸门）
+git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch      # M3 血缘字段 derived_from（DD-2 · 强制 + 反查 + 回溯）
 ```
 
 > 注：P1..P7 是**差距 D（M1）**的交付物；`M5` 是**独立旁链**（`data/repository.py`，
 > 与主链无代码耦合）；**M2 是主链接线**（`collab/` + `orchestrator.py`）。
-> 三者基线都是 **P1..P7**，`M2` 需**最后** apply。
+> 三者基线都是 **P1..P7**，`M2` → `M3` 依次**最后** apply（M3 基线 = P1..P7 + M5 + M2）。
 
 实测行数（`git apply --numstat`，以 patch 为准）：
 
@@ -56,6 +57,7 @@ git apply ../piliang/docs/research/2026-10-13-M2-write-path-routing.patch       
 | P7 `gapD-fix-selfheal-lock` | `tests/test_data_layer.sh` | +48 / −0 |
 | **M2** `M2-write-path-routing` | `collab/engine.py` `collab/store.py` `collab/peer.py` `data/schema.py` `orchestrator.py` `tests/test_collab.sh` | **+560 / −18** |
 | M5 `2026-10-11-M5-event-sourcing` | `data/repository.py` `tests/test_data_layer.sh` | +199 / −1 |
+| **M3** `2026-10-13-M3-derived-from-lineage` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `orchestrator.py` `tests/test_collab.sh` `tests/test_data_layer.sh` `tests/test_peer_collab.sh` | **+425 / −31** |
 
 ---
 
@@ -122,7 +124,13 @@ done
 ```bash
 PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth 归零 / 第 8 组写路径接线（M2）/ 第 9 组血缘（M3）
 PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移（含 M3 血缘补列）/ 第 9-11 组 DDL / 第 12 组事件溯源
+PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 plan 血缘**（M3 第 9 发变异的唯一牙齿）
 ```
+
+> **M3 变异测试的「牙齿集合」= 上面三个套件，缺一不可。**
+> 实测（2026-10-14 复核）：把 `orchestrator.py` 的主链 `derived_from` 拆掉后，
+> `test_collab.sh` / `test_data_layer.sh` **双双仍 RC=0**（`orchestrator.py` 不在其覆盖内），
+> **只有 `test_peer_collab.sh` 转 RED**。少跑主链套件，「主链不传血缘」这一发就是假 RED。
 
 - 第 9 组是 🔴1 的回归锁：去掉 `migrate.py` 的只读快路径 → **RED**；
   把快路径判据改回硬编码 `M1/M2` → 新增的「注册表迁移不被静默跳过」断言 **RED**。

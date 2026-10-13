@@ -103,24 +103,52 @@ ADR §2 复核：全仓 grep `derived_from|lineage|derivation` **0 命中**。
 ```
 e087f5f → P1..P7 → M5 → M2 → M3    逐段 git apply     clean（10/10）
 test_collab.sh（9 组）  RC=0    test_data_layer.sh（12 组）  RC=0
-test_peer_collab.sh     RC=0（含主链 plan 血缘断言）
+test_peer_collab.sh     RC=0（含主链 plan 血缘断言 · 第 9 发变异的牙齿来源）
 test_local_agent/dispatcher/ops_sim/engine/dispatch_engine  RC=0
 12 支复现脚本           11 PASS + pg_tx_path fail-loud（rc=2 缺 sqlalchemy 早退）
 ```
 
-**变异测试 9 发全 RED**：
+**变异测试 9 发全 RED**（下表「牙齿」列 = 该变异被哪个套件咬住，逐个复核实跑所得）：
 
-| # | 变异 | 结果 |
-|---|---|---|
-| 1 | `require_lineage` 强制校验拆掉 | RED |
-| 2 | `submit_entity_write` 拆掉 plan 产物校验 | RED |
-| 3 | `add_version` 忽略 `derived_from`（写死 `{}`） | RED |
-| 4 | 反查 `versions_derived_from` 恒空 | RED |
-| 5 | `trace_lineage` 恒返回空（回溯断链） | RED |
-| 6 | M3 迁移不补列 | RED |
-| 7 | `commit` 强制校验写 null | RED |
-| 8 | plan 血缘品类不识别（强制范围架空） | RED |
-| 9 | 主链 orchestrator 不传 `derived_from` | RED |
+| # | 变异 | 结果 | 牙齿（咬住它的套件） |
+|---|---|---|---|
+| 1 | `require_lineage` 强制校验拆掉 | RED | `test_collab.sh` |
+| 2 | `submit_entity_write` 拆掉 plan 产物校验 | RED | `test_collab.sh` |
+| 3 | `add_version` 忽略 `derived_from`（写死 `{}`） | RED | 三套件全咬 |
+| 4 | 反查 `versions_derived_from` 恒空 | RED | `test_collab.sh` |
+| 5 | `trace_lineage` 恒返回空（回溯断链） | RED | `test_collab.sh` |
+| 6 | M3 迁移不补列 | RED | `test_data_layer.sh` |
+| 7 | `commit` 强制校验写 null | RED | `test_collab.sh` |
+| 8 | plan 血缘品类不识别（强制范围架空） | RED | `test_collab.sh` |
+| 9 | 主链 orchestrator 不传 `derived_from` | RED | **`test_peer_collab.sh`** |
+
+> **口径修正（复核发现）**：初稿把「9 发全 RED」笼统挂在 `test_collab.sh` /
+> `test_data_layer.sh` 双套件上，**不准确**——第 9 发（主链血缘）拆掉后，
+> 这两个套件**仍 RC=0**（`orchestrator.py` 不在它们的覆盖里），
+> 真正咬住它的只有 **`test_peer_collab.sh`** 新增的主链血缘断言。
+> 即：**MUT-9 的牙齿来自主链套件，主链套件必须留在变异测试集合里**，
+> 否则第 9 发的「RED」是纸面结论。上表已按实测逐条标出牙齿归属。
+
+---
+
+## 4b. 复核返工（2026-10-14 · 独立重跑）
+
+「继续做 M3」的复核要求是**不采信报告自述、逐条重跑**。实测结论：
+
+- **patch 与套件：自述属实。** 真 clone 上游 → P1..P7 → M5 → M2 → M3，
+  `git apply` **10/10 clean**；净增量实测 **+425 / −31**（8 文件，与自述一致）；
+  三套件 RC=0；12 支脚本 **11 PASS** + `pg_tx_path` fail-loud
+  （装 `sqlalchemy` 后 `rc=1`，报出 `_GeneratorContextManager` 缺陷本体 ×3，与口径一致）。
+- **9 发变异：结论对，但「扣在哪个套件上」的表述错了。** 逐发重跑后，
+  9 发**确实全 RED**，但第 9 发（主链 `orchestrator` 不传 `derived_from`）
+  的牙齿**只来自 `test_peer_collab.sh`**——`test_collab.sh` / `test_data_layer.sh`
+  在该变异下**双双仍 RC=0**（`orchestrator.py` 不在它们覆盖内）。
+  已完成两处订正：§4 变异表加「牙齿」列逐条标注；`README-REPRO.md` §5
+  明确「**变异测试的牙齿集合 = 三个套件，缺一不可**」。
+
+> 为什么这个区别重要：若复核者只跑双套件（`test_collab` + `test_data_layer`）验证第 9 发，
+> 会看到一个**假 GREEN**，进而误判「主链血缘没有锁」。**变异测试的测试集合必须写死在口径里**——
+> 这次踩的坑与 §5 弯路二（断言落在恒 skip 的空库路径 = 假绿）是同一类：**没跑到的地方就是假绿**。
 
 ---
 
