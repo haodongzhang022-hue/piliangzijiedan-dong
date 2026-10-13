@@ -83,7 +83,7 @@
 |---|---|---|---|---|---|
 | M1 写路径事务化（差距 D） | `collab/store.py` | 原子化 `update_entity_with_base` | `db.transaction()` | LOW | `done`（CP1-a 放行） |
 | M2 写路径接线（差距 C） | `orchestrator` 写路径 | 写入走 `checkout→update→merge` | M1 | HIGH | `done`（#8 · patch 交上游） |
-| M3 血缘字段（差距 B） | `store` schema | plan/提交带 `derived_from` | M2 | MEDIUM | `todo` |
+| M3 血缘字段（差距 B） | `store` schema | plan/提交带 `derived_from` | M2 | MEDIUM | `done`（#9 · patch 交上游） |
 | M4 decision conflict（差距 A） | `collab/engine.py` | 阻断/重规划两态 | M3 | MEDIUM | `todo` |
 | M5 事件溯源语义（DD-5） | `data/repository.py` | append-only + replay 校验 | — | LOW | `done`（#11 · 已合入 main） |
 | M6 回归测试 | `tests/test_collab.sh` | 并发写入不产生重复 vno | M1-M4 | HIGH | `todo` |
@@ -183,4 +183,24 @@ M2（写路径接线 · 差距 C / DD-4）已落地为 patch，**在 P1..P7 基�
 
 > 凭据全文 → `docs/research/2026-10-13-M2-write-path-routing.md`
 > patch → `docs/research/2026-10-13-M2-write-path-routing.patch`
+> 口径：数字**唯一源 = `README-REPRO.md` 第 4 节**。
+
+---
+
+## 12. M3 交付记录（2026-10-13 补记）
+
+M3（血缘字段 · 差距 B / DD-2）已落地为 patch，在 **P1..P7 + M5 + M2 基线**上 `git apply` **clean**。
+
+| 项 | 结果 |
+|---|---|
+| 净增量 | **+425 / −31**（8 文件） |
+| 血缘工具 | `collab/engine.py`：`require_lineage` / `lineage_of` / `lineage_of_commit` / `trace_lineage` / `lineage_dependents` |
+| 强制范围 | `plan` / `commit` 两类**在产物边界**强制；原语层缺省回落成推导边（**不写 null**） |
+| 存储与迁移 | `versions` / `commits` 加 `derived_from`；M3 迁移补列 + 建索引（**排在补列之后**）；历史行留 `{}`（不伪造） |
+| 主链接线 | `orchestrator._fractal_develop` plan 带**需求血缘**写入 |
+| 回归 | `test_collab.sh`（9 组）/ `test_data_layer.sh`（12 组）**双 RC=0**；主链 `test_peer_collab.sh` RC=0 |
+| 变异测试 | **9 发全 RED**（强制校验 / plan 边界 / 血缘落库 / 反查 / 回溯 / M3 迁移 / 提交校验 / 血缘品类 / 主链血缘） |
+
+> 凭据全文 → `docs/research/2026-10-13-M3-derived-from-lineage.md`
+> patch → `docs/research/2026-10-13-M3-derived-from-lineage.patch`
 > 口径：数字**唯一源 = `README-REPRO.md` 第 4 节**。
