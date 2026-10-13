@@ -133,3 +133,20 @@ PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移 / 第 9 组迁�
   `accept` 过 base 校验（**落后 / 领先两面**，过期 → stale）、越权写被拒、
   `peer.py` 无裸 `except: pass`。
   对应 8 发变异（判据 `!=` / 基线口径 / 闸门 / 闸门 accept 判据 / 权限 / 降级留痕）**全部 RED**。
+
+---
+
+## 6. 基线漂移说明（2026-10-14 补记）
+
+`local-agent/` 子树的**实际工作基线不是 `e087f5f`**，而是
+`../../local-agent` 这一行的落地版（monorepo 拆分前的状态）：
+
+- 相对 `e087f5f`，它**没有** `data/migrate.py`，`data/db.py` 也没有 `BEGIN IMMEDIATE`；
+- 因此 **P2..P7 需要 `data/migrate.py` 的补丁，直接打会 reject**；
+  P1 可 clean apply，但打进的是「缺 migrate 的树」，语义与本文档不一致。
+
+**复跑要拿到本文档第 4 节矩阵的结果，必须用 `e087f5f` 作基线**（见第 1 节）。
+本仓库工作区当前不是 `e087f5f` 树，这点别踩：拿工作区当基线复跑，
+会得到「P2..P7 打不上 / M1 修复不生效」的假失败。
+
+> 结论不变：**口径唯一源仍是第 4 节矩阵**，它以 `e087f5f` + P1..P7 为准。
