@@ -90,11 +90,14 @@ ADR §2 复核：全仓 grep `derived_from|lineage|derivation` **0 命中**。
 | # | 标准 | 结果 |
 |---|---|---|
 | 1 | plan / 提交写入带 `derived_from`，且**可反查** | ✅ 第 9.1 组：写入带血缘；`lineage_dependents()` 反查命中；主链 `test_peer_collab` 断言 plan 血缘指向需求 |
-| 2 | 缺 `derived_from` 的强制类产物**被拒**（不静默补 null） | ✅ 第 9.2/9.6 组：`require_lineage` 对 plan/commit 抛错；原语层回落也**不写 null** |
+| 2 | 缺 `derived_from` 的强制类产物**被拒**（不静默补 null） | ✅ 结论仍成立，但**口径需收窄**：`plan` 经 `submit_entity_write` **真拒**；`commit()` 入口因先兜底而**不拒**（记回落推导边，非补 null）。见 §4c |
 | 3 | 血缘查询**可沿链回溯** | ✅ 第 9.4 组：B 基于 A → `trace_lineage(B)` 回溯到 A（带环路保护） |
 | 4 | 测试套件全绿 + **新增血缘回归锁（去掉写入 → RED）** | ✅ 8 套 RC=0；第 9 组 6 条断言；**9 发变异全 RED** |
 
 **4/4 达标。**
+> 标准 ② 的一个口径注脚（§4c）：**「被拒」当前只在 plan 入口硬成立**；
+> `commit()` 入口回落成实体父版本推导边（**不写 null、不伪造**，故不违约），
+> 但与 plan 同属强制类却口径不一。不阻塞 M3，留给 M4/小单收口。
 
 ---
 
@@ -152,6 +155,73 @@ test_local_agent/dispatcher/ops_sim/engine/dispatch_engine  RC=0
 
 ---
 
+## 4c. 复核补记（2026-10-14 二次复核 · CodeBuddy）
+
+人类要求「审查完备性、是否完成 M3」。本轮**独立复跑**（不采信本报告自述）结论如下。
+
+### 复跑凭据（全部本机实跑）
+
+| 项 | 结果 |
+|---|---|
+| `e087f5f` → P1..P7 → M5 → M2 → M3 逐段 `git apply` | **10/10 clean** ✅ |
+| M3 净增量（`git diff --numstat`，基线 = P1..P7+M5+M2） | **+425 / −31**（8 文件）✅ 与自述一致 |
+| `test_collab.sh` / `test_data_layer.sh` / `test_peer_collab.sh` / `test_local_agent.sh` | **4/4 RC=0** ✅ |
+| 套件断言数增量（M3 前 → 后） | test_collab ✅18→24；test_data_layer ✅29→30 ✅ |
+| **9 发变异逐发重跑** | **9/9 RED**，且「牙齿」归属逐条复核**与本报告 §4 表一致** ✅ |
+
+**MUT-9（主链 `orchestrator` 不传 `derived_from`）的牙齿归属已被独立证实**：
+拆掉后 `test_collab.sh` / `test_data_layer.sh` **双双 GREEN**，
+**只有 `test_peer_collab.sh` 转 RED**——本报告 §4 的口径修正属实，
+`README-REPRO.md` §5「牙齿集合 = 三套件」这条钉得对。
+
+### 新发现：`commit` 入口的强制校验不可达（🟡，不阻塞合入）
+
+复核时逐入口验证「缺血缘的强制类产物被拒」，发现**两个入口的行为不一致**：
+
+| 入口 | 缺血缘时 | 是否真拒 |
+|---|---|---|
+| `submit_entity_write()` 写 plan 实体 | 抛 `ValueError` | ✅ 真拒 |
+| `engine.require_lineage("commit", ...)` 直接调 | 抛 `ValueError` | ✅ 真拒 |
+| **`engine.commit(...)` 缺血缘** | **接受，回落成 `{实体 loc@main: 父版本}`** | ⚠️ **不拒** |
+
+原因：`commit()` 在调 `require_lineage` **之前**已经把空血缘回落兜底了——
+
+```python
+if not isinstance(derived_from, dict) or not derived_from:
+    derived_from = {f"{l}@main": int(v or 0)
+                    for l, v in zip(entity_locs, base_versions)}   # ← 先兜底
+require_lineage("commit", commit_id, derived_from)                 # ← 恒定非空，永不触发
+```
+
+即 `commit()` 这个入口上的 `require_lineage("commit", ...)` 是**死检查**：
+传 `None` / `{}` 都进不来。实测 `derived_from=None` / `{}` / `{"x":1}` 三种输入全部被接受。
+
+**为什么 9 发变异没抓到它**：第 7 发变异（`commit` 校验写 null）改的是
+`store.add_commit(... derived_from=...)` 的**落库参数**，不是入口兜底；
+第 9.6 组断言测的是**直接调 `require_lineage`**。两者都绕开了
+「经 `commit()` 入口、不带血缘」这条真路径——**又是「没跑到的地方就是假绿」**。
+
+**影响判定（🟡 不阻塞 M3 合入）**：
+
+- 验收标准 ② 的字面是「缺 `derived_from` 的强制类产物被拒（不是静默补 null）」。
+  `commit` 入口**确实不是写 null**——它记的是一条有意义的推导边（提交基于这些实体父版本），
+  仍可反查、可回溯，语义上**没有伪造血缘**，故不构成「静默补 null」违约。
+- 但它与 plan 入口的**口径不一致**：同为 DD-2 强制类，plan 硬拒、commit 却回落。
+  报告 §2.4 又说「**plan 属强制血缘类，主链不声明就被拒**」，
+  容易让人以为 commit 也一样硬拒——**这条表述需要收窄为「仅 plan 入口硬拒」**。
+- 实测该差异**不影响任何现有信号灯**：把 `commit()` 的入口兜底去掉（MUT-9b），
+  `test_collab.sh` 第 5 组立刻 RED（`commit 类产物缺血缘` 抛错），说明
+  「提交入口硬拒」这条**会**被咬住，只是**当前没有断言测它**。
+
+**建议（留给 M4 或单独小单，不在本 PR 动生产代码）**：
+
+1. 二选一定口径 —— 要么删掉 `commit()` 的入口兜底、与 plan 同口径硬拒；
+   要么明确「commit 允许回落成实体父版本」并写进报告，别让 §2.4 的表述误导。
+2. 补一条断言：**经 `commit()` 入口、显式 `derived_from=None`** 的行为写死，
+   这样两种选择都有锁。**注意牙齿集合仍是三套件**（此断言落在 `test_collab.sh`）。
+
+---
+
 ## 5. 诚实的弯路
 
 ### 弯路一：原语层硬拒 → 打断既有调用方（超出 DD-2 范围）
@@ -171,7 +241,8 @@ DD-2 写的是「**先只覆盖 plan / 提交两类产物**」。原语层是所
 
 - **原语层（store）**：缺省**回落**成天然推导边（版本→父版本 / 提交→实体父版本），
   血缘**照记、照可反查、绝不写 null**——把「父子版本」这条本来就存在的推导边显式化；
-- **产物边界（engine）**：`plan` / `commit` 类产物**必须显式声明**，缺则抛错拒绝。
+- **产物边界（engine）**：`plan` 类产物**必须显式声明**，缺则抛错拒绝；
+  `commit` 入口当前**先回落**（§4c）——同属强制类但口径未对齐，待收口。
 
 ### 弯路二：M3 迁移的测试第一次是假绿
 
