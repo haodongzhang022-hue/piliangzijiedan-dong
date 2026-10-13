@@ -1,6 +1,6 @@
 # 差距 D 复现环境说明（README-REPRO）
 
-> 交付物：**报告 + 10 段 patch（P1..P7 差距 D 修法 · M5 · M2 写路径接线 · M3 血缘）+ 12 个复现脚本**，全部针对上游仓库
+> 交付物：**报告 + 11 段 patch（P1..P7 差距 D 修法 · M5 · M2 写路径接线 · M3 血缘 · CP1-b pg 事务底座）+ 14 个复现脚本**，全部针对上游仓库
 > `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树。**本仓库不含 `local-agent/`**，
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
@@ -37,7 +37,8 @@ git apply ../piliang/docs/research/2026-10-09-gapD-fix-ddl-selfheal.patch      #
 git apply ../piliang/docs/research/2026-10-09-gapD-fix-selfheal-lock.patch     # P7 自愈回归锁（第 11 组信号灯）
 git apply ../piliang/docs/research/2026-10-11-M5-event-sourcing.patch           # M5 事件溯源语义（第 12 组信号灯）
 git apply ../piliang/docs/research/2026-10-13-M2-write-path-routing.patch       # M2 写路径接线（DD-4 · 改道 + 冲突闸门）
-git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch      # M3 血缘字段 derived_from（DD-2 · 强制 + 反查 + 回溯）
+git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch    # M3 血缘字段 derived_from（DD-2 · 强制 + 反查 + 回溯）
+git apply ../piliang/docs/research/2026-10-14-CP1b-pg-tx-base.patch            # CP1-b pg 事务底座（发现 I · 第 12 组信号灯）（本轮）
 ```
 
 > 注：P1..P7 是**差距 D（M1）**的交付物；`M5` 是**独立旁链**（`data/repository.py`，
@@ -58,6 +59,7 @@ git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch     
 | **M2** `M2-write-path-routing` | `collab/engine.py` `collab/store.py` `collab/peer.py` `data/schema.py` `orchestrator.py` `tests/test_collab.sh` | **+560 / −18** |
 | M5 `2026-10-11-M5-event-sourcing` | `data/repository.py` `tests/test_data_layer.sh` | +199 / −1 |
 | **M3** `2026-10-13-M3-derived-from-lineage` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `orchestrator.py` `tests/test_collab.sh` `tests/test_data_layer.sh` `tests/test_peer_collab.sh` | **+425 / −31** |
+| **CP1-b** `2026-10-14-CP1b-pg-tx-base` | `data/db.py` `data/schema.py` `tests/test_data_layer.sh` | **+247 / −34** |
 
 ---
 
