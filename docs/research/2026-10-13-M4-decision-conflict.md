@@ -12,7 +12,7 @@
 
 M4 交付 **+393 / −21**（6 文件），在 **P1..P7 + M5 + M2 + M3** 基线上 `git apply` **clean**。
 
-`test_collab.sh`（新增**第 10 组**，7 条断言）/`test_data_layer.sh`（第 8 组加 **M4 专属场景**）**双 RC=0**；
+`test_collab.sh`（新增**第 10 组**，8 条断言）/`test_data_layer.sh`（第 8 组加 **M4 专属场景**）**双 RC=0**；
 主链 `test_peer_collab.sh` 及 local-agent / dispatcher / ops_sim / engine / dispatch_engine **全 RC=0**；
 **7 发变异全 RED**（有牙齿）。12 支复现脚本 **11 PASS + `pg_tx_path` fail-loud**（口径与第 4 节矩阵一致，未回退）。
 
@@ -53,7 +53,7 @@ M3 合入后现状（本机复核，非自述）：该判据已在 M2 改道时�
 | `lineage_stale(derived_from)` | 血缘级：受管输入当前头 ≠ 声明版本 → derivation currency 落后（**只认 `loc://` 受管输入**） |
 | `classify_conflict(...)` | 分类器：**血缘级 > 内容级 > 版本号级**，落到两态之一，返回 `reasons` 证据 |
 | `outcome_meta(outcome)` | 结果元信息（预留位缺省回落，防御性） |
-| `conflicts_by_outcome(loc)` | **可观测分支**：按两态归类未决冲突（`unclassified` = 早于机制的旧闸门，不臆造） |
+| `conflicts_by_outcome(loc)` | **可观测分支**：按两态归类未决冲突（`unclassified` = 早于机制的旧闸门，不臆造）；桶为闭集，闭集外 outcome `fail-loud` |
 
 **关键设计**：`classify_conflict` **只对调用方显式声明的血缘**做过期判定——
 缺省回落出来的 `{loc@main: base_vno}` 是**自指边**，与 `base_vno` 天然同源，
@@ -94,7 +94,7 @@ M3 合入后现状（本机复核，非自述）：该判据已在 M2 改道时�
 
 ---
 
-## 4. 回归锁（第 10 组 7 条断言）
+## 4. 回归锁（第 10 组 8 条断言）
 
 1. **结果全集**：`block`/`replan` 生效；`defer`/`escalate`/`vote` 预留且**未启用**
 2. **阻断态**：版本号竞态 → `outcome=block`，落 `block` 队列可观测
@@ -103,13 +103,15 @@ M3 合入后现状（本机复核，非自述）：该判据已在 M2 改道时�
 5. **血缘级识别**：受管输入 currency 落后被识别；已对齐/外部输入**不计**
 6. **两态牙齿**：`replan` 态**不可 accept 强合**，主线未动（防 stale 落主线）
 7. **两态牙齿**：`block` 态经 base 校验后**正常合入**（`outcome=block`）
+8. **契约牙齿**：分类器出口受 `assert` 约束（违规 `fail-loud`）；归类桶为**闭集**；
+   `content_conflict` 签名为 `(loc, payload)`（无死参数）
 
 `test_data_layer.sh` 另加 **M4 专属场景**：早于两态的库经 `init_schema()` 补列 + 建索引，
 历史闸门 `outcome` 留空（不伪造），补后可正常产出带 `outcome` 的冲突。
 
 ---
 
-## 5. 变异测试（7 发全 RED，有牙齿）
+## 5. 变异测试（8 发全 RED，有牙齿）
 
 | # | 变异 | 期望 | 实测 |
 |---|---|---|---|
@@ -120,6 +122,7 @@ M3 合入后现状（本机复核，非自述）：该判据已在 M2 改道时�
 | MUT-5 | 预留位被误启用（`defer.enabled=True`） | 全集断言失效 → RED | ✅ RED |
 | MUT-6 | 闸门 `outcome` 不落库 | 队列不可观测 → RED | ✅ RED |
 | MUT-7 | M4 迁移未注册（从 `MIGRATIONS` 移除） | 旧库不补列 → RED | ✅ RED |
+| MUT-8 | 移除分类器出口契约 `assert` | 预留位可被产出 → RED | ✅ RED |
 
 **牙齿集合**：`test_collab.sh`（第 10 组）+ `test_data_layer.sh`（M4 专属场景），缺一不可。
 

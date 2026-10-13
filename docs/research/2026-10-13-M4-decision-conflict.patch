@@ -1,8 +1,8 @@
 diff --git a/local-agent/collab/engine.py b/local-agent/collab/engine.py
-index d951b07..7570ea7 100644
+index d951b07..9fcc0af 100644
 --- a/local-agent/collab/engine.py
 +++ b/local-agent/collab/engine.py
-@@ -333,6 +333,156 @@ def lineage_dependents(derived_key):
+@@ -333,6 +333,162 @@ def lineage_dependents(derived_key):
      return store.versions_derived_from(derived_key)
  
  
@@ -74,7 +74,7 @@ index d951b07..7570ea7 100644
 +    return sorted(keys)
 +
 +
-+def content_conflict(loc, payload, branch="main", base_vno=None):
++def content_conflict(loc, payload):
 +    """内容级冲突：本提案与**同一实体上的在途冲突提案**是否同键分叉。
 +
 +    版本号判据抓不到这一面：两个写者 checkout 同一 base，一个的写入先被判冲突
@@ -133,21 +133,27 @@ index d951b07..7570ea7 100644
 +    """
 +    stale = lineage_stale(derived_from) if isinstance(derived_from, dict) else []
 +    if stale:
-+        return {"outcome": CONFLICT_REPLAN, "loc": loc, "base": int(base_vno or 0),
-+                "latest": int(latest or 0), "stale_inputs": stale,
-+                "reasons": [f"血缘过期：{s['ref']} 声明 {s['declared']} "
-+                            f"但当前 {s['current']}" for s in stale]}
-+
-+    diverge = content_conflict(loc, payload, branch=branch, base_vno=base_vno)
-+    if diverge:
-+        return {"outcome": CONFLICT_BLOCK, "loc": loc, "base": int(base_vno or 0),
-+                "latest": int(latest or 0), "content_conflicts": diverge,
-+                "reasons": [f"内容分叉：与在途提案 {d['gate_id']} 同键不同值 "
-+                            f"{d['keys']}" for d in diverge]}
-+
-+    return {"outcome": CONFLICT_BLOCK, "loc": loc, "base": int(base_vno or 0),
-+            "latest": int(latest or 0),
-+            "reasons": [f"版本号竞态：base={int(base_vno or 0)} != latest={int(latest or 0)}"]}
++        res = {"outcome": CONFLICT_REPLAN, "loc": loc, "base": int(base_vno or 0),
++               "latest": int(latest or 0), "stale_inputs": stale,
++               "reasons": [f"血缘过期：{s['ref']} 声明 {s['declared']} "
++                           f"但当前 {s['current']}" for s in stale]}
++    else:
++        diverge = content_conflict(loc, payload)
++        if diverge:
++            res = {"outcome": CONFLICT_BLOCK, "loc": loc, "base": int(base_vno or 0),
++                   "latest": int(latest or 0), "content_conflicts": diverge,
++                   "reasons": [f"内容分叉：与在途提案 {d['gate_id']} 同键不同值 "
++                               f"{d['keys']}" for d in diverge]}
++        else:
++            res = {"outcome": CONFLICT_BLOCK, "loc": loc, "base": int(base_vno or 0),
++                   "latest": int(latest or 0),
++                   "reasons": [f"版本号竞态：base={int(base_vno or 0)} "
++                               f"!= latest={int(latest or 0)}"]}
++    # 契约牙齿：分类器是后续扩位的唯一入口，出口必须落在生效位内。
++    # 预留位（defer/escalate/vote）只能靠本断言拦住，别让它们悄悄被产出。
++    assert res["outcome"] in CONFLICT_ACTIVE_OUTCOMES, \
++        f"[collab] 分类器产出非生效位 {res['outcome']}，违反 DD-3"
++    return res
 +
 +
 +def outcome_meta(outcome):
@@ -159,7 +165,7 @@ index d951b07..7570ea7 100644
  def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
                              branch="main", derived_from=None):
      """带基线版本号的写入（多 agent 并发修改的冲突检测核心）。
-@@ -349,15 +499,22 @@ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+@@ -349,15 +505,22 @@ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
      with db.transaction():
          latest = store.latest_version(loc, branch)
          if _baseline_mismatch(latest, base_vno):
@@ -185,7 +191,7 @@ index d951b07..7570ea7 100644
          new_vno = latest + 1
          store.add_version(loc, new_vno, payload, author=principal, branch=branch,
                            parent_vno=base_vno, status="open",
-@@ -421,12 +578,18 @@ def submit_entity_write(loc, payload, principal="data_admin", branch="main",
+@@ -421,12 +584,18 @@ def submit_entity_write(loc, payload, principal="data_admin", branch="main",
                                   branch=branch, derived_from=lineage)
  
      if res.get("status") == "conflict":
@@ -207,7 +213,7 @@ index d951b07..7570ea7 100644
                  "commit_id": ""}
  
      # ③ 小组提交 → 整合进主线
-@@ -466,18 +629,22 @@ def _space_of(loc):
+@@ -466,18 +635,22 @@ def _space_of(loc):
  _GATE_LINEAGE_KEY = "__derived_from__"
  
  
@@ -232,7 +238,7 @@ index d951b07..7570ea7 100644
      return store.get_gate(gate_id)
  
  
-@@ -519,18 +686,33 @@ def conflict_gate(action, loc=None, gate_id=None, principal="data_admin",
+@@ -519,18 +692,33 @@ def conflict_gate(action, loc=None, gate_id=None, principal="data_admin",
  
  
  def _apply_gate(g, action, principal, branch, payload):
@@ -268,7 +274,7 @@ index d951b07..7570ea7 100644
      # accept：采纳提案入主线，但**必须**再走一次 merge_commit 的 base 校验
      merge_payload = dict(payload if payload is not None else g["payload"])
      merge_payload.pop(_GATE_LINEAGE_KEY, None)   # 血缘元数据不写进实体正文
-@@ -546,7 +728,7 @@ def _apply_gate(g, action, principal, branch, payload):
+@@ -546,7 +734,7 @@ def _apply_gate(g, action, principal, branch, payload):
      # 与 `_baseline_mismatch` 共用一处口径，杜绝第三处判据各自漂移。
      if _baseline_mismatch(latest, g["base_vno"]):
          store.set_gate_status(gid, "stale")
@@ -277,7 +283,7 @@ index d951b07..7570ea7 100644
                  "base": g["base_vno"], "latest": latest,
                  "reason": "提案基线不等于主线，提案过期；不可采纳（拒绝覆盖他人提交）"}
  
-@@ -558,14 +740,35 @@ def _apply_gate(g, action, principal, branch, payload):
+@@ -558,14 +746,39 @@ def _apply_gate(g, action, principal, branch, payload):
          store.update_entity_payload(loc, merge_payload, latest + 1)
          store.set_gate_status(gid, "accepted")
          admin.record_event(principal, "conflict_accepted",
@@ -287,14 +293,14 @@ index d951b07..7570ea7 100644
      return {"gate_id": gid, "loc": loc, "status": "accepted", "vno": latest + 1,
 -            "base": g["base_vno"]}
 +            "base": g["base_vno"], "outcome": outcome}
++
  
++def pending_conflicts(loc=None, outcome=None):
++    """未决冲突提案（闸门队列）——受理方工作台的数据源。
  
 -def pending_conflicts(loc=None):
 -    """未决冲突提案（闸门队列）——受理方工作台的数据源。"""
 -    return store.pending_gates(loc=loc)
-+def pending_conflicts(loc=None, outcome=None):
-+    """未决冲突提案（闸门队列）——受理方工作台的数据源。
-+
 +    `outcome` 可按结果态过滤（`block` / `replan`），供受理方**分流处置**：
 +    block 队列走 conflict_gate 裁决，replan 队列走重新推导（差距 A · DD-3）。
 +    """
@@ -313,7 +319,11 @@ index d951b07..7570ea7 100644
 +    out = {CONFLICT_BLOCK: [], CONFLICT_REPLAN: [], "unclassified": []}
 +    for r in store.pending_gates(loc=loc):
 +        out_key = (r.get("outcome") or "") or "unclassified"
-+        out.setdefault(out_key, []).append(r)
++        # 键闭集：分类器出口受 assert 约束（必属 ACTIVE），旧闸门 outcome 为空。
++        # 闭集外的 outcome（如预留位被绕过分类器直接落库）不静默吞、不臆造新桶，
++        # 直接 fail-loud —— 让「唯一入口」被绕过这件事立刻可见。
++        assert out_key in out, f"[collab] 闸门出现闭集外 outcome：{out_key!r}"
++        out[out_key].append(r)
 +    return out
  
  
@@ -411,10 +421,10 @@ index 245a91e..04ca3ae 100644
          created_at    TEXT,
          decided_at    TEXT,
 diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
-index 911da9f..57a2be3 100755
+index 911da9f..5e6fc62 100755
 --- a/local-agent/tests/test_collab.sh
 +++ b/local-agent/tests/test_collab.sh
-@@ -425,4 +425,110 @@ assert engine.require_lineage("task", loc, None) == {}
+@@ -425,4 +425,139 @@ assert engine.require_lineage("task", loc, None) == {}
  print("  ✅ 强制校验落在产物边界：plan/提交缺血缘即拒；task/skill 不拒（收窄范围）")
  EOF
  
@@ -522,6 +532,35 @@ index 911da9f..57a2be3 100755
 +assert acc and acc[0]["outcome"] == "block", res2
 +assert engine.store.latest_version(loc) == cur + 1, engine.store.latest_version(loc)
 +print("  ✅ 两态分流牙齿：block 态经 base 校验后正常合入（outcome=block）")
++
++# ---- 10.8 【契约牙齿】分类器出口必属生效位；归类桶为闭集（fail-loud）----
++import inspect
++# 出口断言：分类器返回的 outcome 必属 CONFLICT_ACTIVE_OUTCOMES
++_c = engine.classify_conflict(loc, engine.store.latest_version(loc),
++                              {"v": 999}, latest=engine.store.latest_version(loc))
++assert _c["outcome"] in engine.CONFLICT_ACTIVE_OUTCOMES, _c
++# 契约牙齿（行为级）：篡改 CONFLICT_OUTCOMES 让分类器必然落闭集外位，
++# 出口 assert 必须 fail-loud —— 而不是悄悄把预留位当结果产出。
++_orig_outcomes = dict(engine.CONFLICT_OUTCOMES)
++try:
++    engine.CONFLICT_OUTCOMES["block"]["name"] = "被篡改"
++    # 把生效位全禁掉，使分类器出口落到闭集外
++    engine.CONFLICT_ACTIVE_OUTCOMES = ("__none__",)
++    try:
++        engine.classify_conflict(loc, engine.store.latest_version(loc), {"v": 1},
++                                 latest=engine.store.latest_version(loc))
++        raise AssertionError("分类器出口未受断言约束（预留位可被产出）")
++    except AssertionError as _e:
++        assert "非生效位" in str(_e), _e
++finally:
++    engine.CONFLICT_ACTIVE_OUTCOMES = tuple(k for k, v in _orig_outcomes.items() if v["enabled"])
++# 归类桶闭集：三键预置，正常闸门不会触发 KeyError；闭集外 outcome 直接 fail-loud
++_buckets = engine.conflicts_by_outcome(loc)
++assert set(_buckets) == {engine.CONFLICT_BLOCK, engine.CONFLICT_REPLAN, "unclassified"}, _buckets
++# 死参数收口：content_conflict 签名不再接受 branch/base_vno
++_sig = inspect.signature(engine.content_conflict)
++assert list(_sig.parameters) == ["loc", "payload"], _sig
++print("  ✅ 契约牙齿：分类器出口受 assert 约束；归类桶闭集；content_conflict 无死参数")
 +EOF
 +
  echo "===== [collab] 全部通过 ✅ ====="

@@ -22,7 +22,7 @@
 |---|---|---|
 | 22 篇 arXiv | `export.arxiv.org/api/query?id_list=` 逐条取标题 | 22/22 命中，含 STORM/Planfence/ATR/ESAA/Reject-and-Rerun |
 | 9 个开源库 | `api.github.com/repos/<r>` 取 stargazers | 9/9 星数一致 |
-| 差距 A（冲突检测弱） | 读 `collab/engine.py:204` | ✅ 属实：`if latest > base_vno` 仅比版本号 |
+| 差距 A（冲突检测弱） | 读 `collab/engine.py:204` | ✅ 属实：复核时 `if latest > base_vno` 仅比版本号（M2 改道后已收敛为 `_baseline_mismatch()`（`!=`，三处同源），差距 A 的**识别面**由 M4 补齐） |
 | 差距 B（零血缘） | 全仓 grep `derived_from\|lineage\|derivation` | ✅ 属实：0 命中 |
 | 差距 C（未接主链） | grep 全仓 `update_entity_with_base\|merge_commit\|check_access` | ⚠️ 部分属实，见 §2 |
 | 差距 D（写路径竞态） | 读 `collab/store.py:180/195` + `data/db.py` | 🔴 **新发现，属实** |
