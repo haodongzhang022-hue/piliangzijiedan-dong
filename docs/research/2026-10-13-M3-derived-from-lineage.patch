@@ -245,7 +245,7 @@ index b2caa15..d951b07 100644
          store.update_entity_payload(loc, merge_payload, latest + 1)
          store.set_gate_status(gid, "accepted")
          admin.record_event(principal, "conflict_accepted",
-@@ -440,13 +570,24 @@ def pending_conflicts(loc=None):
+@@ -440,13 +570,30 @@ def pending_conflicts(loc=None):
  
  # ---------- ⑤ 小组提交 ----------
  
@@ -255,8 +255,14 @@ index b2caa15..d951b07 100644
 +           derived_from=None):
 +    """小组提交：声明最小模块粒度 + 各实体父版本，供整合。
 +
-+    提交属**强制血缘类**产物（DD-2）：必须声明 `derived_from`，
-+    缺血缘直接抛错拒绝——提交要能回答「基于哪些输入的哪个版本整合」。
++    提交属**强制血缘类**产物（DD-2），但**入口口径与 `submit_entity_write` 不同**：
++
++    - 显式给 `derived_from` → 走它（与 plan 同口径，`require_lineage` 硬校验）；
++    - 未给 / 空 dict → **回落成「各实体父版本」这组推导边**，不写 null、不伪造血缘。
++
++    回落是**刻意的**：提交的输入语义上就是它覆盖的实体基线，这条边有意义、可反查、可回溯
++    （见 M3 报告 §4c）。故 `require_lineage` 在此**不会拦到空值**——这是设计，
++    不是「漏了一道校验」。若要与 plan 完全同口径硬拒，需先迁走既有 6 处不带血缘的调用点。
 +    """
      commit_id = f"commit-{uuid.uuid4().hex[:12]}"
 +    if not isinstance(derived_from, dict) or not derived_from:
@@ -584,7 +590,7 @@ diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
 index d5e0c07..911da9f 100755
 --- a/local-agent/tests/test_collab.sh
 +++ b/local-agent/tests/test_collab.sh
-@@ -343,4 +343,86 @@ finally:
+@@ -343,4 +343,94 @@ finally:
  print("  ✅ peer.py 无裸 except: pass；失败路径必留降级痕迹（不静默吞）")
  EOF
  
@@ -668,6 +674,14 @@ index d5e0c07..911da9f 100755
 +# 非强制类（task/skill）缺血缘不拒（DD-2 收窄范围：只覆盖 plan/提交两类）
 +assert engine.require_lineage("task", loc, None) == {}
 +print("  ✅ 强制校验落在产物边界：plan/提交缺血缘即拒；task/skill 不拒（收窄范围）")
++
++# 9.7 提交入口口径：显式 derived_from=None 时**回落成实体父版本**（不写 null、可反查）
++#     —— 刻意的设计（见 engine.commit docstring / M3 报告 §4c），钉住防误改口径
++_cid_none = engine.commit("loc://space.m3", "s-none", [loc], [1], submitter="agent_a",
++                          derived_from=None)
++assert engine.lineage_of_commit(_cid_none)["derived_from"] == {f"{loc}@main": 1}, \
++    "commit 显式 None 未回落成实体父版本（口径漂移）"
++print("  ✅ commit 入口显式 None 回落成实体父版本（不写 null，可反查）")
 +EOF
 +
  echo "===== [collab] 全部通过 ✅ ====="
