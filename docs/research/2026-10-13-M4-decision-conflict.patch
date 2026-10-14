@@ -424,8 +424,8 @@ diff --git a/local-agent/tests/test_collab.sh
 index 911da9f..5e6fc62 100755
 --- a/local-agent/tests/test_collab.sh
 +++ b/local-agent/tests/test_collab.sh
-@@ -425,4 +425,139 @@ assert engine.require_lineage("task", loc, None) == {}
- print("  ✅ 强制校验落在产物边界：plan/提交缺血缘即拒；task/skill 不拒（收窄范围）")
+@@ -433,4 +433,139 @@ assert engine.lineage_of_commit(_cid_none)["derived_from"] == {f"{loc}@main": 1}
+ print("  ✅ commit 入口显式 None 回落成实体父版本（不写 null，可反查）")
  EOF
  
 +echo "===== [collab] 10. decision conflict 两态 · 内容级/血缘级识别 + 阻断·重规划（M4 · 差距 A） ====="
