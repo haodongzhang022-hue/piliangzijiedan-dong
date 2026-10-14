@@ -141,3 +141,11 @@ cd local-agent && PYTHONPATH=. bash tests/test_data_layer.sh          # 第 14 �
 ```
 
 实测：M5-A patch 在 **P1..P7 → M5(B) → M2 → M3 → M4 → CP1-b → M6** 全链上 `git apply` **clean**，apply 后第 14 组全绿。
+
+**顺序是硬约束**：`M5-A`（第 14 组）与 `CP1-b`（第 13 组）都往 `test_data_layer.sh` 尾部追加、
+抢同一 EOF 锚点——`M5-A` 必须**最后** apply，物理组序保持 12 → 13 → 14。
+
+**行数口径**：§2 的 `+239 / −5` 与 `git apply --numstat` 一致（收口后锚点改到 CP1-b 之后，
+patch 不再吞并后续既有组作上下文，账目回到真实增量）：
+`data/events.py`（新）138 行、`data/repository.py` +29/−2、`data/admin.py` +7/−3、
+`tests/test_data_layer.sh` +65/−0 —— 合计 **+239 / −5**。

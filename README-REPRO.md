@@ -75,7 +75,7 @@ git apply ../piliang/docs/research/2026-10-14-M5-event-contract.patch           
 | **M4** `2026-10-13-M4-decision-conflict` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `tests/test_collab.sh` `tests/test_data_layer.sh` | **+432 / −21** |
 | **CP1-b** `2026-10-14-CP1b-pg-tx-base` | `data/db.py` `data/schema.py` `tests/test_data_layer.sh` | **+262 / −34** |
 | **M6** `2026-10-14-M6-concurrent-vno-lock` | `tests/test_collab.sh` | **+96 / −0** |
-| **M5-A** `2026-10-14-M5-event-contract` | `data/events.py`(新) `data/repository.py` `data/admin.py` `tests/test_data_layer.sh` | **+239 / −5** |
+| **M5-A** `2026-10-14-M5-event-contract` | `data/events.py`(新·138 行) `data/repository.py` `data/admin.py` `tests/test_data_layer.sh` | **+239 / −5** |
 
 ---
 
@@ -188,7 +188,8 @@ PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 pl
   空事件名硬拒、未登记类型**留痕可查**（逃生舱不静默）、`strict=True` 硬拒未登记、契约版本可查、
   `commit_*` 前缀通配族命中、**校验失败不落库**（拒绝是原子拒绝）。
   对应 **3 发变异 RED**（去 `validate_event` 调用 / 必填字段静默放行 / `unregistered_events()` 恒空），本轮逐个注入实跑确认。
-  > `M5-A`（第 14 组）须在 `CP1-b`（第 13 组）**之后** apply —— 两者都追加在文件尾部，锚点不同但顺序敏感。
+  > ⚠️ **本组必须最后 apply**：`M5-A`（第 14 组）与 `CP1-b`（第 13 组）都往文件尾部追加、
+> 抢同一 EOF 锚点——顺序错了就 reject（`patch does not apply`）。物理组序也保持 12 → 13 → 14。
   > 凭据 → `docs/research/2026-10-14-M5-event-contract.md`。
 
 - **第 11 组（M6）是并发写入的收口回归锁**（`test_collab.sh`：M6 前 10 组 · 32 条 → M6 后 11 组 · 38 条），5 条断言覆盖：真并发 40 线程同 base
