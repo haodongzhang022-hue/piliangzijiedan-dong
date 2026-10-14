@@ -420,7 +420,7 @@ index 245a91e..04ca3ae 100644
          status        TEXT DEFAULT 'pending',   -- pending/accepted/replanned/stale
          created_at    TEXT,
          decided_at    TEXT,
-diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
+diff --git a/local-agent/tests/test_collab.sh
 index 911da9f..5e6fc62 100755
 --- a/local-agent/tests/test_collab.sh
 +++ b/local-agent/tests/test_collab.sh
@@ -428,7 +428,6 @@ index 911da9f..5e6fc62 100755
  print("  ✅ 强制校验落在产物边界：plan/提交缺血缘即拒；task/skill 不拒（收窄范围）")
  EOF
  
-+
 +echo "===== [collab] 10. decision conflict 两态 · 内容级/血缘级识别 + 阻断·重规划（M4 · 差距 A） ====="
 +$PY - <<'EOF'
 +from data import admin
@@ -472,10 +471,11 @@ index 911da9f..5e6fc62 100755
 +                           derived_from={f"{src}@main": 1})          # plan → v1（基于 src@1）
 +# 经**改道写路径**制造：agent_b 拿着过期 base=0（主线已 v1）写 plan，
 +# 且声明基于旧输入 src@1 → 冲突分类为 replan，闸门随写路径落下
-+rep = engine.submit_entity_write(plan, {"step": 2}, principal="agent_b",
-+                                 derived_from={f"{src}@main": 1}) if False else \
-+      engine.update_entity_with_base(plan, {"step": 2}, 0, principal="agent_b",
-+                                     derived_from={f"{src}@main": 1})
++# 走 `update_entity_with_base`（而不是 `submit_entity_write`）：本组要钉的是
++# 「带**过期 base**（0，主线已 v1）+ 血缘（src@1）」这条 replan 路径；
++# `submit_entity_write` 只带血缘、不带 base，落不到「版本号竞态 + 血缘过期」的交叉面上。
++rep = engine.update_entity_with_base(plan, {"step": 2}, 0, principal="agent_b",
++                                    derived_from={f"{src}@main": 1})
 +assert rep["status"] == "conflict" and rep["outcome"] == "replan", rep
 +assert rep["outcome_name"] == "重规划", rep
 +assert any("血缘过期" in r for r in rep["reasons"]), rep["reasons"]

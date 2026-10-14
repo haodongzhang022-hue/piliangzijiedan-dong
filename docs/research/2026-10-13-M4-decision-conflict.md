@@ -10,7 +10,7 @@
 
 ## 0. 结论先说
 
-M4 交付 **+393 / −21**（6 文件），在 **P1..P7 + M5 + M2 + M3** 基线上 `git apply` **clean**。
+M4 交付 **+432 / −21**（6 文件，`git apply --numstat` 实测），在 **P1..P7 + M5 + M2 + M3** 基线上 `git apply` **clean**。
 
 `test_collab.sh`（新增**第 10 组**，8 条断言）/`test_data_layer.sh`（第 8 组加 **M4 专属场景**）**双 RC=0**；
 主链 `test_peer_collab.sh` 及 local-agent / dispatcher / ops_sim / engine / dispatch_engine **全 RC=0**；
@@ -42,7 +42,7 @@ M3 合入后现状（本机复核，非自述）：该判据已在 M2 改道时�
 
 ## 2. 改了什么
 
-### 2.1 `collab/engine.py` —— 冲突分类器 + 两态分流（+219/−16）
+### 2.1 `collab/engine.py` —— 冲突分类器 + 两态分流（+229/−16）
 
 | 新增 | 作用 |
 |---|---|
@@ -79,7 +79,7 @@ M3 合入后现状（本机复核，非自述）：该判据已在 M2 改道时�
 
 ### 2.4 测试（+106/+35）
 
-- `tests/test_collab.sh` **新增第 10 组**（7 条断言，见 §4）
+- `tests/test_collab.sh` **新增第 10 组**（8 条断言，见 §4）
 - `tests/test_data_layer.sh` 第 8 组加 **M4 专属场景**：构造「早于两态」的库（削掉 `outcome` 列 + 抹迁移标记）→ `init_schema()` 补列 + 建索引，补后冲突可带 `outcome` 落闸门
 
 ---

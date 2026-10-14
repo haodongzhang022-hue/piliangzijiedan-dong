@@ -2,7 +2,7 @@
 
 > 对应 Issue [#14](https://cnb.cool/dongdongxiaozu/piliangzijiedan-dong/-/issues/14)
 > 前置：无（与 M1 的 sqlite 通道并行）· 关联：ADR-0013 跟踪项 · M1（#7）已知边界
-> 交付物：`2026-10-14-CP1b-pg-tx-base.patch`（+247 / −34，3 文件）
+> 交付物：`2026-10-14-CP1b-pg-tx-base.patch`（+262 / −34，3 文件 · `git apply --numstat` 实测）
 > 基线：上游 `dongjiagoushi@e087f5f` → P1..P7 → M5 → M2 → M3 → CP1-b
 
 ---
@@ -138,7 +138,7 @@ test_data_layer.sh                RC=0（含新增第 12 组）
 
 ## 7. 交付物
 
-- `docs/research/2026-10-14-CP1b-pg-tx-base.patch`（**+247 / −34**，3 文件）
+- `docs/research/2026-10-14-CP1b-pg-tx-base.patch`（**+262 / −34**，3 文件）
   - `data/db.py` +158/−27：`_pg_bind` / `_execute_pg` / `_query_pg` / `_sqlalchemy_transaction` /
     `_acquire_write_lock` / `_is_sqlite_dialect` / `_SQLA_Tx` 重写
   - `data/schema.py` +35/−7：`_ddl_for` + `list_tables()` 后端三态
