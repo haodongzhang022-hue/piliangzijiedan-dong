@@ -1,0 +1,105 @@
+diff --git a/local-agent/tests/test_collab.sh b/local-agent/tests/test_collab.sh
+index 5e6fc62..08fb774 100755
+--- a/local-agent/tests/test_collab.sh
++++ b/local-agent/tests/test_collab.sh
+@@ -560,4 +560,100 @@ assert list(_sig.parameters) == ["loc", "payload"], _sig
+ print("  ✅ 契约牙齿：分类器出口受 assert 约束；归类桶闭集；content_conflict 无死参数")
+ EOF
+ 
++echo "===== [collab] 11. 并发写入不产生重复 vno · M1-M4 收口回归锁（M6） ====="
++$PY - <<'PYEOF_M6'
++import threading
++from data import admin
++from collab import engine
++
++admin.init()
++engine.grant("agent_a", "agent", "loc://task.m6/*", "rw")
++engine.grant("agent_a", "agent", "loc://plan.m6/*", "rw")
++
++# ---- 11.1 【M1 · 写路径事务化】真并发同 base：零异常 + 恰 1 ok + 其余全 conflict ----
++#  这是 M6 的核心信号灯，也是**唯一能鉴别 M1 写锁**的用例（变异 1 的牙齿）：
++#  - 有写锁（BEGIN IMMEDIATE）：读-改-写串行化 → 败者走 conflict 分支，**零异常**；
++#  - 去写锁：多个写者同时读到同一 latest → 同 vno 抢插 → 撞
++#    UNIQUE(entity_loc, branch, vno) → IntegrityError 从 update 里**冒泡**。
++#  故断言「零异常」而非只看「无重复 vno」——后者由唯一约束单独兜住，无鉴别力（见 11.2）。
++loc = engine.register_entity("task", "m6", "t_race", {"v": 0}, owner="agent_a")
++N = 40
++barrier = threading.Barrier(N)
++ok, conf, raised = [], [], []
++
++
++def _write(i):
++    try:
++        barrier.wait()                      # 让 40 个线程尽量同时进入读-改-写
++        r = engine.update_entity_with_base(loc, {"v": i}, 0, principal="agent_a")
++        (ok if r["status"] == "ok" else conf).append(r["vno"])
++    except Exception as e:                  # noqa: BLE001 —— 任何异常都必须显式暴露
++        raised.append("%s: %s" % (type(e).__name__, str(e)[:60]))
++
++
++ts = [threading.Thread(target=_write, args=(i,)) for i in range(N)]
++[t.start() for t in ts]
++[t.join() for t in ts]
++assert not raised, "并发下出现异常（写锁未生效）：%s" % raised[:3]
++assert len(ok) == 1, "并发成功写入数应为 1，实为 %d" % len(ok)
++assert len(conf) == N - 1, "其余应全部归为冲突，实为 %d" % len(conf)
++print("  ✅ 11.1 真并发 40 线程同 base：零异常 + 恰 1 ok + %d conflict（M1 写锁）" % len(conf))
++
++# ---- 11.2 【M1 · 唯一约束兜底】版本号在全库唯一，主线不产生重复 vno ----
++#  与 11.1 是**成对的双保险**：单独拆写锁或单独拆约束都不转红（另一道兜住），
++#  两道同时拆 → vno 重复（dup=True）。故此条是「约束在位」的存在性断言，
++#  不是「重复 vno 不会发生」的强断言——后者需 11.1 与 11.2 同时成立才闭环。
++vs = engine.store.versions_of(loc, limit=N + 10)
++vnos = [v["vno"] for v in vs]
++assert len(vnos) == len(set(vnos)), "版本号出现重复：%s" % sorted(vnos)
++main_vnos = sorted(v["vno"] for v in vs if v["status"] != "conflict")
++assert main_vnos == [1], "主线版本号应恰为 [1]（无重复推进），实为 %s" % main_vnos
++assert engine.store.latest_version(loc) == 1, engine.store.latest_version(loc)
++print("  ✅ 11.2 版本号全库唯一、主线恰为 [1]（M1 唯一约束兜底）")
++
++# ---- 11.3 【M2 · 判据 `!=` 双面】并发无静默覆盖 + base 领先主线判 conflict ----
++#  并发只覆盖「同 base 抢写」这条路，而 `>` 与 `!=` 在这条路上同效（都不放行）。
++#  能鉴别判据的是「base **领先**主线」：`latest > base` 为 False → 误判 ok → 静默覆盖。
++loc_ahead = engine.register_entity("task", "m6", "t_ahead", {"v": 1}, owner="agent_a")
++ra = engine.update_entity_with_base(loc_ahead, {"v": 9}, 5, principal="agent_a")
++assert ra["status"] == "conflict", "base 领先主线被判 %s，静默覆盖（判据漏网）" % ra["status"]
++assert engine.store.get_entity(loc_ahead)["payload"]["v"] == 1, "领先基线覆盖了主线"
++print("  ✅ 11.3 base 领先主线判 conflict，不静默覆盖（M2 判据 '!='）")
++
++# ---- 11.4 【M3 · 血缘】提交与并发冲突提案均携带可反查血缘，可沿链回溯 ----
++#  鉴别点在 engine 边界的血缘兜底（`_lineage_or_default`），非 store 原语层——
++#  单独拆原语层回落不转红（engine 层兜底仍在），故此处断言**边界产出**而非原语。
++loc_l = engine.register_entity("task", "m6", "t_lineage", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc_l, {"v": 1}, principal="agent_a")
++lin = engine.store.get_version(loc_l, 1).get("derived_from")
++assert lin, "v1 无血缘记录：%s" % lin
++assert any(loc_l in k for k in lin), "血缘未含自身推导边：%s" % lin
++# 边界接口确实可反查（DD-2「可反查」）
++info = engine.lineage_of(loc_l, 1)
++assert info["found"] is True and info["derived_from"] == lin, info
++# 并发冲突提案也带血缘（冲突不丢血缘）
++loc_cl = engine.register_entity("task", "m6", "t_lin_conf", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc_cl, {"v": 1}, principal="agent_a")
++rc0 = engine.update_entity_with_base(loc_cl, {"v": 9}, 0, principal="agent_a")
++assert rc0["status"] == "conflict"
++cv = engine.store.get_version(loc_cl, rc0["vno"])
++assert cv.get("derived_from"), "冲突提案丢了血缘：%s" % cv
++print("  ✅ 11.4 提交/冲突版本均带可反查血缘，可经 lineage_of 反查（M3）")
++
++# ---- 11.5 【M4 · 冲突两态】并发冲突落闸门带 outcome，两态队列互不串 ----
++loc_c = engine.register_entity("task", "m6", "t_outcome", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc_c, {"v": 1}, principal="agent_a")      # 主线 v1
++rc = engine.update_entity_with_base(loc_c, {"v": 9}, 0, principal="agent_a")
++assert rc["status"] == "conflict"
++assert rc["outcome"] in engine.CONFLICT_ACTIVE_OUTCOMES, rc
++g = engine._open_gate(loc_c, "agent_a", "main", {"v": 9}, 0, rc, outcome=rc["outcome"])
++assert engine.store.get_gate(g["gate_id"])["outcome"] == rc["outcome"], "闸门未落 outcome"
++blk = engine.pending_conflicts(loc_c, outcome=engine.CONFLICT_BLOCK)
++assert any(x["gate_id"] == g["gate_id"] for x in blk), blk
++assert engine.pending_conflicts(loc_c, outcome=engine.CONFLICT_REPLAN) == []
++print("  ✅ 11.5 冲突落闸门带 outcome，两态队列互不串（M4）")
++
++print("  ✅ 第 11 组：并发不产生重复 vno + M1-M4 四项修法各有信号灯")
++PYEOF_M6
++
+ echo "===== [collab] 全部通过 ✅ ====="

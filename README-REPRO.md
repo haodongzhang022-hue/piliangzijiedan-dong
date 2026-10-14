@@ -1,6 +1,6 @@
 # 差距 D 复现环境说明（README-REPRO）
 
-> 交付物：**报告 + 12 段 patch（P1..P7 差距 D 修法 · M5 独立旁链 · M2 写路径接线 · M3 血缘 · M4 冲突两态 · CP1-b pg 事务底座）+ 14 个复现脚本**，全部针对上游仓库
+> 交付物：**报告 + 13 段 patch（P1..P7 差距 D 修法 · M5 独立旁链 · M2 写路径接线 · M3 血缘 · M4 冲突两态 · CP1-b pg 事务底座 · M6 并发回归锁）+ 14 个复现脚本**，全部针对上游仓库
 > `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树。**本仓库不含 `local-agent/`**，
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
@@ -40,14 +40,17 @@ git apply ../piliang/docs/research/2026-10-13-M2-write-path-routing.patch       
 git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch      # M3 血缘字段 derived_from（DD-2 · 强制 + 反查 + 回溯）
 git apply ../piliang/docs/research/2026-10-13-M4-decision-conflict.patch         # M4 decision conflict 两态（DD-3 · 内容级/血缘级 + 阻断·重规划）
 git apply ../piliang/docs/research/2026-10-14-CP1b-pg-tx-base.patch              # CP1-b pg 事务底座（发现 I · 第 13 组信号灯）
+git apply ../piliang/docs/research/2026-10-14-M6-concurrent-vno-lock.patch       # M6 并发写入不产生重复 vno（第 11 组收口回归锁）
 ```
 
 > 注：P1..P7 是**差距 D（M1）**的交付物（7 段）；`M5` 是**独立旁链**（`data/repository.py`，
 > 与主链无代码耦合）；**M2 是主链接线**（`collab/` + `orchestrator.py`）；
-> `M3` / `M4` / `CP1-b` 依次叠在主链上。**12 段 = P1..P7（7） + M5（1） + M2/M3/M4（3） + CP1-b（1）**。
+> `M3` / `M4` / `CP1-b` / `M6` 依次叠在主链上。**13 段 = P1..P7（7） + M5（1） + M2/M3/M4（3） + CP1-b（1） + M6（1）**。
 > 基线：`M2`、`CP1-b` 都是 **P1..P7**；`M3` 基线 = P1..P7 + M5 + M2；
 > **`M4` 基线 = P1..P7 + M5 + M2 + M3**；`CP1-b` 与 `M4` **互不依赖**（两者都只叠在 P1..P7 主链上，
 > 顺序可换），故 apply 顺序按上图 **M4 → CP1-b** 排列即可，两边都 clean。
+> **`M6` 基线 = P1..P7 + M5 + M2 + M3 + M4 + CP1-b**；只改 `tests/test_collab.sh` 单文件、
+> 在**文件末尾追加**第 11 组，与前置各段无交叉。
 
 实测行数（`git apply --numstat`，以 patch 为准）：
 
@@ -65,6 +68,7 @@ git apply ../piliang/docs/research/2026-10-14-CP1b-pg-tx-base.patch             
 | **M3** `2026-10-13-M3-derived-from-lineage` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `orchestrator.py` `tests/test_collab.sh` `tests/test_data_layer.sh` `tests/test_peer_collab.sh` | **+425 / −31** |
 | **M4** `2026-10-13-M4-decision-conflict` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `tests/test_collab.sh` `tests/test_data_layer.sh` | **+393 / −21** |
 | **CP1-b** `2026-10-14-CP1b-pg-tx-base` | `data/db.py` `data/schema.py` `tests/test_data_layer.sh` | **+247 / −34** |
+| **M6** `2026-10-14-M6-concurrent-vno-lock` | `tests/test_collab.sh` | **+96 / −0** |
 
 ---
 
@@ -134,7 +138,7 @@ done
 ## 5. 测试套件（在 `dongjiagoushi/local-agent/` 内）
 
 ```bash
-PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth / 第 8 组 M2 / 第 9 组 M3 血缘 / 第 10 组 M4 冲突两态
+PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth / 第 8 组 M2 / 第 9 组 M3 血缘 / 第 10 组 M4 冲突两态 / 第 11 组 M6 并发 vno
 PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移（含 M3 补列 + M4 补列）/ 第 9-11 组 DDL / 第 12 组事件溯源（M5）/ 第 13 组 pg 事务底座（CP1-b）
 PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 plan 血缘**（M3 第 9 发变异的唯一牙齿）
 ```
@@ -173,6 +177,14 @@ PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 pl
   对应 **8 发变异**（拆血缘级 / 拆内容级 / replan 可强合 / 冲突一态化 / 预留位误启用 /
   闸门 outcome 不落库 / M4 迁移未注册 / 分类器契约断言移除）**全部 RED**。
   > M4 复用 M3 血缘做**消费面**（`lineage_stale`），不新增平行核心层；不动复现脚本的结论。
+- **第 11 组（M6）是并发写入的收口回归锁**（`test_collab.sh`：M6 前 10 组 · 32 条 → M6 后 11 组 · 38 条），5 条断言覆盖：真并发 40 线程同 base
+  **零异常** + 恰 1 ok + 其余全 conflict、版本号全库唯一（主线恰 `[1]`）、
+  **base 领先主线判 conflict**（`>` 判据的漏网面）、提交/冲突版本均带可反查血缘、
+  冲突落闸门带 `outcome` 且两态队列互不串。
+  > **11.1 断言「零异常」而非「无重复 vno」**：后者被唯一约束单独兜住，写锁拆掉也不转红。
+  > 对应 **4 发变异 RED**（去写锁 / 判据改 `>` / 拆**两层**血缘兜底 / 闸门不落 outcome）；
+  > 2 处**双保险**（M1 写锁×唯一约束、M3 engine×store 血缘）单独拆不红，已如实标注，不充数。
+  > 凭据 → `docs/research/2026-10-14-M6-concurrent-vno-lock.md`。
 
 ---
 
