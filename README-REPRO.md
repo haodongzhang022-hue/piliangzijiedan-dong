@@ -72,8 +72,8 @@ git apply ../piliang/docs/research/2026-10-14-M5-event-contract.patch           
 | **M2** `M2-write-path-routing` | `collab/engine.py` `collab/store.py` `collab/peer.py` `data/schema.py` `orchestrator.py` `tests/test_collab.sh` | **+560 / −18** |
 | M5 `2026-10-11-M5-event-sourcing` | `data/repository.py` `tests/test_data_layer.sh` | +199 / −1 |
 | **M3** `2026-10-13-M3-derived-from-lineage` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `orchestrator.py` `tests/test_collab.sh` `tests/test_data_layer.sh` `tests/test_peer_collab.sh` | **+425 / −31** |
-| **M4** `2026-10-13-M4-decision-conflict` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `tests/test_collab.sh` `tests/test_data_layer.sh` | **+393 / −21** |
-| **CP1-b** `2026-10-14-CP1b-pg-tx-base` | `data/db.py` `data/schema.py` `tests/test_data_layer.sh` | **+247 / −34** |
+| **M4** `2026-10-13-M4-decision-conflict` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `tests/test_collab.sh` `tests/test_data_layer.sh` | **+432 / −21** |
+| **CP1-b** `2026-10-14-CP1b-pg-tx-base` | `data/db.py` `data/schema.py` `tests/test_data_layer.sh` | **+262 / −34** |
 | **M6** `2026-10-14-M6-concurrent-vno-lock` | `tests/test_collab.sh` | **+96 / −0** |
 | **M5-A** `2026-10-14-M5-event-contract` | `data/events.py`(新) `data/repository.py` `data/admin.py` `tests/test_data_layer.sh` | **+239 / −5** |
 
