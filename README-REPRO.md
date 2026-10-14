@@ -41,16 +41,22 @@ git apply ../piliang/docs/research/2026-10-13-M3-derived-from-lineage.patch     
 git apply ../piliang/docs/research/2026-10-13-M4-decision-conflict.patch         # M4 decision conflict 两态（DD-3 · 内容级/血缘级 + 阻断·重规划）
 git apply ../piliang/docs/research/2026-10-14-CP1b-pg-tx-base.patch              # CP1-b pg 事务底座（发现 I · 第 13 组信号灯）
 git apply ../piliang/docs/research/2026-10-14-M6-concurrent-vno-lock.patch       # M6 并发写入不产生重复 vno（第 11 组收口回归锁）
+git apply ../piliang/docs/research/2026-10-14-M5-event-contract.patch            # M5-A 事件契约层（DD-5 的 A 段 · 第 14 组信号灯 · 须最后 apply）
 ```
 
-> 注：P1..P7 是**差距 D（M1）**的交付物（7 段）；`M5` 是**独立旁链**（`data/repository.py`，
-> 与主链无代码耦合）；**M2 是主链接线**（`collab/` + `orchestrator.py`）；
-> `M3` / `M4` / `CP1-b` / `M6` 依次叠在主链上。**13 段 = P1..P7（7） + M5（1） + M2/M3/M4（3） + CP1-b（1） + M6（1）**。
+> 注：P1..P7 是**差距 D（M1）**的交付物（7 段）；`M5`（语义）/ `M5-A`（契约）是**独立旁链**
+> （`data/`，与主链无代码耦合，DD-5 渐进 B→A 的两段）；**M2 是主链接线**（`collab/` + `orchestrator.py`）；
+> `M3` / `M4` / `CP1-b` / `M6` 依次叠在主链上。
+> **14 段 = P1..P7（7） + M5（1） + M2/M3/M4（3） + CP1-b（1） + M6（1） + M5-A（1）**。
 > 基线：`M2`、`CP1-b` 都是 **P1..P7**；`M3` 基线 = P1..P7 + M5 + M2；
 > **`M4` 基线 = P1..P7 + M5 + M2 + M3**；`CP1-b` 与 `M4` **互不依赖**（两者都只叠在 P1..P7 主链上，
 > 顺序可换），故 apply 顺序按上图 **M4 → CP1-b** 排列即可，两边都 clean。
 > **`M6` 基线 = P1..P7 + M5 + M2 + M3 + M4 + CP1-b**；只改 `tests/test_collab.sh` 单文件、
 > 在**文件末尾追加**第 11 组，与前置各段无交叉。
+> **`M5-A` 基线 = 上面全部 13 段**：它往 `tests/test_data_layer.sh` 追加**第 14 组**，
+> 锚在 **CP1-b 第 13 组之后**。⚠️ 顺序要求是硬的——`M5-A`（第 14 组）与 `CP1-b`（第 13 组）
+> 都追加在 `test_data_layer.sh` 尾部，`M5-A` 必须**最后** apply，否则双侧 append 抢同一 EOF 锚点会 reject
+> （M5-A 组号原为「第 13 组」、与 CP1-b 撞号，本轮已订正为第 14 组并把锚点移到 CP1-b 之后）。
 
 实测行数（`git apply --numstat`，以 patch 为准）：
 
@@ -69,6 +75,7 @@ git apply ../piliang/docs/research/2026-10-14-M6-concurrent-vno-lock.patch      
 | **M4** `2026-10-13-M4-decision-conflict` | `collab/engine.py` `collab/store.py` `data/schema.py` `data/migrate.py` `tests/test_collab.sh` `tests/test_data_layer.sh` | **+393 / −21** |
 | **CP1-b** `2026-10-14-CP1b-pg-tx-base` | `data/db.py` `data/schema.py` `tests/test_data_layer.sh` | **+247 / −34** |
 | **M6** `2026-10-14-M6-concurrent-vno-lock` | `tests/test_collab.sh` | **+96 / −0** |
+| **M5-A** `2026-10-14-M5-event-contract` | `data/events.py`(新) `data/repository.py` `data/admin.py` `tests/test_data_layer.sh` | **+239 / −5** |
 
 ---
 
@@ -139,7 +146,7 @@ done
 
 ```bash
 PYTHONPATH=. bash tests/test_collab.sh        # 第 7 组 tx_depth / 第 8 组 M2 / 第 9 组 M3 血缘 / 第 10 组 M4 冲突两态 / 第 11 组 M6 并发 vno
-PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移（含 M3 补列 + M4 补列）/ 第 9-11 组 DDL / 第 12 组事件溯源（M5）/ 第 13 组 pg 事务底座（CP1-b）
+PYTHONPATH=. bash tests/test_data_layer.sh    # 第 8 组迁移（含 M3 补列 + M4 补列）/ 第 9-11 组 DDL / 第 12 组事件溯源（M5）/ 第 13 组 pg 事务底座（CP1-b）/ 第 14 组事件契约（M5-A）
 PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 plan 血缘**（M3 第 9 发变异的唯一牙齿）
 ```
 
@@ -177,6 +184,13 @@ PYTHONPATH=. bash tests/test_peer_collab.sh   # 主链分形开发 + **主链 pl
   对应 **8 发变异**（拆血缘级 / 拆内容级 / replan 可强合 / 冲突一态化 / 预留位误启用 /
   闸门 outcome 不落库 / M4 迁移未注册 / 分类器契约断言移除）**全部 RED**。
   > M4 复用 M3 血缘做**消费面**（`lineage_stale`），不新增平行核心层；不动复现脚本的结论。
+- **第 14 组（M5-A）是事件契约的回归锁**，8 条断言覆盖：契约内事件正常写、已登记类型缺必填字段**硬拒**（不静默补 null）、
+  空事件名硬拒、未登记类型**留痕可查**（逃生舱不静默）、`strict=True` 硬拒未登记、契约版本可查、
+  `commit_*` 前缀通配族命中、**校验失败不落库**（拒绝是原子拒绝）。
+  对应 **3 发变异 RED**（去 `validate_event` 调用 / 必填字段静默放行 / `unregistered_events()` 恒空），本轮逐个注入实跑确认。
+  > `M5-A`（第 14 组）须在 `CP1-b`（第 13 组）**之后** apply —— 两者都追加在文件尾部，锚点不同但顺序敏感。
+  > 凭据 → `docs/research/2026-10-14-M5-event-contract.md`。
+
 - **第 11 组（M6）是并发写入的收口回归锁**（`test_collab.sh`：M6 前 10 组 · 32 条 → M6 后 11 组 · 38 条），5 条断言覆盖：真并发 40 线程同 base
   **零异常** + 恰 1 ok + 其余全 conflict、版本号全库唯一（主线恰 `[1]`）、
   **base 领先主线判 conflict**（`>` 判据的漏网面）、提交/冲突版本均带可反查血缘、

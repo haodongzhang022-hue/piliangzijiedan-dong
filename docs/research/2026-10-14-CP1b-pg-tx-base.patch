@@ -324,7 +324,7 @@ index c98ba1a..05a2360 100755
  print("  ✅ append-only 探针未污染事件流水")
  EOF
  
-+echo "===== [data] 12. pg 事务底座 · 位置参数适配 + 事务语义（CP1-b 信号灯） ====="
++echo "===== [data] 13. pg 事务底座 · 位置参数适配 + 事务语义（CP1-b 信号灯） ====="
 +# 依赖 sqlalchemy：未装则跳过（环境未就绪，不算通过也不算失败）
 +if $PY -c "import sqlalchemy" 2>/dev/null; then
 +$PY - <<'PYEOF'
