@@ -86,7 +86,7 @@
 | M3 血缘字段（差距 B） | `store` schema | plan/提交带 `derived_from` | M2 | MEDIUM | `done`（#9 · patch 交上游） |
 | M4 decision conflict（差距 A） | `collab/engine.py` | 阻断/重规划两态 | M3 | MEDIUM | `done` |
 | M5 事件溯源语义（DD-5） | `data/repository.py` | append-only + replay 校验 | — | LOW | `done`（#11 · 已合入 main） |
-| M6 回归测试 | `tests/test_collab.sh` | 并发写入不产生重复 vno | M1-M4 | HIGH | `todo` |
+| M6 回归测试 | `tests/test_collab.sh` | 并发写入不产生重复 vno | M1-M4 | HIGH | `done`（#12 · 第 11 组收口） |
 
 **分工**：总师定方向与边界（本 ADR）→ 总师助理落地改框架 → 总师把关每个 CP。
 **接力规则**：每次改动须带测试凭据；失败必须记录原因，不吞异常（含修复 `peer.py` 的裸 `except: pass`）。
@@ -118,7 +118,7 @@
 ## 8. 二级信息快照（供人类俯瞰）
 
 **📊 架构师 · 状态快照**
-- ▶ 模块状态：M1/M2/M3/M4 已落地（patch 形态）；M5 独立旁链已落地；M6 待触发（5/6）
+- ▶ 模块状态：M1-M6 **全部已落地**（M1-M4/M6 为 patch 形态，M5 独立旁链）；6/6
 - ▶ 风险：HIGH×2（竞态、接线破坏）、MEDIUM×3
 - ▶ 阻塞点：CP1 待人类批准；差距 D 修复方式待确认
 - ▶ 决策摘要：DD-1~DD-6 **全部已定**（补完/强制血缘/两态冲突/接线/渐进溯源/不引 DATS）
@@ -228,3 +228,33 @@ M4（decision conflict 两态 · 差距 A / DD-3）已落地为 patch，
 > patch → `docs/research/2026-10-13-M4-decision-conflict.patch`
 > 口径：数字**唯一源 = `README-REPRO.md` 第 4 节**。
 > M4 只做**两态**（DD-3 收窄），全量结果位仅预留；不引 DATS，不新增平行核心层（§3 划界）。
+
+---
+
+## 14. M6 交付记录（2026-10-14 补记）
+
+M6（回归测试 · 并发写入不产生重复 vno）已落地为 patch，
+在 **P1..P7 + M5 + M2 + M3 + M4 + CP1-b 基线**上 `git apply` **clean**。
+
+| 项 | 结果 |
+|---|---|
+| 净增量 | **+96 / −0**（单文件 `tests/test_collab.sh`，末尾追加第 11 组） |
+| 核心信号灯 | 11.1：真并发 40 线程同 base → **零异常** + 恰 1 ok + 其余全 conflict |
+| 唯一性 | 11.2：版本号全库唯一、主线恰为 `[1]`（唯一约束兜底在位） |
+| 判据双面 | 11.3：base **领先**主线判 conflict（`>` 判据的漏网面，并发抓不住，必须串行钉） |
+| 血缘 | 11.4：提交/冲突版本均带可反查血缘（经 `lineage_of`） |
+| 两态 | 11.5：冲突落闸门带 `outcome`，block/replan 队列互不串 |
+| 回归 | `test_collab.sh`（**11 组**·38 条）/ `test_data_layer.sh`（31 条）/ `test_peer_collab.sh`（8 条）**三 RC=0** |
+| 变异测试 | **4 发 RED**（去写锁 / 判据 `>` / 拆两层血缘 / 闸门不落 outcome）；2 处**双保险**单独拆不红，已如实标注 |
+
+> 凭据全文 → `docs/research/2026-10-14-M6-concurrent-vno-lock.md`
+> patch → `docs/research/2026-10-14-M6-concurrent-vno-lock.patch`
+> 口径：数字**唯一源 = `README-REPRO.md` 第 4 节**。
+> M6 的风险是「假绿」——故每条断言先证明鉴别力，写不出牙齿的不算锁；
+> 2 处双保险（M1 写锁×唯一约束、M3 engine×store 血缘）明确标注，不充数。
+
+### 全链状态
+
+M1 → M6 **全部落地**（M1-M4/M6 为 patch 形态，M5 独立旁链已合入 main）。
+`goal_meters`：北极星 = 多 agent 并发不互踩、版本可对齐、写时拦冲突。
+current **0.85** / goal_total 1.0 → distance **0.15**（剩余为扩位与上游落地）。
