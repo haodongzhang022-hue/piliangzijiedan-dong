@@ -24,7 +24,7 @@ M6 的风险等级是 **HIGH**，规避写在验收 2 里：**「回归锁若只
 
 ## 二、M1-M4 已成型的回归面（现状盘点）
 
-第 11 组之前，套件已有 10 组、**38 条断言**（`test_collab.sh`），其中：
+第 11 组之前，套件已有 10 组、**32 条断言**（`test_collab.sh`），其中：
 
 | 组 | 覆盖 | 对应模块 |
 |---|---|---|
@@ -66,15 +66,24 @@ M6 的风险等级是 **HIGH**，规避写在验收 2 里：**「回归锁若只
 - 断言「零异常」→ 写锁一拆，多个写者抢插同一 vno，`IntegrityError` 从
   `update_entity_with_base` **冒泡**，立刻可见。
 
-实测（变异 1：删掉 `BEGIN IMMEDIATE`）：
+实测（变异 1：把 `BEGIN IMMEDIATE` 改回 `BEGIN`（延迟事务，写锁不再生效））：
 
 ```
-ok=1 conflict=5 RAISED=10
-IntegrityError: UNIQUE constraint failed: versions.entity_loc, versions.branch, versions.vno
+integrity_variant：ok=1 conflict=5 RAISED=10
+  IntegrityError: UNIQUE constraint failed: versions.entity_loc, versions.branch, versions.vno
+deferred_variant（更贴近「去写锁」）：连跑 5 次
+  ok=0 conflict=2..6 RAISED=34..38
+  OperationalError: database is locked
 ```
 
-**5.ok + 10.raised** 与基线的 **1.ok + 39.conflict + 0.raised** 是质的不同。
-把「零异常」写进断言，写锁才真正有了信号灯。
+**方向才是信号**：基线恒为 **RAISED=0**（连跑 6 次 `ok=1 conflict=39 RAISED=0`），
+变异后 **RAISED 恒为 34~38（非 0）**。
+「raised 从 0 变非 0」与基线的「0.raised」是质的不同——把「零异常」写进断言，写锁才真正有了信号灯。
+
+> 记录口径：40 线程裸抢之下 `ok` / `conflict` / `raised` 的**具体分配本就不确定**
+>（取决于抢锁顺序与 sqlite 错误分支），故此处只钉**方向**（raised 由 0 变非 0、
+> `ok` 不为 1 时必伴随异常），不复述单次采样的精确数字。
+> 汇总「变异 → 断言失败点」见 §四，那里是 `assert` 层面的确定结论。
 
 ### 11.3 为什么并发抓不住 M2，得靠「base 领先」
 
@@ -137,7 +146,7 @@ base=3 领先 latest=0 -> status=ok，主线 payload 被写成 9   ← 静默覆
 **牙齿集合**（M6 后，全部 RC=0）：
 
 ```
-tests/test_collab.sh        10 组 → 11 组 · 38 条 ✅（第 11 组 5 条 + 组汇总 1 条）
+tests/test_collab.sh        11 组 · 38 条 ✅（M6 前的 10 组 · 32 条 + 第 11 组 5 条 + 组汇总 1 条）
 tests/test_data_layer.sh    31 条 ✅（含第 11 组 DDL 自愈，M4 专属场景）
 tests/test_peer_collab.sh    8 条 ✅
 ```
@@ -157,7 +166,7 @@ M6 只改 `tests/test_collab.sh` 单文件，且在文件**末尾追加**第 11 
 
 - 验收 1：✅ 第 11 组 11.1/11.2 独立断言「并发不产生重复 vno」（零异常 + 全库唯一）；
 - 验收 2：✅ M1-M4 四项修法各有信号灯，**4 发变异 RED**，2 处双保险如实标注；
-- 验收 3：✅ 三套件全绿（38 / 31 / 8）；
+- 验收 3：✅ 三套件全绿（`test_collab.sh` 38 条 / `test_data_layer.sh` 31 条 / `test_peer_collab.sh` 8 条）；
 - 验收 4：✅ ADR §5 状态表 M6 转 `done`；README-REPRO §2 补 M6 段。
 
 M1→M6 全链落地。DD-3 只做两态、全量结果位仅预留——扩位仍另开单。
