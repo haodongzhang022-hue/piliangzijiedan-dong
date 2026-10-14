@@ -76,7 +76,7 @@ deferred_variant（更贴近「去写锁」）：连跑 5 次
   OperationalError: database is locked
 ```
 
-**方向才是信号**：基线恒为 **RAISED=0**（连跑 6 次 `ok=1 conflict=39 RAISED=0`），
+**方向才是信号**：基线恒为 **RAISED=0**（bash 套件内连跑 7 次均为 `ok=1 conflict=39 RAISED=0`），
 变异后 **RAISED 恒为 34~38（非 0）**。
 「raised 从 0 变非 0」与基线的「0.raised」是质的不同——把「零异常」写进断言，写锁才真正有了信号灯。
 
@@ -103,20 +103,24 @@ base=3 领先 latest=0 -> status=ok，主线 payload 被写成 9   ← 静默覆
 
 ## 四、变异测试（实跑记录）
 
-在 12 段 apply 后的完整状态上（`P1..P7 → M5 → M2 → M3 → M4 → CP1-b`，upstream `e087f5f`），
-对第 11 组做隔离复跑：
+在 M6 patch apply 后的完整状态上（13 段：`P1..P7 → M5 → M2 → M3 → M4 → CP1-b → M6`，
+upstream `e087f5f`），对第 11 组做变异复跑（2026-10-14 复核整改后重跑）：
 
-| # | 变异 | rc | 通过数 | 断言失败点 |
-|---|---|---|---|---|
-| 1 | 删 `BEGIN IMMEDIATE`（去写锁） | **1** | 0/6 | 11.1 零异常 |
-| 2 | 删 `UNIQUE(entity_loc, branch, vno)` | 0 | 6/6 | **无（双保险）** |
-| 3 | `_baseline_mismatch` 改回 `>` | **1** | 2/6 | 11.3 base 领先 |
-| 4 | 拆 engine 边界血缘兜底（单层） | 0 | 6/6 | **无（store 层兜底）** |
-| 4b | 拆 engine + store **两层**血缘兜底 | **1** | 3/6 | 11.4 血缘为空 |
-| 5 | 闸门 `add_gate` 不写 outcome | **1** | 4/6 | 11.5 闸门未落 outcome |
+| # | 变异 | 结果 | 断言失败点 |
+|---|---|---|---|
+| 1 | `BEGIN IMMEDIATE` → `BEGIN`（去写锁） | **RED**（连跑 5 次均 RED） | 11.1 零异常（raised 非 0） |
+| 2 | 放宽 `UNIQUE(entity_loc, branch, vno)` | 全绿 | **无（双保险）** |
+| 3 | `_baseline_mismatch` 改回 `>` | **RED** | 11.3 base 领先（判成 ok 静默覆盖） |
+| 4 | 拆 engine 边界血缘兜底（单层） | 全绿 | **无（store 层兜底）** |
+| 4b | 拆 engine + store **两层**血缘兜底 | **RED** | 11.4 血缘为空（`assert lin` 失败） |
+| 5 | 闸门 `add_gate` 不写 outcome | **RED** | 11.5 闸门未落 outcome（`blk == []`） |
 
 **4 发 RED / 2 发无鉴别力**——后两发不是「锁不够」，而是**修法本身是冗余双保险**，
 下面单独说明，不含糊带过。
+
+> 复核整改说明：本表原先记 1/3/4b/5 四发 RED 时附带了「通过数 N/6」的精确值，
+> 该口径在变异态下会受并发不确定性影响；整改后只保留**结果**（RED / 全绿）与
+> **断言失败点**，二者在 5 次复跑中均稳定。
 
 ---
 
