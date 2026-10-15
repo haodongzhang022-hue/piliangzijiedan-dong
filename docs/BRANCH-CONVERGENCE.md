@@ -1,9 +1,10 @@
 # 分支收束审计：为什么「看着像丢了很多」其实是视觉错觉
 
-> 回答 Issue #29 的疑问。结论先行：**16 个分支，0 个带主干里不存在的内容。
+> 回答 Issue #29 的疑问。结论先行：**没有分支带 `main` 里不存在的内容，
 > M1–M6 全部在 `main` 上，不是「被放弃」，是「分支没删」。**
 >
-> 复跑：`bash scripts/audit_branch_convergence.sh`
+> 结论不用记，自己跑：`bash scripts/audit_branch_convergence.sh`（退出码说了算）。
+> 下面第 2、4 节的数字是**某一次实跑的存档**，标明时间点；分支数会变，判据不变。
 
 ---
 
@@ -26,14 +27,24 @@
 
 ## 2. 硬证据：逐分支、逐文件核对
 
-判据只有一条，不认 PR 的 `state`，只认字节：
+判据不认 PR 的 `state`，只认字节，三条：
 
 1. `git merge-base --is-ancestor <branch> main` —— 是否已在主干历史里
-2. 分支上每个文件，`main` 里是否存在同名文件（不存在 = 真·残留）
+2. 分支上每个文件，`main` 里有没有同名文件（没有 = 真·残留）
+3. 同名文件 blob sha 是否相同；不同则看 `main` 在分叉点之后有没有改过该文件
+   —— 改过 = 主干较新、分支是旧稿；没改过 = 分支的修订没进主干，算残留
 
-结果（`main` @ `46e5d11`）：
+只做前两条会漏掉第 3 类：**分支没带新文件，但改了已有文件**。
+本仓真发生过（`m5-event-contract` 曾 behind 5，却带着对
+`2026-10-14-M5-event-contract.md` 的收尾修订，后来由 PR #31 才补进 `main`），
+所以第 3 条是必需的，不是加法。
+
+结果存档（某个时间点的一次实跑，当时 `main` @ `46e5d11`）：
 
 ```
+主干：origin/main  @ 46e5d11 2026-10-14
+分支来源：git ls-remote origin
+
 ✅ 已并入 main（祖先关系成立）—— 11 个
    auto/agent-collab-m5-event-sourcing    auto/m2-write-path-routing-45c9
    auto/agent-collab-research-3843        auto/m3-derived-from-lineage
@@ -42,15 +53,18 @@
    feat/m1-cp1a-verification             fix/issue-24-doc-reconcile
    fix/issue-26-m3-commit-lineage
 
-⚠️ 非祖先，但文件集是 main 的子集（无新内容）—— 5 个
-   auto/agent-collab-baseline-review   behind 37
-   auto/gapD-fix-verification          behind 37
-   auto/m5-event-contract              behind 5
-   feat/cp1b-pg-tx-base                behind 14
-   pr6-fix-verify                      behind 35
+⚠️ 非祖先，但文件集与内容都是 main 的子集（无新内容，纯陈旧分支）—— 5 个
+   auto/agent-collab-baseline-review   可安全删除
+   auto/gapD-fix-verification          可安全删除
+   auto/m5-event-contract              可安全删除
+   feat/cp1b-pg-tx-base                可安全删除
+   pr6-fix-verify                      可安全删除
 
 ❌ 带独有内容 —— 0 个
 ```
+
+> 这张表是当时的一次实跑存档。分支是会被删的，`behind` 数也会变，
+> 别拿它当基线核对，跑脚本看当场输出。
 
 那 5 个「非祖先」的是怎么回事：它们当初的 PR base 指向**别的功能分支**
 （比如 PR #4 base = `auto/agent-collab-research-3843`），
@@ -71,7 +85,15 @@ docs/research/2026-10-08-ADR-collab-core-ruling.md
 
 ## 3. 那 M1–M6 到底在不在
 
-在。用文件说，不用心情说（`main` 文件数 53：`docs/research` 36 + `scripts` 15 + README + .gitignore）：
+在。用文件说，不用心情说。核对命令：
+
+```bash
+git ls-tree -r --name-only origin/main | wc -l          # 当时 = 53
+git ls-tree -r --name-only origin/main docs/research | wc -l   # 当时 = 36
+git ls-tree -r --name-only origin/main scripts | wc -l         # 当时 = 15
+```
+
+（`main` @ `5a7f864` 时的落点清单，文件数会随 PR 增减，以命令输出为准）
 
 | 交付物 | main 里的落点 |
 |---|---|
@@ -95,8 +117,8 @@ docs/research/2026-10-08-ADR-collab-core-ruling.md
 
 不是代码，是两件事：
 
-**a. 陈旧分支该删。** 16 个里 5 个纯陈旧（文件集 ⊂ main），
-11 个已并入。都不再承载新内容，留着只会继续误导「看看像没干活」。
+**a. 陈旧分支该删。** 已并入的、以及纯陈旧（文件集与内容 ⊂ main）的，
+都不再承载新内容，留着只会继续误导「看看像没干活」。
 本仓是交付物仓，保留 `main` 一条线即可。
 
 **b. 交付物缺索引。** 报告和 patch 都在 `docs/research/`，
@@ -108,10 +130,15 @@ docs/research/2026-10-08-ADR-collab-core-ruling.md
 ## 5. 复跑
 
 ```bash
-git fetch origin main --prune
 bash scripts/audit_branch_convergence.sh
-# 退出码 0 = 主干无缺口；退出码 2 = 有分支带独有内容，需收束
+# 退出码 0 = 主干无缺口；1 = 拿不到分支列表（环境问题，结论不可信）；2 = 有分支带独有内容
 ```
 
-任何人在任何时间点跑这条命令，都能得到同一个结论，
-不用再靠「感觉代码丢没丢」。
+脚本自己会做 `git fetch origin "+refs/heads/*:refs/remotes/origin/*"`，
+所以**不必先手动 fetch，也不必担心本机 ref 只 fetch 过 `main`**
+—— 分支名单一律以 `git ls-remote` 的远端实况为准，
+而不是「本机碰巧能看到的 ref」。这是让它可信的关键一步：
+拿不到远端分支列表时脚本以退出码 1 失败，而不是输出「0 个分支，无缺口」假装通过。
+
+同一时刻、同一远端跑，结论就一致；分支删掉或新增后结论会变，
+这正是审计该有的样子 —— 认现状，不认存档数字。
