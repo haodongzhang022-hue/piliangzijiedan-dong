@@ -28,6 +28,17 @@
     caps_superset / tenant_in / meta_equals
 
 `then.admit` ∈ {True, False}；`then.state` ∈ {active, pending, retired}。
+
+## 两条硬约束（写在代码里，不只写在文档里）
+
+1. **`then.state` 只能是 `active` / `pending`**。写 `suspended` / `retired` 之类
+   一律视为 `pending`——「一注册就被暂停/退役」不是准入该有的结果，
+   真需要下线走生命周期接口。规则文件是人对的，写错了不该静默生效。
+2. **`missing_any` 只看「名字都没给」**。给了但是空串/空白，交给后续规则
+   （`deny-empty` 的 `endpoint_empty`）判——这样「字段没给」与「字段给了但为空」
+   在读日志时是两件事。
+3. **同名幂等以 name 为键，跨项目生效**。它挡的是「重跑同一条批量注册」
+   这种最常见的误操作——同一个名字在两个项目各注册一次，才是真的制造重复身份。
 """
 import json
 import os
@@ -39,14 +50,19 @@ BUILTIN_RULES = [
     {
         "id": "deny-empty",
         "desc": "缺 name/project/endpoint 的请求一律拒（最小完整性）",
+        # 三项缺一即拒。`name` 尤其不能省：注册表是**给人读**的，
+        # 没有名字的行等于没有身份，网关后面所有审计都在引用一个空串。
         "when": {"missing_any": ["name", "project", "endpoint"]},
-        "then": {"admit": False, "state": "retired"},
+        # 拒就是不建记录，**没有**目标状态 —— 所以 `then` 里不写 `state`。
+        # 写个 `retired` 会让人以为「被拒的 agent 以 retired 建出来」（错的），
+        # 而且它也不在 ADMIT_STATES 里（6b.3 就是把这一条钉住的）。
+        "then": {"admit": False},
     },
     {
         "id": "deny-loopback-forgery",
         "desc": "回调地址必须显式给出，且不得是裸回调黑洞",
         "when": {"endpoint_empty": True},
-        "then": {"admit": False, "state": "retired"},
+        "then": {"admit": False},
     },
     {
         "id": "allow-self",
@@ -72,6 +88,16 @@ BUILTIN_RULES = [
 ]
 
 DEFAULT_RULESET = "builtin"
+
+#: 准入规则允许落到的状态。`suspended` / `retired` 是**生命周期**的结果，
+#: 不是准入的结果——规则里写它们属于写错，归一化为 `pending`（等人工看一眼）。
+ADMIT_STATES = ("active", "pending")
+
+
+def _admit_state(raw, fallback="pending"):
+    """规则里声明的目标状态 → 合法状态。非法的一律归 pending，不静默生效。"""
+    st = str(raw or "").strip()
+    return st if st in ADMIT_STATES else fallback
 
 
 def _get(d, path, default=None):
@@ -172,23 +198,29 @@ def evaluate(req, rules=None, existing=None):
             n = sum(1 for a in existing if a.get("project") == req.get("project"))
             if n >= limits["max_agents"]:
                 return {
-                    "admit": True, "state": "pending",
+                    "admit": True, "state": "pending", "degraded": True,
                     "rule": r.get("id"),
                     "reason": f"项目 {req.get('project')} 已达上限 "
                               f"{limits['max_agents']}，降级为待验",
-                    "limits": limits, "degraded": True, "stages": stages,
+                    "limits": limits, "stages": stages,
+                    "state_normalized": False,
                 }
         return {
             "admit": bool(then.get("admit", False)),
-            "state": then.get("state", "pending"),
+            # 非法 state 归一到 pending；同时把「归一化发生过」记进返回，
+            # 这样批量预演能报出「有几条规则的 state 写错了」，而不是悄悄改掉。
+            "state": _admit_state(then.get("state")),
+            "state_normalized": (then.get("state") is not None
+                                 and then.get("state") not in ADMIT_STATES),
             "rule": r.get("id"),
             "reason": r.get("desc", ""),
-            "limits": limits,
+            "limits": limits, "degraded": False,
             "stages": stages,
         }
     # 没有规则命中 = 默认拒绝（fail-closed，不 fail-open）
     return {"admit": False, "state": "retired", "rule": None,
-            "reason": "无规则命中（默认拒绝）", "limits": {}, "stages": stages}
+            "reason": "无规则命中（默认拒绝）", "limits": {},
+            "degraded": False, "state_normalized": False, "stages": stages}
 
 
 def batch_plan(requests, rules=None, existing=None):

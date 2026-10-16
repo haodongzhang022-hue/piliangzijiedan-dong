@@ -183,8 +183,11 @@ class Store:
         return d
 
     def find_agent_by_name(self, name, project=None):
+        """按名查。给了 project 就精确匹配——但幂等判定的**默认**是不给，
+        因为「同一个名字 = 同一个身份」是更强的约束（见 handlers.register）。"""
         if project is None:
-            rows = self._q("SELECT * FROM agents WHERE name=?", (name,))
+            rows = self._q("SELECT * FROM agents WHERE name=? ORDER BY created_at",
+                           (name,))
         else:
             rows = self._q("SELECT * FROM agents WHERE name=? AND project=?",
                            (name, project))

@@ -4,6 +4,9 @@
 > 放入管理页面下当一个子页面，方便跨平台管理信息」。
 > 交付物：`admin/`（外壳 + 子页面注册表 + 数据源探测）+ `tests/test_admin_console.sh`。
 > 本文只讲**代码机制**：谁在跑、数据从哪来、坏了怎么看出来。
+>
+> **给 agent 读的那一层**（wire 契约、指令正则）在
+> [`AGENT-CONTRACT.md`](AGENT-CONTRACT.md)。本文讲的是界面与人看的区块。
 
 ---
 
@@ -31,8 +34,10 @@ admin/
 ├── __init__.py        包入口（导出 console/source/subpages）
 ├── __main__.py        python3 -m admin
 ├── console.py         外壳：HTML 渲染 + hash 路由 + 动作白名单 + HTTP 服务
+├── contract.py        信息层：区块 → facts/text/regex 投影（wire v1）
+├── order.py           指令正则层：动作指令的解析/生成/注册表
 ├── source.py          数据源：探测上游模块 + 把它的自报状态取出来
-├── render.py          渲染原语：block/table/section/note/kv/toolbar
+├── render.py          渲染原语：block/table/section/note/kv/toolbar/link
 └── subpages/          子页面：**一个文件一个页**
     ├── __init__.py    SubPage 声明 + 注册表（收集各文件的 PAGE）
     ├── overview.py    总览：连上什么、连不上什么
@@ -49,11 +54,15 @@ admin/
 跑起来：
 
 ```bash
-python3 -m admin                              # 看一眼：连上没、有哪几页
+python3 -m admin                              # 看一眼：连上没、有哪几页、各页什么状态
 python3 -m admin --serve --port 8090          # 起管理台
 python3 -m admin --render --out /tmp/a.html   # 出静态单文件（可丢给任何平台）
 python3 -m admin --json                       # 全量状态 JSON（跨平台管理用这个）
+python3 -m admin --wire                       # wire 契约文本（给 agent 读）
+python3 -m admin --facts                      # `page.fact = value`，一行一条（给 rg 读）
+python3 -m admin --cmds                       # 动作注册表（含可复制的正则）
 python3 -m admin --act refresh                # 跑一个控制动作
+python3 -m admin --line 'dispatch.scan --drain  # 扫一轮'   # 一行指令
 python3 -m admin --registry                   # 子页面注册表
 ```
 
@@ -68,25 +77,52 @@ GAPD_LOCAL_AGENT=/path/to/dongjiagoushi/local-agent python3 -m admin --serve
 | 路由 | 方法 | 说明 |
 |---|---|---|
 | `/` | GET | 管理台 HTML（单文件，hash 路由切子页面） |
-| `/api/state` | GET | 全量状态 JSON：`nav` + `pages[].blocks` + `capabilities` + `actions` |
-| `/api/act` | POST | 控制动作，body `{"action": "..."}` |
+| `/api/state` | GET | 全量状态 JSON：`nav` + `pages[].blocks` + `wire` 投影 + `actions` |
+| `/api/state?format=wire` | GET | 只要信息层（不带 blocks） |
+| `/api/state?format=flat` | GET | 去掉 blocks，其余不变（窄带宽） |
+| `/api/state?page=a,b` | GET | 过滤页面（**只筛渲染，不裁导航**） |
+| `/api/state.txt` | GET | wire 契约文本（`text/plain`） |
+| `/api/facts` | GET | `page.fact = value`，一行一条（`text/plain`） |
+| `/api/cmds` | GET | 动作注册表 + 文法 + 每条的正则与 curl |
+| `/api/act` | POST | 控制动作。body `{"action": "...", "payload": {...}}` 或 `{"line": "..."}` |
 
-页面数据是**结构化区块**（`table` / `note` / `kv` / `section` / `toolbar`），不是拼好的 HTML。
-所以同一份数据能出 HTML、能出 JSON、能被测试断言——不用为每种消费方改一遍渲染。
+页面数据是**结构化区块**（`table` / `note` / `kv` / `section` / `toolbar` / `link`），
+不是拼好的 HTML。所以同一份数据能出四种投影：
+
+```
+blocks ──┬─→ HTML（人看，双 Tab：「面板」/「契约」）
+         ├─→ JSON（脚本看）
+         ├─→ wire 文本（agent / grep 看）
+         └─→ facts（一行一条，rg 看）
+```
+
+投影由 `admin/contract.py` 做，**不写两遍数据**。契约细节见
+[`AGENT-CONTRACT.md`](AGENT-CONTRACT.md)。
 
 ### 2.2 动作白名单
 
 动作**只能**是 `console.ACTIONS` 里的四个：
 
-| action | 作用 |
-|---|---|
-| `dispatch.scan` | 让上游 `Dispatcher.scan_once()` 扫一轮事件源 |
-| `dispatch.drain` | 放行上游 Action 队列里的 auto 意图 |
-| `open.webui` | 给出上游实时面板地址（本台不重复实现 webui） |
-| `refresh` | 重采运行态（本台无缓存） |
+| action | 作用 | 源 |
+|---|---|---|
+| `dispatch.scan` | 让上游 `Dispatcher.scan_once()` 扫一轮事件源 | 上游 |
+| `dispatch.drain` | 放行上游 Action 队列里的 auto 意图 | 上游 |
+| `open.webui` | 给出上游实时面板地址（本台不重复实现 webui） | 上游 |
+| `refresh` | 重采运行态（本台无缓存） | 本仓 |
 
 页面只**声明**想做什么，能不能做由外壳判。副作用点集中在一处，
 不散进子页面——否则「加个子页面」就成了「加个能写库的入口」。
+
+三种失败**必须可区分**（第 6 组信号灯在锁）：
+
+```
+语法错          → 400 + grammar 回显   「不是一条指令」
+不在白名单      → 403 + allowed 回显   「是一条指令，但不许做」
+无源（执行不了） → ok:false + 说明      「语法对、权限对，但做不了」
+```
+
+混成一个错误码，调用方就得靠猜——「猜是语法问题还是权限问题」会让重试策略写错。
+HTTP 状态码与 body 里的 `code` **一致**（不会有「200 但 body 说 403」）。
 
 ---
 
@@ -132,10 +168,18 @@ GAPD_LOCAL_AGENT=/path/to/dongjiagoushi/local-agent python3 -m admin --serve
 ## 5. 信号灯
 
 ```bash
-bash tests/test_admin_console.sh                            # 无源组
+bash tests/test_admin_console.sh                            # 无源组（18 PASS + 1 SKIP）
 GAPD_LOCAL_AGENT=/path/to/.../local-agent \
   bash tests/test_admin_console.sh                          # 全绿（含「有源真跑」组）
+
+bash tests/test_agent_contract.sh                           # 信息契约（7 组 38 条）
+bash tests/test_agent_gateway.sh                            # 接入网关（6 组 39 条）
 ```
+
+`test_agent_contract.sh` 锁的是「agent 能不能把管理台读对、驱动对」——
+wire 标记与取值域、文本切分、四种投影一致性、指令正则、三类失败可区分、
+降级形状。它的 15 发变异全 RED，细节见
+[`AGENT-CONTRACT.md` §7](AGENT-CONTRACT.md#7-信号灯与变异)。
 
 四组 24 条：
 

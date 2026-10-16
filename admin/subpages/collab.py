@@ -32,7 +32,8 @@ def build(ctx):
             rows.append([e.get("loc", ""), e.get("etype", ""), e.get("owner", ""),
                          e.get("version", ""), e.get("updated_at", "")])
         blocks.append(section(f"实体（{len(ents)}）", [
-            table(["loc://", "类型", "持有者", "版本", "更新时间"], rows)]))
+            table(["loc://", "类型", "持有者", "版本", "更新时间"], rows,
+                  title="实体")]))
     else:
         blocks.append(note("实体表为空（表存在但无数据）——不是无源。", level="info"))
 

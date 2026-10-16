@@ -53,17 +53,18 @@ def build(ctx):
             ["仓库根", root],
         ])]),
         section(f"报告（{len(reports)}）", [
-            table(["文件", "字节"], reports)]),
+            table(["文件", "字节"], reports, title="报告")]),
         section(f"patch（{len(patches)}）", [
             note("行数是按 patch 正文数出来的，不是从报告里抄的——"
                  "报告会过期，文件不会。"),
-            table(["文件", "增", "删", "字节"], patches)]),
+            table(["文件", "增", "删", "字节"], patches, title="patch")]),
         section(f"复现脚本（{len(script_rows)}）", [
-            table(["文件", "字节"], script_rows)]),
+            table(["文件", "字节"], script_rows, title="脚本")]),
     ]
 
 
 PAGE = SubPage(
     key="deliverables", title="交付物", module="docs", builder=build, order=70,
     desc="本仓的报告 / patch / 复现脚本清单（不依赖上游）",
+    source="self",
 )

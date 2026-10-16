@@ -25,7 +25,7 @@ def build(ctx):
             rows.append([str(x), "", "", ""])
     return [
         section(f"名册（{len(rows)} 个角色 · 源：{r.get('from', '?')}）", [
-            table(["角色", "模块", "触发词", "职责"], rows)]),
+            table(["角色", "模块", "触发词", "职责"], rows, title="名册")]),
         section("口径", [
             note("触发词不是「关键词命中」那么简单——上游秘书会做语义路由（"
                  "`roles.secretary_sense`），本表只是可读的入口提示。"),

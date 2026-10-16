@@ -18,7 +18,8 @@ def build(ctx):
     return [
         section(f"能力（{len(rows)} 项）", [
             note(f"唯一事实源：`{c.get('path', '')}`（上游仓库，不在本仓）。"),
-            table(["能力", "关键词", "载体文件", "Issues"], rows)]),
+            table(["能力", "关键词", "载体文件", "Issues"], rows,
+                  title="能力索引")]),
     ]
 
 

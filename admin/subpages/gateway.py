@@ -56,7 +56,7 @@ def build(ctx):
     ]
     if arows:
         blocks_reg.append(table(["agent_id", "名称", "来源项目", "状态",
-                                 "能力", "批次"], arows))
+                                 "能力", "批次"], arows, title="注册表"))
         if len(agents) > len(arows):
             blocks_reg.append(note(f"（显示前 {len(arows)} 条，共 {len(agents)} 个 agent）"))
     else:
@@ -68,7 +68,8 @@ def build(ctx):
               str(r.get("then", {}).get("state", "")),
               "allow" if r.get("then", {}).get("admit") else "deny"]
              for r in rules]
-    blocks_rules = [table(["规则 id", "说明", "准入状态", "裁决"], rrows)]
+    blocks_rules = [table(["规则 id", "说明", "准入状态", "裁决"], rrows,
+                          title="准入规则")]
 
     # ---- 生命周期 + 消息 ----
     st = ov["agents"]["by_state"]
@@ -83,17 +84,18 @@ def build(ctx):
         section("接入总览", blocks_reg),
         section("准入规则（批量放行靠这层）", blocks_rules),
         section("生命周期分布", [
-            table(["状态", "数量"], by_state),
+            table(["状态", "数量"], by_state, title="生命周期分布"),
             note("pending=待验（等人工/流程激活）· active=激活（会收触发消息）"
                  "· suspended=暂停 · retired=退役（终态，订阅已清理）。"),
         ]),
         section("消息队列", [
-            table(["消息状态", "数量"], by_msg),
+            table(["消息状态", "数量"], by_msg, title="消息队列"),
             note("触发事件 → 按订阅扇出 → 只投给 active agent。"
                  "pending/suspended 收不到（不假投），会记入 skipped。"),
         ]),
         section("审计流水（append-only，最后 20 条）", [
-            table(["时间", "发起方", "动作", "对象", "详情"], arows2) if arows2
+            table(["时间", "发起方", "动作", "对象", "详情"], arows2,
+                  title="审计流水") if arows2
             else note("暂无审计记录。"),
         ]),
     ]
@@ -102,4 +104,5 @@ def build(ctx):
 PAGE = SubPage(
     key="gateway", title="接入网关", module="admin.gateway", builder=build, order=30,
     desc="谁接进来了、按什么规则、走到哪一步",
+    source="self",   # 读本仓自持的 .gateway/ 库，不依赖上游
 )

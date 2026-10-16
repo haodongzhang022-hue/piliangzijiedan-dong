@@ -22,9 +22,26 @@ main:
             bash tests/test_admin_console.sh
             echo ""
             echo "==== 静态可跑性 ===="
-            python3 -m admin | head -20
+            python3 -m admin | head -30
             python3 -m admin --render --out /tmp/admin.html
             test -s /tmp/admin.html && echo "  ✅ HTML 可渲染（$(wc -c </tmp/admin.html) 字节）"
+
+    - name: agent contract signal lights
+      docker:
+        image: python:3.11
+      stages:
+        - name: agent contract test
+          # 信号灯：wire 契约形状 / 文本可切分 / 四种投影一致 / 指令正则 /
+          # 三类失败可区分 / 降级形状。自持，不依赖上游 local-agent，纯标准库。
+          script: |
+            set -e
+            echo "==== 信息契约信号灯 ===="
+            bash tests/test_agent_contract.sh
+            echo ""
+            echo "==== 三种投影都能出 ===="
+            python3 -m admin --wire   | head -12
+            python3 -m admin --facts  | head -8
+            python3 -m admin --cmds   | head -20
 
     - name: agent gateway signal lights
       docker:

@@ -6,10 +6,16 @@
    针对上游 `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树，
    落地方式见 [README-REPRO.md](README-REPRO.md)。
 2. **管理台**：`admin/console.py` —— 一个页面，下面挂子页面，跨平台俯瞰协作运行态。
+   每页两个视角：「面板」给人看，「契约」给 agent 读（wire v1 文本 + 事实表）。
    见 [docs/ADMIN-CONSOLE.md](docs/ADMIN-CONSOLE.md)。
 3. **Agent 接入网关**：`admin/gateway/` —— **本仓自治**的注册 / 触发 / 消息控制面，
    供任意 agent 项目（不限 dongjiagoushi 系）按规则接入。见
    [docs/AGENT-ONBOARDING.md](docs/AGENT-ONBOARDING.md)（对接手册）。
+
+4. **信息契约（wire v1）**：`admin/contract.py` + `admin/order.py` ——
+   页面数据同时投影成 agent 能读的形态（一行一条 / 可正则切分），
+   控制动作也能用**一行指令**驱动。见
+   [docs/AGENT-CONTRACT.md](docs/AGENT-CONTRACT.md)（含全部正则与切分规则）。
 
 ## Agent 网关（解耦方向）
 
@@ -41,6 +47,9 @@ python3 -m admin.gateway --rules-templates       # 准入规则
 ```bash
 python3 -m admin --serve --port 8090      # 起管理台
 python3 -m admin --json                   # 全量状态 JSON（跨平台管理接口）
+python3 -m admin --wire                   # wire 契约文本（agent 读）
+python3 -m admin --facts                  # page.fact = value，一行一条（rg 读）
+python3 -m admin --cmds                   # 动作注册表（含可复制正则）
 python3 -m admin --render --out a.html    # 静态单文件
 ```
 
@@ -67,16 +76,21 @@ GAPD_LOCAL_AGENT=/path/to/dongjiagoushi/local-agent python3 -m admin --serve
 | 流水线 | CI job 与 anchor | 是 |
 | 交付物 | 本仓报告 / patch / 脚本清单 | **否** |
 
+每页在「面板」（人看）之外还有一个「契约」Tab（agent 读）：
+wire 文本 + 事实表 + 本页可用指令，都可直接复制。
+
 ## 信号灯
 
 ```bash
 bash tests/test_agent_gateway.sh      # 网关：6 组 39 条
-bash tests/test_admin_console.sh      # 管理台：4 组 24 条
+bash tests/test_admin_console.sh      # 管理台：4 组 24 条（无上游时第 3 组 SKIP）
+bash tests/test_agent_contract.sh     # 信息契约：7 组 38 条
 ```
 
-管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。两套断言都做过变异验证——
-拆掉即转红（网关 6 发变异全 RED，见 `docs/AGENT-ONBOARDING.md`；
-管理台 4 发见 `docs/ADMIN-CONSOLE.md` 第 5 节）。
+管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。三套断言都做过变异验证——
+拆掉即转红：网关 6 发、管理台 4 发、信息契约 **15 发**全 RED
+（见 `docs/AGENT-ONBOARDING.md` / `docs/ADMIN-CONSOLE.md` §5 /
+`docs/AGENT-CONTRACT.md` §7）。
 
 ## 与上游的关系
 

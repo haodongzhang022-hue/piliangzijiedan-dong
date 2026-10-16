@@ -38,6 +38,10 @@ curl -s http://localhost:8091/api/v1/meta      # 接口自描述（对接方先�
 curl -s http://localhost:8091/api/v1/health     # 健康 + 总览
 ```
 
+> **想看「注册进来之后长什么样」**：管理台的「接入网关」页（`python3 -m admin --serve`
+> → `#gateway`）就是这套网关的观测面。它的「契约」Tab 出 wire v1 文本，
+> 能一行一条地 `grep`（见 [AGENT-CONTRACT.md](AGENT-CONTRACT.md)）。
+
 ---
 
 ## 2. 对接四步（对接方）

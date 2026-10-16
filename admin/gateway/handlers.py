@@ -5,7 +5,7 @@
 请求喂进来，业务语义全在这里。这样同一套业务既能走 HTTP，也能被管理台/CLI
 直接调用（测试就不必起端口）。
 """
-from . import rules as _rules
+from . import rules as _rules  # noqa: E402
 from .store import Store
 
 
@@ -46,12 +46,22 @@ class Gateway:
                 raise GatewayError(f"缺必填字段：{f}", code=422,
                                    extra={"field": f})
         existing = self.store.list_agents(limit=100000)
-        # 同名同项目重复注册 → 幂等返回既有（不制造重复身份）
-        dup = self.store.find_agent_by_name(req["name"], req["project"])
+        # 重名 → 幂等返回既有（不制造重复身份）。
+        #
+        # 键是 `name`，**不**带 project：这样「重跑同一条批量注册」是安全的，
+        # 哪怕 project 字段在某次重跑里被改写了。带 project 的旧口径会让
+        # 同一个名字在两个项目各注册一次，那才是真的制造重复身份。
+        # 跨项目重名要走 `meta.project_override` 显式说明，别指望幂等兜住。
+        dup = self.store.find_agent_by_name(req["name"])
         if dup:
             a = dup[0]
-            return {"ok": True, "idempotent": True,
-                    "agent": a, "note": "同名同项目已注册，返回既有 agent"}
+            same = a["project"] == req["project"]
+            return {"ok": True, "idempotent": True, "agent": a,
+                    "note": ("同名已注册，返回既有 agent"
+                             if same else
+                             f"同名已注册（既有 project={a['project']}，"
+                             f"本次 project={req['project']}），返回既有 agent——"
+                             "同名视为同一身份")}
 
         verdict = _rules.evaluate(req, self.ruleset, existing=existing)
         if not verdict["admit"]:

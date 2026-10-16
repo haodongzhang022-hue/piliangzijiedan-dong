@@ -16,10 +16,12 @@ def build(ctx):
     blocks = [note(f"源：`{p.get('path', '')}`")]
     if p.get("anchors"):
         blocks.append(section("具名 anchor", [
-            table(["行", "定义"], [[a["line"], a["def"]] for a in p["anchors"]])]))
+            table(["行", "定义"], [[a["line"], a["def"]] for a in p["anchors"]],
+                  title="anchor")]))
     if p.get("jobs"):
         blocks.append(section(f"job（{len(p['jobs'])} 个）", [
-            table(["行", "名称"], [[j["line"], j["name"]] for j in p["jobs"]])]))
+            table(["行", "名称"], [[j["line"], j["name"]] for j in p["jobs"]],
+                  title="job")]))
     return [section("流水线 · job 与 anchor", blocks)]
 
 

@@ -30,7 +30,7 @@ def walk(b):
     if b.get('kind')=='table':
         return len(b.get('rows',[]))
     return sum(walk(x) for x in b.get('blocks',[]))
-p=[x for x in d['pages'] if x['key']==sys.argv[1]][0]
+p=[x for x in d['pages'] if x['page']==sys.argv[1]][0]
 print(sum(walk(b) for b in p['blocks']))
 " "$1"; }
 
@@ -230,8 +230,12 @@ h=open('/tmp/_admin_render.html',encoding='utf-8').read()
 assert h.count('class="page"')>=6, '子页面区块不足'
 assert 'nav a' in h or '<nav>' in h, '无导航'
 assert 'api/act' in h, '无控制动作入口'
-# 未闭合的占位符说明模板替换漏了
-assert '{' not in re.sub(r'<style>.*?</style>|<script>.*?</script>','',h,flags=re.S), '残留模板占位符'
+# 未闭合的占位符说明模板替换漏了。
+# 判据不是「有没有花括号」——页面里的 curl 示例本来就带 JSON 花括号。
+# 只认**占位符形态**：`{标识符}` / `{标识符(...)}`，JSON 不会长这样。
+body=re.sub(r'<style>.*?</style>|<script>.*?</script>','',h,flags=re.S)
+leftover=re.findall(r'\{[a-z_][\w.]*(?:\([^{}]*\))?\}', body)
+assert not leftover, f'残留模板占位符: {leftover[:3]}'
 print('OK')
 PY
 [ $? -eq 0 ] && ok "4.2 HTML 结构完整（导航+子页面+动作，无残留占位符）" || bad "4.2 HTML 结构有问题"

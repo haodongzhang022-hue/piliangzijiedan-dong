@@ -23,7 +23,8 @@ def build(ctx):
     if caps:
         rows = [[c["name"], "✅ 可连" if c["available"] else "⛔ 无源",
                  c.get("module", ""), c.get("note", "")] for c in caps]
-        blocks.append(table(["能力", "状态", "来源模块", "说明"], rows))
+        blocks.append(table(["能力", "状态", "来源模块", "说明"], rows,
+                            title="能力矩阵"))
     else:
         blocks.append(note("未采集到能力矩阵。", level="warn"))
 
