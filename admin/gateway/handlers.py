@@ -28,12 +28,16 @@ class GatewayError(Exception):
 class Gateway:
     """网关业务门面。一个进程一个实例（持 Store）。"""
 
-    def __init__(self, store=None, ruleset=None, limiter=None):
+    def __init__(self, store=None, ruleset=None, limiter=None, nonces=None):
         self.store = store or Store()
         self.ruleset = ruleset  # None = 用 rules.load_rules()
         # 限流器挂在门面上而不是路由上：同一个网关被 HTTP 和 CLI 两条路
         # 共用时，额度该是同一份——不然「绕过 HTTP 直调」就等于没有限流。
         self.limiter = limiter or _auth.RateLimit()
+        # 防重放的 nonce 窗口：同样挂门面（CLI 与 HTTP 共用一份）。
+        # 传了 store 就能落库（进程重启不丢）；只给内存时是单实例够用形态。
+        self.nonces = nonces or _auth.NonceStore(store=self.store)
+        self.nonces.hydrate()
 
     # ---------------- 注册 ----------------
     def register(self, req, actor="operator"):
@@ -98,7 +102,12 @@ class Gateway:
                 "credential": {"agent_id": agent["agent_id"],
                                "secret": agent["secret"],
                                "secret_fp": agent.get("secret_fp", ""),
-                               "note": "明文只此一次；库里存的是哈希"}}
+                               "signing_key": agent.get("signing_key", ""),
+                               "signing_key_fp": _auth.fingerprint(
+                                   agent.get("signing_key", "")),
+                               "note": "明文只此一次；库里存的是哈希。"
+                                       "secret 用于 X-Agent-Secret，"
+                                       "signing_key 用于请求签名（两把分开）"}}
 
     def register_batch(self, requests, actor="operator", dry_run=False,
                        batch=None):
@@ -186,13 +195,21 @@ class Gateway:
         if a["state"] == "retired":
             raise GatewayError("已退役 agent 不能轮换凭据", code=409)
         before = a.get("secret_fp", "")
+        before_sign = _auth.fingerprint(a.get("signing_key_fp", ""))
         plain = self.store.set_secret(agent_id)
         self.store.audit(actor, "agent.rotate_secret", agent_id,
-                         {"before_fp": before, "after_fp": _auth.fingerprint(plain)})
+                         {"before_fp": before,
+                          "after_fp": _auth.fingerprint(plain["secret"]),
+                          "rotated": ["secret", "signing_key"]})
         return {"ok": True, "agent_id": agent_id,
-                "credential": {"agent_id": agent_id, "secret": plain,
-                               "secret_fp": _auth.fingerprint(plain),
-                               "note": "旧凭据已失效；明文只此一次"}}
+                "credential": {"agent_id": agent_id,
+                               "secret": plain["secret"],
+                               "secret_fp": _auth.fingerprint(plain["secret"]),
+                               "signing_key": plain["signing_key"],
+                               "signing_key_fp": _auth.fingerprint(
+                                   plain["signing_key"]),
+                               "note": "两把都已失效并重签（凭据 + 签名密钥）；"
+                                       "明文只此一次"}}
 
     def revoke_secret(self, agent_id, reason="", actor="operator"):
         """吊销凭据（不删身份）。失窃后的第一动作——比退役轻，比不管重。"""
@@ -206,14 +223,23 @@ class Gateway:
                 "note": "凭据已吊销：该 agent 需重新轮换才能再认证"}
 
     def get_agent(self, agent_id):
+        """单个 agent 详情。**哈希不上接口** —— 见 `_redact_agent`。"""
         a = self.store.get_agent(agent_id)
         if not a:
             raise GatewayError("agent 不存在", code=404)
         a["subscriptions"] = self.store.list_subscriptions(agent_id)
-        return {"ok": True, "agent": a}
+        return {"ok": True, "agent": _redact_agent(a, self.store)}
 
     def list_agents(self, **kw):
-        return {"ok": True, "agents": self.store.list_agents(**kw),
+        """注册表全景。**逐条脱敏**：哈希与明文都不出接口。
+
+        为什么非脱敏不可：列表接口是最容易被接进别的地方（看板、告警、日志）的
+        那一类，一旦带着 `signing_key` 的哈希，就等于把「离线爆破的对象」散布出去。
+        运营要看的是「有没有密钥 / 指纹 / 状态」。
+        """
+        agents = [_redact_agent(a, self.store)
+                  for a in self.store.list_agents(**kw)]
+        return {"ok": True, "agents": agents,
                 "overview": self.store.overview()}
 
     # ---------------- 订阅 ----------------
@@ -318,6 +344,19 @@ class Gateway:
             "rate_limit": _auth.RATE_LIMITS,
             "rules_have_limits": sorted({k for r in rules
                                          for k in (r.get("limits") or {})}),
+            # 第二道（签名/防重放）的**开关状态**：部署方要能一眼看出
+            # 「这次上线到底开没开签名」，而不是去翻 env。
+            "signing": {
+                "required": _auth.signing_required(),
+                "scheme": _auth.SCHEME,
+                "scheme_v1": _auth.SCHEME_V1,
+                "window_sec": _auth.window(),
+                "replay_protection": "nonce",
+                "key_separation": "agent secret / signing key 分开两把",
+                "note": ("签名默认**不强制**：不带签名仍可按凭据走（兼容既有接入方）。"
+                         "GATEWAY_REQUIRE_SIGNING=1 时无有效签名一律拒。"
+                         "两种都收 = 没开，所以这里是二值的。"),
+            },
         }
 
     # ---------------- 内部 ----------------
@@ -336,6 +375,25 @@ class Gateway:
         stored = self.store.get_secret_hash(agent_id)
         if not _auth.verify_secret(secret, stored):
             raise GatewayError("凭据不符", code=401)
+
+
+def _redact_agent(a, store):
+    """把 agent 行里的**哈希**换成「有没有 + 指纹」。
+
+    脱敏是**白名单式**的：只摘掉已知的敏感列，其余原样出去。
+    黑名单式（「猜哪些是敏感字段」）迟早漏一个新的。
+    """
+    a = dict(a)
+    a.pop("secret", None)          # 明文（本不该在这，兜一层）
+    a.pop("signing_key", None)     # 哈希：offline-crack 的对象
+    fp = a.pop("secret_fp", "") or ""
+    aid = a.get("agent_id")
+    a["credential"] = {
+        "has_secret": bool(store.get_secret_hash(aid)) if aid else False,
+        "has_signing_key": bool(store.get_signing_hash(aid)) if aid else False,
+        "secret_fp": fp,
+    }
+    return a
 
 
 def _match_payload(match, payload):

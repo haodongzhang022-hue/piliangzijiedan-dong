@@ -39,10 +39,25 @@ def main(argv=None):
     ap.add_argument("--rotate", default=None, help="轮换某 agent 的凭据（agent_id）")
     ap.add_argument("--revoke", default=None, help="吊销某 agent 的凭据（agent_id）")
     ap.add_argument("--reason", default="", help="配合 --revoke：吊销原因")
+    ap.add_argument("--sign-request", action="store_true",
+                    help="给 CLI 的写动作带一条 requests 签名头（配合 --signing-key）")
+    # ---- 第二道：请求签名（Issue #34 之后那轮） ----
+    ap.add_argument("--sign", default=None, metavar="METHOD",
+                    help="算一条请求签名并打印（配 --path/--body/--sign-key-id）")
+    ap.add_argument("--path", default="/api/v1/meta", help="配合 --sign：请求路径")
+    ap.add_argument("--body", default=None, help="配合 --sign：请求体（JSON 串）")
+    ap.add_argument("--sign-key-id", default="operator",
+                    help="配合 --sign：key_id（默认 operator）")
+    ap.add_argument("--signing-key", default=None,
+                    help="签名密钥明文（默认取 GATEWAY_OPERATOR_SIGNING_KEY）")
+    ap.add_argument("--verify-sign", default=None,
+                    help="验一条签名头（要 --signing-key 或 env）")
     args = ap.parse_args(argv)
 
     if args.db:
         os.environ["GATEWAY_DB"] = args.db
+    if args.signing_key and not os.environ.get("GATEWAY_OPERATOR_SIGNING_KEY"):
+        os.environ["GATEWAY_OPERATOR_SIGNING_KEY"] = args.signing_key
     if args.rules:
         os.environ["GATEWAY_RULES"] = args.rules
 
@@ -50,7 +65,39 @@ def main(argv=None):
                  ruleset=args.rules)
 
     try:
-        if args.serve:
+        if args.sign:
+            from . import signing as _signing
+            key = (args.signing_key
+                   or os.environ.get("GATEWAY_OPERATOR_SIGNING_KEY") or "")
+            if not key:
+                _out({"ok": False,
+                      "error": "没给签名密钥：加 --signing-key 或设 "
+                               "GATEWAY_OPERATOR_SIGNING_KEY"})
+                return 1
+            body = json.loads(args.body) if args.body else None
+            header = _signing.sign(key, args.sign, args.path, body,
+                                   key_id=args.sign_key_id)
+            _out({"ok": True, "header": header,
+                  "string_to_sign": _signing.string_to_sign(
+                      args.sign, args.path, body,
+                      _signing.parse_auth(header)["ts"],
+                      _signing.parse_auth(header)["nonce"]),
+                  "usage": f"curl -H 'Authorization: {header}' "
+                           f"-X {args.sign.upper()} <base>{args.path}"})
+        elif args.verify_sign:
+            from . import signing as _signing
+            key = (args.signing_key
+                   or os.environ.get("GATEWAY_OPERATOR_SIGNING_KEY") or "")
+            if not key:
+                _out({"ok": False, "error": "没给签名密钥"})
+                return 1
+            body = json.loads(args.body) if args.body else None
+            v = _signing.verify(key, args.verify_sign, args.sign or "GET",
+                               args.path, body)
+            _out({"ok": v["ok"], "verify": {k: v[k] for k in
+                                            ("ok", "reason")}})
+            return 0 if v["ok"] else 1
+        elif args.serve:
             from .http import serve
             router, _ = build_router(gw)
             serve(router, gw, port=args.port)

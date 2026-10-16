@@ -34,7 +34,8 @@ export GATEWAY_MASTER_KEY="$(python3 -c 'import secrets;print(secrets.token_hex(
 |---|---|---|---|
 | **operator 令牌** | 治理方（你 / 部署方 / 管理台） | 注册、读全景、触发事件、看审计、轮换吊销 | `GATEWAY_OPERATOR_TOKEN` |
 | **master key** | 运维脚本（可不设） | 同上（受信操作） | `GATEWAY_MASTER_KEY` |
-| **agent 凭据** | 每个接入方 | 只能动自己：生命周期、订阅、自己的消息 | 注册时签发 |
+| **agent 凭据** | 每个接入方 | 只能动自己：生命周期、订阅、自己的消息 | 注册时签发（`ak_`） |
+| **签名密钥** | 终端 / CI（要签名的调用方） | **证明请求是你刚发的**（不可重放） | `GATEWAY_OPERATOR_SIGNING_KEY` / 注册时签发的 `gk_` |
 
 **不设会怎样**：会落到一个**可预测的内置默认值**（`op_local_dev_token`）。
 这不是「能用就行」——任何读到本仓源码的人都能调治理面。
@@ -351,6 +352,102 @@ curl -s -X POST .../api/v1/agents/$AID/revoke -H "X-Operator-Token: $OP" \
 ```
 
 完整设计取舍与剩余缺口见 [SECURITY.md](SECURITY.md)。
+
+---
+
+## 6.6 请求签名与防重放（第二道）
+
+上面那节解决的是「**有没有钥匙**」。这一节解决的是「**钥匙不上链路 + 请求不可重放**」：
+
+| 问题 | 症状 | 签名怎么解决 |
+|---|---|---|
+| 密钥在明文头里 | 任何一层访问日志 / 调试代理都能抄走 `X-Agent-Secret` | 线路里**没有密钥**，只有 HMAC 摘要 |
+| 录下来再放 | 中间人把同一条请求重发，网关分不出是你还是他 | 时间戳 + nonce，**同一条头用第二次就拒** |
+| 改了 body 看不出来 | 中间人改掉 `payload` 里的仓库名，agent 照做 | 请求体进签名串，改一个字节就 `bad_sig` |
+
+### 签名头
+
+```
+Authorization: Gateway-HMAC key_id=operator, nonce=<hex>, ts=<epoch>, sig=<hex>
+```
+
+### 待签串（照抄这一段就能在别的语言里实现）
+
+```
+GW-HMAC-v1 
+
+<METHOD>   
+
+<path>     
+
+sha256(<body 的规范 JSON；无体时是空字节的 sha256>) 
+
+<ts>       
+
+<nonce>
+```
+
+`body` 的规范 JSON：`ensure_ascii=False, sort_keys=True, separators=(",", ":")`
+（**排序 + 无空格**，不然同一份数据两种写法会算出两个签名）。无体与空 `{}` 的
+摘要**刻意不同**（`sha256(b"")` vs `sha256(b"{}")`）——否则「删掉体」的中间人
+能把一条请求变成另一条合法请求。
+
+一行 Python 算出来（标准库）：
+
+```python
+import hashlib, hmac, json, secrets, time
+body = {"event_type": "issue.comment", "payload": {"issue": 32}}
+raw  = json.dumps(body, ensure_ascii=False, sort_keys=True,
+                  separators=(",", ":")).encode()
+ts, nonce = int(time.time()), secrets.token_hex(8)
+sts = "\n".join(["GW-HMAC-v1", "POST", "/api/v1/events",
+                 hashlib.sha256(raw).hexdigest(), str(ts), nonce])
+sig = hmac.new(SIGNING_KEY.encode(), sts.encode(), hashlib.sha256).hexdigest()
+print(f"Gateway-HMAC key_id=operator, nonce={nonce}, ts={ts}, sig={sig}")
+```
+
+不想手写就用本仓给的（**算一条头，拿去 curl**）：
+
+```bash
+python3 -m admin.gateway --sign POST --path /api/v1/events \
+  --body '{"event_type":"issue.comment","payload":{"issue":32}}' \
+  --signing-key "$GATEWAY_OPERATOR_SIGNING_KEY"
+# → {"ok": true, "header": "Gateway-HMAC key_id=operator, ...",
+#    "string_to_sign": "GW-HMAC-v1\nPOST\n...", "usage": "curl -H 'Authorization: ...'"}
+```
+
+### 失败分类（对接方据此决定下一步）
+
+| `signature.reason` | 含义 | 怎么办 |
+|---|---|---|
+| `absent` | 没带签名头（网关开了强制签名时才算错） | 带上 `Authorization` |
+| `malformed` | 头格式不对 | 照上面的文法重拼（不做宽容解析） |
+| `bad_sig` | 签名与服务端复算不一致 | 检查密钥 / 待签串 / body 是否原样 |
+| `clock_skew` | 时间戳出窗（默认 ±300s，双向） | 先校时；或调 `GATEWAY_SIGN_WINDOW` |
+| `replay` | 这个 nonce 用过了 | **换新 nonce**（不要原样重试） |
+| `unknown_key_id` | 网关不持有这个 `key_id` 的密钥 | 找部署方要，或改用 `operator` |
+
+拒绝**也是审计事实**：`auth.deny.signature` / `auth.deny.replay` 都会进流水
+（`reason` / `key_id` 都在 detail 里）——「谁被挡了、为什么」和「谁做了什么」同等重要。
+
+### 强制签名（部署方开关）
+
+```bash
+export GATEWAY_OPERATOR_SIGNING_KEY="$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
+export GATEWAY_REQUIRE_SIGNING=1     # 没签名一律 401
+```
+
+**签名默认不强制**（既有接入方不用一夜之间全改），但它是**二值开关**：
+开了就只有签名能过，**不会「签名和裸密钥两种都收」** —— 两种都收等于没开。
+开关状态可自证：`GET /api/v1/security` 的 `security.signing.required`。
+
+### 边界（写在这里，不假装支持）
+
+- **网关不持有 agent 的签名密钥**：库里对 `gk_` 只有哈希（不落明文是纪律），
+  所以**验证 agent 自己的签名需要部署方配置 keyring**。当前可用的签名主体是
+  `operator`（部署方持有明文）。这条写在 [SECURITY.md](SECURITY.md) §6；
+- **签名 ≠ 加密**：签名解决「密钥不上链路 + 不可重放」，解决不了「内容被读」。
+  要防读还得套 TLS（两者正交，叠加不替代）。
 
 ---
 

@@ -215,6 +215,7 @@ wire 标记与取值域、文本切分、四种投影一致性、指令正则、
 | MUT-6 | 把「没建表」措辞改回「无源：上游…」 | **RED** 3.5 |
 | MUT-7 | `/api/act` 的 operator 令牌校验（Issue #34） | **RED** 5.1 |
 | MUT-8 | 页面按钮把令牌带上（`op-token`） | **RED** 5.7 |
+| MUT-9 | 管理台写路径的**签名**校验 | **RED 签名套 1.5 / 本套 5.x**（跨套才算覆盖，见 SECURITY §7.2 S12） |
 
 MUT-5/6 是本轮补的：这两条断言原先**根本跑不到**——它们读 `p['key']`，
 而 JSON 里那个字段叫 `page`，所以每次都 KeyError，被 `|| bad` 吞成
@@ -291,26 +292,39 @@ MUT-5/6 是本轮补的：这两条断言原先**根本跑不到**——它们�
 | 路由 | 性质 | 鉴权 |
 |---|---|---|
 | `GET /`、`/api/state`、`/api/facts`、`/api/cmds`、`/api/state.txt` | **只读**：运行态快照 | 不鉴权（页面要能打开） |
-| `POST /api/act` | **写路径**：能扫上游队列、放行 auto 意图 | **要 operator 令牌** |
+| `POST /api/session` | 握手：拿令牌换 `HttpOnly` Cookie | **要 operator 令牌（在头里）** |
+| `POST /api/act` | **写路径**：能扫上游队列、放行 auto 意图 | **要 operator 令牌**（头 / Cookie）或**有效签名** |
 
 写路径从前没鉴权 —— 内网里同网段随手一个 `curl` 就能驱动上游调度中枢。
 Issue #34 那句「这权限能造成大麻烦」指的正是这类**副作用点**，
 不是页面本身（页面坏了大不了看不见，动作坏了自己会动）。
 
-### 8.2 令牌怎么带
+### 8.2 令牌怎么带（三条路，都不进 URL）
 
 ```bash
-# 服务/脚本：带头
+# ① 服务/脚本：带头
 curl -s -X POST localhost:8090/api/act \
   -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN" \
   -H 'Content-Type: application/json' -d '{"action": "refresh"}'
 
-# 浏览器按钮：地址里带（页面没法设自定义头）
-open "http://localhost:8090/?token=$GATEWAY_OPERATOR_TOKEN#gateway"
+# ② 浏览器：先在头里换一个 HttpOnly Cookie，之后按钮靠 Cookie
+curl -s -X POST localhost:8090/api/session \
+  -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN"
+# → Set-Cookie: admin_session=...; Path=/; HttpOnly; SameSite=Strict
+
+# ③ 终端/CI：签名（部署方开了 GATEWAY_REQUIRE_SIGNING 时的正路）
+python3 -m admin.gateway --sign POST --path /api/act --body '{"action":"refresh"}'
+curl -s -X POST localhost:8090/api/act -H "Authorization: <上一步的 header>" \
+  -H 'Content-Type: application/json' -d '{"action": "refresh"}'
 ```
 
-页面上有个令牌输入框（`id=op-token`）：填一次，本页所有动作按钮都带上。
-**页面里没有硬编码任何令牌** —— 那等于把钥匙印在门上（信号灯 5.8 在锁这条）。
+页面上有个令牌输入框（`id=op-token`）：填一次 → 点「握手」换 Cookie，
+或直接让动作按钮把令牌放在**请求头**里。**页面里没有硬编码任何令牌** ——
+那等于把钥匙印在门上（信号灯 5.8 在锁这条）。
+
+**为什么不再支持「地址里带令牌」**：URL 会进浏览器历史、`Referer`、书签和任何一层
+访问日志 —— 把钥匙挂在门上。这条同时进了信号灯（签名套 1.5：管理台不许再从
+查询串收令牌）。
 
 ### 8.3 没设 `GATEWAY_OPERATOR_TOKEN` 时
 

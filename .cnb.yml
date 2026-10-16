@@ -69,6 +69,22 @@ main:
             python3 -m admin.gateway --overview | head -20
             python3 -m admin.gateway --endpoints | head -30
 
+    - name: agent signing signal lights
+      docker:
+        image: python:3.11
+      stages:
+        - name: agent signing test
+          # 信号灯：请求签名（HMAC）/ 防重放（nonce）/ 时钟窗 / 密钥治理 / 真端口。
+          # 与网关那套一样完全自持，不依赖上游 local-agent，纯标准库。
+          script: |
+            set -e
+            echo "==== 请求签名信号灯 ===="
+            bash tests/test_agent_signing.sh
+            echo ""
+            echo "==== 签名 CLI 可跑性（算一条头 / 验一条头） ===="
+            export GATEWAY_OPERATOR_SIGNING_KEY=ci_signing_key_0123456789abcdef
+            python3 -m admin.gateway --sign GET --path /api/v1/meta | head -8
+
 $:
   issue.comment@npc:
     - name: architect npc

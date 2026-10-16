@@ -11,8 +11,17 @@
     POST /api/act          控制动作（真落到上游模块，不是假按钮）**要 operator 令牌**
 
 `/api/act` 是**写路径**（能扫上游队列、放行 auto 意图），Issue #34 起必须带
-`X-Operator-Token`（或 `?token=`，给浏览器按钮用）。内网没鉴权时它能被
-同网段随手调——「能造成大麻烦」指的就是这类副作用点，而不是页面本身。
+`X-Operator-Token`。内网没鉴权时它能被同网段随手调——「能造成大麻烦」
+指的就是这类副作用点，而不是页面本身。
+
+Issue #34 之后那轮又补了**签名**（`admin/gateway/signing.py`），并顺手收掉了
+「把令牌放进查询串」那条路：会进浏览器历史、Referer、书签和任何一层
+访问日志——**门开着，钥匙挂在门上**。现在浏览器路径改成：
+
+    1. `POST /api/session` 换一次握手令牌（`X-Operator-Token` 带头，不进 URL）
+    2. 之后页面用握手令牌调 `/api/act`；服务端以 `HttpOnly` Cookie 下发
+    3. 签名路径仍在：部署方开 `GATEWAY_REQUIRE_SIGNING=1` 时，
+       终端/CI 用 `Authorization: Gateway-HMAC ...` 调 `/api/act`
 
 动作白名单写死在本文件，`subpages` 只声明「想做什么」，能不能做由这里判——
 权限与副作用点集中，不散在页面里。
@@ -48,6 +57,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from admin import contract as _contract        # noqa: E402
 from admin.gateway import auth as _gw_auth      # noqa: E402
+from admin.gateway import signing as _gw_signing  # noqa: E402
+
+#: 浏览器握手用 Cookie 名。`HttpOnly` + `SameSite=Strict`：
+#: 页面脚本读不到、跨站请求带不出去 —— 比把它塞进查询串强的地方正在这里。
+SESSION_COOKIE = "admin_session"
 from admin import render as _render            # noqa: E402
 from admin import order as _order              # noqa: E402
 from admin import source as _source            # noqa: E402
@@ -394,13 +408,24 @@ a.lnk:hover{text-decoration:underline}
 """
 
 _JS = """
+function handshake(){
+  // 浏览器路径：把令牌**放在头里**换一个 HttpOnly 握手 Cookie，之后按钮靠 Cookie。
+  // 为什么不做成查询串参数：URL 会进历史、Referer、任何一层访问日志——
+  // 那等于把钥匙挂在门上。页面上也不藏默认令牌（后端 401 会说清要谁的钥匙）。
+  var t = (document.getElementById('op-token')||{}).value || '';
+  if(!t){ alert('先填 operator 令牌（会以 HttpOnly Cookie 下发，不进 URL）'); return; }
+  fetch('/api/session',{method:'POST',headers:{'X-Operator-Token': t}})
+    .then(r=>r.json()).then(j=>{
+      document.getElementById('act-out').textContent =
+        '握手 -> ' + JSON.stringify(j,null,2);
+    }).catch(e=>{document.getElementById('act-out').textContent='握手失败 -> '+e;});
+}
 function act(name){
-  // 令牌从 URL `?token=` 或输入框取；两种都不给时后端会 401。
-  // 页面上不做「藏一个默认令牌」——那等于把钥匙印在门上。
-  var t = new URLSearchParams(location.search).get('token')
-        || (document.getElementById('op-token')||{}).value || '';
-  var q = t ? ('?token=' + encodeURIComponent(t)) : '';
-  fetch('/api/act'+q,{method:'POST',headers:{'Content-Type':'application/json'},
+  // 只带 Cookie（握手后）或头里的令牌；**不再往 URL 里塞令牌**。
+  var t = (document.getElementById('op-token')||{}).value || '';
+  var h = {'Content-Type':'application/json'};
+  if(t) h['X-Operator-Token'] = t;
+  fetch('/api/act',{method:'POST',headers:h,
     body:JSON.stringify({action:name})})
   .then(r=>r.json()).then(j=>{
     document.getElementById('act-out').textContent =
@@ -591,7 +616,9 @@ def render_html(st=None):
     <div class="mono-sm" style="margin-bottom:6px">
       令牌：<input id="op-token" type="password" placeholder="X-Operator-Token"
         style="width:220px;padding:3px 6px" autocomplete="off">
-      <span style="color:var(--dim)">（也可用 <code>?token=</code> 带在地址里；后端 401 时看提示）</span>
+      <button class="btn" onclick="handshake()">握手（换 Cookie）</button>
+      <span style="color:var(--dim)">（令牌只走请求头 / HttpOnly Cookie，<b>不进 URL</b>；
+        终端可用 <code>Authorization: Gateway-HMAC</code> 签名路径）</span>
     </div>
     <div>{act_btns}</div>
     <div class="mono-sm" style="margin-top:8px">
@@ -619,6 +646,30 @@ def render_html(st=None):
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
+#: 管理台的防重放窗口。**与网关同一份实现、同一个库** ——
+#: 管理台自持一份独立的窗口会出现「网关拒了、管理台还认」这种分叉。
+_NONCES = {}
+
+
+def _signing_nonces():
+    """懒加载一个 NonceStore。
+
+    管理台是长驻进程，所以固定持有一个实例（`_NONCES` 缓存）；库路径与网关
+    同源（`GATEWAY_DB`），进程重启不丢窗口内的 nonce。
+    """
+    ns = _NONCES.get("ns")
+    if ns is None:
+        from admin.gateway.store import Store as _GWStore
+        try:
+            st = _GWStore()
+        except Exception:
+            st = None
+        ns = _gw_auth.NonceStore(store=st)
+        ns.hydrate()
+        _NONCES["ns"] = ns
+    return ns
+
+
 def _handler():
     from http.server import BaseHTTPRequestHandler
 
@@ -663,6 +714,90 @@ def _handler():
                                        wire_reason="console-internal-error"),
                     ensure_ascii=False, default=str), "application/json")
 
+        def _cookie_token(self):
+            """从 Cookie 里取握手令牌。**只读 Cookie，不读 query** —— 见上方说明。"""
+            from http.cookies import SimpleCookie
+            jar = SimpleCookie()
+            try:
+                jar.load(self.headers.get("Cookie") or "")
+            except Exception:
+                return ""
+            m = jar.get(SESSION_COOKIE)
+            return m.value if m else ""
+
+        def _act_deny_reason(self):
+            """返回拒绝理由；`""` 表示放行。三种身份判据各自独立、都可断言。"""
+            tok = (self.headers.get("X-Operator-Token") or "").strip()
+            if tok and _gw_auth.token_ok(tok, _gw_auth.resolve_operator_token()):
+                return ""
+            if tok:
+                return "operator 令牌不正确"
+            ck = self._cookie_token()
+            if ck and _gw_auth.token_ok(ck, _gw_auth.resolve_operator_token()):
+                return ""
+            # 签名路径：终端/CI 用（部署方开 GATEWAY_REQUIRE_SIGNING 时的正路）
+            sig = (self.headers.get("Authorization") or "").strip()
+            if sig:
+                # 验签能力在**网关**（`gw_signing_store()`），不在管理台 ——
+                # 签名密钥是网关级凭据，不该给观测面自己也发一份（多一个持有人
+                # 就多一处泄漏面）。所以这里借网关那把 `NonceStore` 做防重放。
+                st = _gw_auth.signing_status(
+                    {"Authorization": sig}, None, "POST", "/api/act",
+                    self._peek_body() or None)
+                if st["ok"]:
+                    ns = _signing_nonces()
+                    if ns.seen(st["key_id"], st["detail"]["nonce"],
+                               at=st["detail"]["ts"]):
+                        return "请求签名已被使用过（重放）"
+                    ns.remember(st["key_id"], st["detail"]["nonce"],
+                                st["detail"]["ts"])
+                    return ""
+                return f"请求签名无效（{st['reason']}）"
+            return "控制动作需要 operator 令牌：带 X-Operator-Token 头或先取握手令牌"
+
+        def _peek_body(self):
+            """在不消费流的前提下看一眼 body（签名要绑体，鉴权在读体之前）。"""
+            n = int(self.headers.get("Content-Length") or 0)
+            if not n:
+                return None
+            if not getattr(self, "_peeked", None):
+                self._peeked = self.rfile.read(n).decode("utf-8") or "{}"
+            try:
+                return json.loads(self._peeked)
+            except Exception:
+                return {"_raw": self._peeked}
+
+        def _do_session(self):
+            """浏览器握手：拿头里的 operator 令牌换一个 HttpOnly Cookie。
+
+            为什么不直接让页面把令牌塞进查询串：URL 会进历史、Referer、
+            访问日志 —— 等于把钥匙挂门上。Cookie 至少不会随链接泄漏出去，
+            且可以 `HttpOnly`（页面脚本读不到）。
+            """
+            import secrets as _secrets
+            tok = (self.headers.get("X-Operator-Token") or "").strip()
+            if not _gw_auth.token_ok(tok, _gw_auth.resolve_operator_token()):
+                self._send(401, json.dumps({
+                    "ok": False, "code": 401,
+                    "error": "握手失败：operator 令牌不正确",
+                    "note": ("该令牌只作为 HttpOnly Cookie 下发，"
+                             "不会出现在 URL 里"),
+                }, ensure_ascii=False), "application/json")
+                return
+            # 网关自己的令牌即握手凭据（不做二次签发 —— 多一层 = 多一处漂移）。
+            body = json.dumps({"ok": True, "cookie": SESSION_COOKIE,
+                               "note": "握手令牌已下发；页面按钮会带上它"},
+                              ensure_ascii=False)
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Set-Cookie",
+                             f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; "
+                             "SameSite=Strict")
+            self.end_headers()
+            self.wfile.write(data)
+
         @staticmethod
         def _state_doc(q):
             """按 `?format=` / `?page=` 决定出哪一版。
@@ -686,30 +821,33 @@ def _handler():
             return doc
 
         def do_POST(self):
-            if self.path.split("?", 1)[0] != "/api/act":
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/api/session":
+                self._do_session()
+                return
+            if path_only != "/api/act":
                 self._send(404, json.dumps({"error": "not found"}), "application/json")
                 return
-            # 鉴权：写动作要 operator 令牌。两种带法都收：
-            #   头 `X-Operator-Token`（脚本/服务调）
-            #   query `?token=`（浏览器按钮——页面自己没法设自定义头）
-            # 都不带 → 401。**不做「无令牌也能扫」的兼容**：那等于没加。
-            from urllib.parse import urlparse as _up, parse_qs as _pq
-            _q = {k: v[0] for k, v in _pq(_up(self.path).query).items()}
-            _tok = self.headers.get("X-Operator-Token") or _q.get("token")
-            if not _gw_auth.token_ok(_tok, _gw_auth.resolve_operator_token()):
+            # 鉴权：写动作要 operator 令牌，或一条有效签名。
+            #   头 `X-Operator-Token`（脚本 / CI / curl）
+            #   Cookie `admin_session`（浏览器：先 POST /api/session，令牌不进 URL）
+            #   `Authorization: Gateway-HMAC ...`（终端签名路径，密钥不上链路）
+            # **查询串里的令牌已移除**：URL 会进历史/Referer/日志 —— 钥匙不该挂门上。
+            _why = self._act_deny_reason()
+            if _why:
                 self._send(401, json.dumps({
                     "ok": False, "code": 401,
-                    "error": ("控制动作需要 operator 令牌："
-                              "带 X-Operator-Token 头，或页面上的令牌框"),
-                    "hint": ("默认令牌可预测（见 docs/ADMIN-CONSOLE.md §6），"
-                             "对外部署必须设 GATEWAY_OPERATOR_TOKEN 换掉"),
+                    "error": _why,
+                    "hint": ("浏览器：先 POST /api/session 取握手令牌；"
+                             "脚本：带 X-Operator-Token 头；"
+                             "终端：带 Authorization 签名头。"),
                 }, ensure_ascii=False), "application/json")
                 return
-            n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(n).decode("utf-8") if n else "{}"
-            try:
-                payload = json.loads(raw or "{}")
-            except Exception:
+            # body 可能已被 `_peek_body()` 读过（签名鉴权要先看体）——
+            # 读两次流是拿不到第二次的，所以这里取缓存。
+            payload = self._peek_body() if int(
+                self.headers.get("Content-Length") or 0) else {}
+            if not isinstance(payload, dict):
                 payload = {}
             out = act(payload.get("action", ""), payload,
                       line=payload.get("line"))

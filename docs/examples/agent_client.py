@@ -5,6 +5,12 @@
 只依赖标准库。覆盖全生命周期：
     注册 → （必要时激活）→ 订阅 → 拉消息 → 确认 → 退役
 
+另有**请求签名**（Issue #34 之后那轮补的）：带 `--operator-signing-key` 时，
+每个请求会附一条 `Authorization: Gateway-HMAC ...` 头 ——
+线路上**不再出现密钥**，且每条请求一次性（nonce），中间人拿到也放不回去。
+签名串与正则见 docs/AGENT-ONBOARDING.md §6.6；网关侧开关
+`GATEWAY_REQUIRE_SIGNING=1` 时无签名一律拒。
+
 用法：
     # 一次性：注册 + 订阅 + 拉一轮（**注册要 operator 令牌**）
     python3 docs/examples/agent_client.py --base http://localhost:8091 \
@@ -19,18 +25,59 @@
     python3 docs/examples/agent_client.py ... --loop
 """
 import argparse
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import time
 import urllib.error
 import urllib.request
+
+#: 与网关同一套文法（`admin/gateway/signing.py`）。这里**照抄一份**是刻意的：
+#: 对接方不装本仓代码，所以示例必须是自包含、可直接复制的一段 ——
+#: 但也因此留了一条「两处文法要同时改」的欠债（手册里标了）。
+SIGN_SCHEME = "Gateway-HMAC"
+SIGN_SCHEME_V1 = "GW-HMAC-v1"
+
+
+def _sha256_hex(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def body_digest(body):
+    if body is None:
+        return _sha256_hex(b"")
+    if isinstance(body, (bytes, bytearray)):
+        return _sha256_hex(bytes(body))
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return _sha256_hex(raw)
+
+
+def string_to_sign(method, path, body, ts, nonce):
+    return "\n".join([SIGN_SCHEME_V1, method.upper(), path,
+                       body_digest(body), str(int(ts)), nonce])
+
+
+def sign_header(secret, method, path, body=None, key_id="operator", ts=None,
+                nonce=None):
+    """算一条签名头。**每次请求都要重算**（nonce 一次性）——不要复用。"""
+    ts = int(ts if ts is not None else time.time())
+    nonce = nonce or secrets.token_hex(8)
+    sts = string_to_sign(method, path, body, ts, nonce)
+    sig = hmac.new(secret.encode("utf-8"), sts.encode("utf-8"),
+                   hashlib.sha256).hexdigest()
+    return (f"{SIGN_SCHEME} key_id={key_id}, nonce={nonce}, "
+            f"ts={ts}, sig={sig}")
 
 
 class AgentClient:
     """极简网关客户端。把「协议细节」收在一处，业务代码只管 on_event。"""
 
     def __init__(self, base, agent_id=None, secret=None, timeout=10,
-                 operator_token=None):
+                 operator_token=None, signing_key=None, sign_requests=False,
+                 key_id="operator"):
         self.base = base.rstrip("/")
         self.agent_id = agent_id
         self.secret = secret
@@ -38,6 +85,11 @@ class AgentClient:
         # 治理面钥匙（注册/轮换这类动作要）。agent 自己的操作不用它——
         # 「能拿 operator 就别拿 agent」是错的：最小权限反而更安全。
         self.operator_token = operator_token
+        # 签名密钥：与上面的令牌**分开**（一把泄漏不等于全线失守）。
+        # `sign_requests` 是客户端开关：开了就每条请求都签。
+        self.signing_key = signing_key
+        self.sign_requests = bool(sign_requests and signing_key)
+        self.key_id = key_id
 
     # ---- 底层 ----
     def _call(self, method, path, body=None, auth=True):
@@ -50,6 +102,12 @@ class AgentClient:
             req.add_header("X-Agent-Secret", self.secret)
         if self.operator_token:
             req.add_header("X-Operator-Token", self.operator_token)
+        if self.sign_requests:
+            # 一次一签：nonce 不复用，重试也是新签名（否则会被当成重放拒掉）
+            req.add_header("Authorization",
+                           sign_header(self.signing_key, method,
+                                       f"/api/v1{path}", body,
+                                       key_id=self.key_id))
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
@@ -136,11 +194,19 @@ def main():
     ap.add_argument("--interval", type=float, default=5.0)
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--rounds", type=int, default=1, help="非 --loop 时的轮询次数")
+    ap.add_argument("--operator-signing-key", default=os.environ.get(
+        "GATEWAY_OPERATOR_SIGNING_KEY", ""),
+        help="请求签名用的密钥（与 operator 令牌分开两把）")
+    ap.add_argument("--sign", action="store_true",
+                    help="开启请求签名（配 --operator-signing-key；网关开 "
+                         "GATEWAY_REQUIRE_SIGNING=1 时必须）")
     args = ap.parse_args()
 
     cli = AgentClient(args.base, agent_id=args.agent_id or None,
                       secret=args.secret or None,
-                      operator_token=args.operator_token or None)
+                      operator_token=args.operator_token or None,
+                      signing_key=args.operator_signing_key or None,
+                      sign_requests=args.sign)
     meta = cli.meta()
     print("接口自描述：", meta.get("gateway"), meta.get("version"))
     if meta.get("ok"):

@@ -43,6 +43,10 @@ import re
 import secrets
 import time
 
+from .signing import (SCHEME, SCHEME_V1, SIGNING_KEY_RE, build_auth,  # noqa: F401
+                      new_signing_key, parse_auth, sign, signing_required,
+                      string_to_sign, verify, window, NonceStore)
+
 #: 明文 secret 的形状：`ak_` + 32 位十六进制。约束形状是为了：
 #: ① 日志里一眼能认出来这是凭据（脱敏时不会漏）；② 拒绝明显不是密钥的输入。
 SECRET_RE = re.compile(r"^ak_[0-9a-f]{32}$")
@@ -121,6 +125,69 @@ def token_ok(given, expect):
     return hmac.compare_digest(str(given), str(expect))
 
 
+def resolve_operator_signing_key():
+    """operator 平面的签名密钥：`GATEWAY_OPERATOR_SIGNING_KEY`。
+
+    与 `GATEWAY_OPERATOR_TOKEN` **刻意分开**：令牌是「调治理面」的钥匙，
+    签名密钥是「证明这条请求是你发的」的钥匙。两者一把泄漏不该等于两处失守。
+    """
+    v = (os.environ.get("GATEWAY_OPERATOR_SIGNING_KEY") or "").strip()
+    return v or None
+
+
+def resolve_signing_key(key_id, store=None):
+    """按 key_id 找签名密钥**明文**（约定：库里存哈希，密钥由客户端持有）。
+
+    网关的对外验收口径是「能复算签名」而不是「拿着明文比」——所以：
+    - `operator`：env 里的部署密钥（没配就是没开这一路）；
+    - `agt_*`：库里只有哈希，**网关无法复算**该 agent 的签名 →
+      这条刻意留成已知边界（见 docs/SECURITY.md §6）：agent 侧签名要走
+      「部署方为每个 agent 配一个 keyring」或后续的密钥托管。
+    """
+    if key_id in ("operator", "master"):
+        return resolve_operator_signing_key() or resolve_master_key()
+    return None
+
+
+def signing_status(headers, store=None, method="GET", path="/", body=None,
+                   at=None):
+    """检查签名头：`{"present","ok","reason","key_id","detail"}`。
+
+    **没带签名 ≠ 失败**（默认不强制）；带了就必须验过。这条区分很重要：
+    把「没带」当成 `bad_sig`，会让「开了签名」和「没开签名」在日志里长得一样。
+    """
+    hdr = (headers or {}).get("Authorization") or \
+        (headers or {}).get("X-Gateway-Signature")
+    if not hdr or not str(hdr).strip().lower().startswith(SCHEME.lower()):
+        return {"present": False, "ok": False, "reason": "absent",
+                "key_id": "", "detail": {}}
+    parsed = parse_auth(hdr)
+    if not parsed:
+        return {"present": True, "ok": False, "reason": "malformed",
+                "key_id": "", "detail": {}}
+    key = resolve_signing_key(parsed["key_id"], store)
+    if key is None:
+        return {"present": True, "ok": False, "reason": "unknown_key_id",
+                "key_id": parsed["key_id"],
+                "detail": {"hint": f"网关不持有 key_id={parsed['key_id']} 的签名密钥"}}
+    sts = string_to_sign(method, path, body, parsed["ts"], parsed["nonce"])
+    expect = hmac.new(key.encode("utf-8"), sts.encode("utf-8"),
+                      hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expect, parsed["sig"]):
+        return {"present": True, "ok": False, "reason": "bad_sig",
+                "key_id": parsed["key_id"], "detail": parsed}
+    # 时钟窗口
+    t = int(at if at is not None else time.time())
+    skew = parsed["ts"] - t
+    if abs(skew) > window():
+        return {"present": True, "ok": False, "reason": "clock_skew",
+                "key_id": parsed["key_id"],
+                "detail": {"skew": skew, "window": window(),
+                           "hint": "客户端与服务端时钟差超出窗口；先校时再重试"}}
+    return {"present": True, "ok": True, "reason": "",
+            "key_id": parsed["key_id"], "detail": parsed}
+
+
 def token_advice(secret):
     """明文密钥被接受时的措辞。**不回报密钥本身**，只说它是不是开发默认值。"""
     if secret == DEFAULT_OPERATOR_TOKEN:
@@ -170,7 +237,7 @@ class Principal:
     """
 
     def __init__(self, cred_kind, level, actor, agent_id=None, secret=None,
-                 via=None, note=""):
+                 via=None, note="", signed=False, key_id=None, sign_detail=None):
         self.cred_kind = cred_kind      # operator | agent | master | none
         self.level = level
         self.actor = actor              # 进审计的操作者标签
@@ -178,6 +245,11 @@ class Principal:
         self.secret = secret
         self.via = via                  # operator_token | master_key | agent_secret
         self.note = note
+        # 第二道（签名/防重放）的状态：**「用了哪把钥匙」与「请求有没有签名」
+        # 是两件事**。合成一个字段就没法表达「有钥匙但这次没签名」。
+        self.signed = signed
+        self.key_id = key_id
+        self.sign_detail = sign_detail or {}
 
     def __repr__(self):
         return f"<Principal {self.cred_kind} level={self.level} actor={self.actor}>"
@@ -185,7 +257,8 @@ class Principal:
     def to_dict(self):
         return {"cred_kind": self.cred_kind, "level": self.level,
                 "actor": self.actor, "agent_id": self.agent_id,
-                "via": self.via, "note": self.note}
+                "via": self.via, "note": self.note,
+                "signed": self.signed, "key_id": self.key_id}
 
 
 ANON = Principal("none", LEVELS["anonymous"], "anonymous")

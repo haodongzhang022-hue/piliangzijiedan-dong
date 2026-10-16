@@ -8,8 +8,14 @@
 ## 中间件链（顺序即执行序）
 
     1. request_id    给每个请求打 id（日志/审计可追）
-    2. auth          写操作校验 agent 凭据（X-Agent-Id / X-Agent-Secret）
-    3. error_shape   统一错误 JSON 形状（不让异常裸奔成 HTML）
+    2. authenticate  认「你是谁」（operator / master / agent / 匿名）
+    3. signature     认「这条请求是不是你刚发的」（HMAC 签名 + 时间窗 + nonce）
+    4. authorize     认「你能开哪扇门」（按路由 level + 限流 + 拒绝留痕）
+    5. error_shape   统一错误 JSON 形状（不让异常裸奔成 HTML）
+
+`signature` 放在 `authorize` **之前**，因为它是认证信息的一种：一个签名不对的
+`POST /events` 不该先被判「你有没有 operator 钥匙」——那会把「伪造请求」
+和「拿错钥匙」混成一类。
 
 ## 接口清单见 `router.describe()` 与 `docs/AGENT-ONBOARDING.md`
 """
@@ -20,6 +26,8 @@ import uuid
 
 from . import auth as _auth
 from . import rules as _rules
+from . import signing as _signing
+from .signing import SCHEME_V1, build_auth  # noqa: F401
 from .handlers import Gateway, GatewayError
 from .router import Response, Router
 
@@ -47,6 +55,36 @@ def _deny_hint(need):
     if need == "master":
         return "master key 由部署方设置（GATEWAY_MASTER_KEY）。"
     return "注册接口的响应里带 credential，务必保存（明文只给一次）。"
+
+
+#: 签名失败的分类措辞。**分类而不是一句「签名错误」**：
+#: 对接方要靠它决定「去校时」「换 nonce」还是「去换密钥」，三者的修法完全不同。
+_SIG_REASON_TEXT = {
+    "malformed": "签名头格式不对",
+    "clock_skew": "时间戳超出允许窗口",
+    "replay": "nonce 已被使用（重放）",
+    "bad_sig": "签名与服务端复算不一致",
+    "absent": "缺少签名头",
+    "unknown_key_id": "网关不认识这个 key_id",
+}
+
+
+def _sig_reason_text(reason):
+    return _SIG_REASON_TEXT.get(reason, reason or "未知原因")
+
+
+def _sig_hint(reason):
+    if reason == "clock_skew":
+        return "客户端与服务端时钟差超出窗口；先校时（NTP）或调 GATEWAY_SIGN_WINDOW。"
+    if reason == "replay":
+        return "每次请求换一个新 nonce（不要复用同一签名头重试）。"
+    if reason == "unknown_key_id":
+        return "签名密钥由部署方持有：operator 用 GATEWAY_OPERATOR_SIGNING_KEY。"
+    if reason == "absent":
+        return ("带 `Authorization: " + build_auth('operator', '<hex>', 0, '<hex64>')
+                + "`；本地没有密钥时用 python3 -m admin.gateway --sign 生成")
+    return ("签名串 = `" + SCHEME_V1 + "` 换行 METHOD 换行 PATH 换行 "
+            "sha256(body) 换行 ts 换行 nonce —— 见 docs/AGENT-ONBOARDING.md §6.6")
 
 
 def _ascii(text):
@@ -104,6 +142,74 @@ def build_router(gateway=None):
         if p.cred_kind == "agent":
             req["ctx"]["agent_id"] = p.agent_id
             req["ctx"]["secret"] = p.secret
+        return nxt()
+
+    @r.middleware
+    def signature(req, nxt):
+        """第二道：**请求签名 + 防重放**（Issue #34 之后那轮补的）。
+
+        与 `authenticate` 刻意分开，因为它们回答不同的问题：
+
+            authenticate  你是谁？（钥匙对不对）
+            signature     这条请求**是你刚发的**吗？（不可重放、密钥不上链路）
+
+        三段判定，各自独立可测：
+
+        ① `GATEWAY_REQUIRE_SIGNING=1` 时**没有有效签名一律拒**（401）；
+           没开时「带了就必须验过」——带了错签名仍然拒（否则「伪签名」形同虚设）。
+        ② 时间戳超窗 → `clock_skew`；nonce 用过 → `replay`。两者都是 401，
+           但 `reason` 不同：对接方要能区分「去校时」和「换 nonce」。
+        ③ 通过则把 `signed/key_id` 记进 principal —— 审计里能看出这次调用
+           **是签过名的还是裸密钥**，这正是「上线后怎么知道签名真开了」的凭据。
+
+        为什么签名的 key_id 用 `operator`（而不是复用 agent 的 `agt_*`）：
+        网关只持有 operator 那把明文的部署密钥，agent 的签名密钥库里只有哈希
+        （不落明文是纪律）。这条边界写在 docs/SECURITY.md §6，不假装支持。
+        """
+        st = _auth.signing_status(req["headers"], gw.store, req["method"],
+                                  req["path"], req["body"])
+        p = req["ctx"]["principal"]
+        if st["present"]:
+            if not st["ok"]:
+                gw.store.audit(p.actor, "auth.deny.signature", req["path"],
+                               {"reason": st["reason"], "key_id": st["key_id"]})
+                return Response(401, {
+                    "ok": False,
+                    "error": f"请求签名无效：{_sig_reason_text(st['reason'])}",
+                    "signature": {"present": True, **{k: st[k] for k in
+                                  ("ok", "reason", "key_id")},
+                                  "detail": st.get("detail") or {}},
+                    "principal": p.to_dict(),
+                    "hint": _sig_hint(st["reason"])})
+            # 防重放：**验过签名之后**才查 nonce。顺序不能反——
+            # 先查 nonce 的话，伪签名者可以拿别人的 nonce 去「占位」，
+            # 让真客户端的合法请求变成 replay（一个不需要密钥就能造成的拒绝服务）。
+            if gw.nonces.seen(st["key_id"], st["detail"]["nonce"],
+                              at=st["detail"]["ts"]):
+                gw.store.audit(p.actor, "auth.deny.replay", req["path"],
+                               {"key_id": st["key_id"],
+                                "nonce": st["detail"]["nonce"]})
+                return Response(401, {
+                    "ok": False, "error": "请求签名已被使用过（重放）",
+                    "signature": {"present": True, "ok": False,
+                                  "reason": "replay", "key_id": st["key_id"]},
+                    "principal": p.to_dict(),
+                    "hint": "nonce 一只用一次；重试请换新 nonce(与时间戳)。"})
+            gw.nonces.remember(st["key_id"], st["detail"]["nonce"],
+                               st["detail"]["ts"])
+            p.signed, p.key_id = True, st["key_id"]
+            req["ctx"]["signed"] = True
+        elif _auth.signing_required():
+            gw.store.audit(p.actor, "auth.deny.signature", req["path"],
+                           {"reason": "required_but_absent"})
+            return Response(401, {
+                "ok": False,
+                "error": ("本网关要求请求签名（GATEWAY_REQUIRE_SIGNING=1）："
+                          "请带 Authorization 签名头"),
+                "signature": {"present": False, "ok": False,
+                              "reason": "absent"},
+                "principal": p.to_dict(),
+                "hint": _sig_hint("absent")})
         return nxt()
 
     @r.middleware

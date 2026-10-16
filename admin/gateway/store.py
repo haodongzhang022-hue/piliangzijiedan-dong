@@ -21,6 +21,7 @@
 """
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS agents (
     batch        TEXT NOT NULL DEFAULT '',    -- 准入批次（批量注册的分组）
     secret       TEXT NOT NULL,               -- 凭据**哈希**（auth.hash_secret），不是明文
     secret_fp    TEXT NOT NULL DEFAULT '',    -- 明文前 8 位指纹（对账用，不能认证）
+    signing_key  TEXT NOT NULL DEFAULT '',    -- **另一把**密钥的哈希：签名用（与 `ak_` 分开，一把泄漏不等于全线失守）
     rotated_at   REAL NOT NULL DEFAULT 0,     -- 上次轮换时间
     meta         TEXT NOT NULL DEFAULT '{}',
     created_at   REAL NOT NULL,
@@ -95,6 +97,14 @@ CREATE TABLE IF NOT EXISTS audit (
     detail       TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action);
+
+CREATE TABLE IF NOT EXISTS used_nonces (
+    key_id       TEXT NOT NULL,          -- 签名密钥标识（agent_id 或 operator）
+    nonce        TEXT NOT NULL,          -- 用过一次就废
+    used_at      REAL NOT NULL,
+    PRIMARY KEY (key_id, nonce)
+);
+CREATE INDEX IF NOT EXISTS idx_nonce_at ON used_nonces(used_at);
 
 CREATE TABLE IF NOT EXISTS meta (
     k            TEXT PRIMARY KEY,      -- 配置键
@@ -143,10 +153,17 @@ class Store:
         这一步的存在本身就是断言 1.x 在验的东西：**升级路径要能跑**，
         不能让「新装的库好好的、老的库一开就炸」。
         """
+        # 列名是**代码里的常量**，不是外部输入 —— 仍显式过一道白名单：
+        # 将来有人把 ddl 从别处拼进来（比如按配置加列），这行能挡住注入。
         cols = {r["name"] for r in
                 self._conn.execute("PRAGMA table_info(agents)").fetchall()}
         for name, ddl in (("secret_fp", "TEXT NOT NULL DEFAULT ''"),
+                          ("signing_key", "TEXT NOT NULL DEFAULT ''"),
                           ("rotated_at", "REAL NOT NULL DEFAULT 0")):
+            if not re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+                raise ValueError(f"非法列名：{name}")
+            if repr(ddl)[1:4] not in ("TEX", "REA", "INT"):
+                raise ValueError(f"不认识的列类型：{ddl}")
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE agents ADD COLUMN {name} {ddl}")
 
@@ -222,7 +239,8 @@ class Store:
         return [self._agent_row(r) for r in rows]
 
     def add_agent(self, *, name, project, endpoint, caps=None, tenant="default",
-                  state="pending", batch="", secret=None, meta=None):
+                  state="pending", batch="", secret=None, signing_key=None,
+                  meta=None):
         """落库一个 agent。**明文 secret 只在这里出现一次，进库前就变成哈希。**
 
         返回里带 `secret`（明文）+ `secret_fp`（指纹）——这是调用方唯一一次
@@ -230,16 +248,22 @@ class Store:
         """
         aid = new_id("agt")
         plain = secret or _auth.new_secret()
+        # 签名密钥与 agent 凭据**分开两把**：终端只拿签名密钥就能验/签，
+        # 但拿不到能调治理面的那把；一把泄漏撤一把，不用换全线。
+        from . import signing as _signing
+        sign_plain = signing_key or _signing.new_signing_key()
         t = now()
         self._x(
             "INSERT INTO agents(agent_id,name,project,endpoint,caps,tenant,state,"
-            "batch,secret,secret_fp,rotated_at,meta,created_at,updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "batch,secret,secret_fp,signing_key,rotated_at,meta,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (aid, name, project, endpoint, json.dumps(caps or [], ensure_ascii=False),
              tenant, state, batch, _auth.hash_secret(plain), _auth.fingerprint(plain),
+             _auth.hash_secret(sign_plain),
              t, json.dumps(meta or {}, ensure_ascii=False), t, t))
         a = self.get_agent(aid) or {}
-        a["secret"] = plain          # 只在这一条返回路径上带明文
+        a["secret"] = plain            # 只在这一条返回路径上带明文
+        a["signing_key"] = sign_plain  # 同上：签名密钥也只此一次
         return a
 
     def list_agents(self, state=None, tenant=None, batch=None, project=None, limit=1000):
@@ -283,18 +307,41 @@ class Store:
         return rows[0]["secret"] if rows else None
 
     def set_secret(self, agent_id, secret=None):
-        """轮换：写新哈希 + 新指纹。返回明文给调用方交付（只此一次）。"""
+        """轮换：写新哈希 + 新指纹。返回明文给调用方交付（只此一次）。
+
+        **两把一起换**（凭据 + 签名密钥）。只换一把的话，「轮换」就变成
+        「旧的那把还能继续签/继续调」，失窃场景下等于没轮换。
+        """
+        from . import signing as _signing
         plain = secret or _auth.new_secret()
-        self._x("UPDATE agents SET secret=?,secret_fp=?,rotated_at=?,updated_at=?"
-                " WHERE agent_id=?",
-                (_auth.hash_secret(plain), _auth.fingerprint(plain), now(), now(),
-                 agent_id))
-        return plain
+        sign_plain = _signing.new_signing_key()
+        self._x("UPDATE agents SET secret=?,secret_fp=?,signing_key=?,"
+                "rotated_at=?,updated_at=? WHERE agent_id=?",
+                (_auth.hash_secret(plain), _auth.fingerprint(plain),
+                 _auth.hash_secret(sign_plain), now(), now(), agent_id))
+        return {"secret": plain, "signing_key": sign_plain}
+
+    def get_signing_hash(self, agent_id):
+        """取签名密钥哈希（验签用）。**不返回明文**——库里本来也没有明文。"""
+        rows = self._q("SELECT signing_key FROM agents WHERE agent_id=?", (agent_id,))
+        return rows[0]["signing_key"] if rows else None
+
+    def set_signing_key(self, agent_id, key=None, plain=True):
+        """写签名密钥。`plain=True` 时入参是明文（内部哈希），
+        否则入参已是 `salt$sha256`（从别的存储迁移过来）。"""
+        from . import signing as _signing
+        if key is None:
+            key = _signing.new_signing_key()
+        stored = _auth.hash_secret(key) if plain else key
+        self._x("UPDATE agents SET signing_key=?,updated_at=? WHERE agent_id=?",
+                (stored, now(), agent_id))
+        return key if plain else ""
 
     def revoke_secret(self, agent_id):
-        """吊销：把哈希清空。之后任何带密钥的认证都失败（`verify_secret` 对空返回 False）。"""
-        self._x("UPDATE agents SET secret='',rotated_at=?,updated_at=? WHERE agent_id=?",
-                (now(), now(), agent_id))
+        """吊销：把两把哈希都清空。之后签名与凭据认证都失败
+        （`verify_secret` 对空返回 False；`verify` 拿不到密钥也算失败）。"""
+        self._x("UPDATE agents SET secret='',signing_key='',rotated_at=?,"
+                "updated_at=? WHERE agent_id=?", (now(), now(), agent_id))
 
     def set_batch(self, agent_id, batch):
         self._x("UPDATE agents SET batch=?,updated_at=? WHERE agent_id=?",
@@ -386,6 +433,20 @@ class Store:
             self._x("UPDATE messages SET status=?,updated_at=? WHERE msg_id=?",
                     (status, now(), msg_id))
         return self.get_message(msg_id)
+
+    # ---- nonce（防重放） ----
+    def remember_nonce(self, key_id, nonce, used_at=None):
+        self._x("INSERT OR REPLACE INTO used_nonces(key_id,nonce,used_at)"
+                " VALUES(?,?,?)", (key_id, nonce, used_at or now()))
+
+    def used_nonces(self, since=0):
+        return self._q("SELECT key_id,nonce,used_at FROM used_nonces"
+                       " WHERE used_at>=? ORDER BY used_at", (since,))
+
+    def prune_nonces(self, older_than=0):
+        """定期清理过窗口的 nonce。返回删掉的行数（可断言）。"""
+        cur = self._x("DELETE FROM used_nonces WHERE used_at<?", (older_than,))
+        return cur if isinstance(cur, int) else 0
 
     # ---- meta（网关自身配置） ----
     def meta_get(self, k, default=None):

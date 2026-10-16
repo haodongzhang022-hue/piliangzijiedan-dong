@@ -36,7 +36,7 @@ echo "== 第 1 组：静态结构与解耦 =="
 
 for f in admin/gateway/__init__.py admin/gateway/__main__.py admin/gateway/store.py \
          admin/gateway/rules.py admin/gateway/handlers.py admin/gateway/router.py \
-         admin/gateway/api.py admin/gateway/http.py; do
+         admin/gateway/api.py admin/gateway/http.py admin/gateway/signing.py; do
   test -f "$f" && ok "1.x 存在 $f" || bad "1.x 缺 $f"
 done
 

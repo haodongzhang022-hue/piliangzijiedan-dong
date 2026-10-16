@@ -4,7 +4,8 @@
 # ------------------------------------------------------------
 # 本仓有三块可测的东西，各有一套信号灯：
 #   admin console   管理台（含 wire 契约、指令正则）
-#   agent gateway   接入网关（注册/准入/触发/消息）
+#   agent gateway   接入网关（注册/准入/触发/消息/鉴权）
+#   agent signing   请求签名与防重放（HMAC + nonce + 时钟窗）
 #   repro scripts   上游差距 D 复现脚本（需要上游 local-agent）
 #
 # 本脚本只做三件事：**跑它们、报结果、给退出码**。
@@ -70,6 +71,7 @@ run_suite() {
 run_suite "管理台信号灯（admin console）" bash tests/test_admin_console.sh
 run_suite "信息契约信号灯（wire v1 + 指令正则）" bash tests/test_agent_contract.sh
 run_suite "Agent 网关信号灯（gateway）" bash tests/test_agent_gateway.sh
+run_suite "请求签名信号灯（signing + 防重放）" bash tests/test_agent_signing.sh
 
 # ---------- 3. 上游复现脚本（有上游才跑） ----------
 echo ""
