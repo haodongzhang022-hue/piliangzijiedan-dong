@@ -213,6 +213,8 @@ wire 标记与取值域、文本切分、四种投影一致性、指令正则、
 | MUT-4 | 能力矩阵的签名函数冒烟（模块在、接口没有） | **RED** 3.1b |
 | MUT-5 | 名册数据取空（`roles = []`） | **RED** 3.2 |
 | MUT-6 | 把「没建表」措辞改回「无源：上游…」 | **RED** 3.5 |
+| MUT-7 | `/api/act` 的 operator 令牌校验（Issue #34） | **RED** 5.1 |
+| MUT-8 | 页面按钮把令牌带上（`op-token`） | **RED** 5.7 |
 
 MUT-5/6 是本轮补的：这两条断言原先**根本跑不到**——它们读 `p['key']`，
 而 JSON 里那个字段叫 `page`，所以每次都 KeyError，被 `|| bad` 吞成
@@ -279,3 +281,51 @@ MUT-5/6 是本轮补的：这两条断言原先**根本跑不到**——它们�
 | 网关页 `available=false` | 网关模块不可 import（本仓问题） | 检查 `admin/gateway/` |
 | 网关页显示「注册表为空」 | **真没数据**（不是无源） | 让 agent 去按手册注册 |
 | 网关库不可用（页面报 error） | 库文件损坏/权限 | 删掉 `.gateway/` 重来（库会自动重建） |
+
+---
+
+## 8. 管理台自身的鉴权（Issue #34）
+
+### 8.1 三条路，三种待遇
+
+| 路由 | 性质 | 鉴权 |
+|---|---|---|
+| `GET /`、`/api/state`、`/api/facts`、`/api/cmds`、`/api/state.txt` | **只读**：运行态快照 | 不鉴权（页面要能打开） |
+| `POST /api/act` | **写路径**：能扫上游队列、放行 auto 意图 | **要 operator 令牌** |
+
+写路径从前没鉴权 —— 内网里同网段随手一个 `curl` 就能驱动上游调度中枢。
+Issue #34 那句「这权限能造成大麻烦」指的正是这类**副作用点**，
+不是页面本身（页面坏了大不了看不见，动作坏了自己会动）。
+
+### 8.2 令牌怎么带
+
+```bash
+# 服务/脚本：带头
+curl -s -X POST localhost:8090/api/act \
+  -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"action": "refresh"}'
+
+# 浏览器按钮：地址里带（页面没法设自定义头）
+open "http://localhost:8090/?token=$GATEWAY_OPERATOR_TOKEN#gateway"
+```
+
+页面上有个令牌输入框（`id=op-token`）：填一次，本页所有动作按钮都带上。
+**页面里没有硬编码任何令牌** —— 那等于把钥匙印在门上（信号灯 5.8 在锁这条）。
+
+### 8.3 没设 `GATEWAY_OPERATOR_TOKEN` 时
+
+落到可预测的内置默认值 `op_local_dev_token`：**本机能用，对外是漏洞**。
+所以：
+
+- `/api/v1/health` 匿名可读，但会带 `security.operator_token_default: true`；
+- 管理台「接入网关」页的安全态势会**红色告警**（不是说明文字）；
+- 信号灯 8.2 断言这条必须自报，8.3 断言还得给出补法。
+
+治理面令牌与 agent 凭据的完整口径见
+[AGENT-ONBOARDING.md §0.5](AGENT-ONBOARDING.md)。
+
+### 8.4 与网关鉴权的**同一个**事实源
+
+两边共用一个模块 `admin/gateway/auth.py`（`token_ok` / `resolve_operator_token`）。
+共用一个而不是各写一份：两份实现迟早会分叉，而「鉴权有两份实现」
+意味着有一个地方会先被绕过。

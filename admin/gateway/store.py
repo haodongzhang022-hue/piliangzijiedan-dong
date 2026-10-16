@@ -4,17 +4,20 @@
 自持一个 sqlite 库，**不依赖上游 dongjiagoushi** 的任何表/模块——
 这正是「解耦」的物理形态：网关的注册表是自己的，不是上游的一部分。
 
-四张表：
+五张表：
 
     agents        注册表：一个 agent 一行，含状态、准入批次、能力声明
     subscriptions 触发订阅：agent × 事件类型 × 匹配条件
     messages      消息队列：网关投给 agent 的消息 + 投递/确认状态
     audit         审计流水：append-only，改不动、删不掉（对齐本仓 M5 纪律）
+    meta          网关自身配置（目前只放 operator 令牌的哈希与轮换时间）
 
 设计口径：
   - 状态机收敛在 `AGENT_STATES`，非法跃迁硬拒（不静默改状态）；
   - 审计 append-only：只 INSERT，没有 UPDATE/DELETE 入口；
-  - 「注册表是数据不是代码」——500 个 agent 靠 rules 批量写进来，不靠改源码。
+  - 「注册表是数据不是代码」——500 个 agent 靠 rules 批量写进来，不靠改源码；
+  - **凭据只存哈希**（`auth.hash_secret`），明文只在签发时回一次；
+    轮换写新哈希、吊销写空串——「空」表示不可认证，不等于「密钥是空串」。
 """
 import json
 import os
@@ -22,6 +25,8 @@ import sqlite3
 import threading
 import time
 import uuid
+
+from . import auth as _auth
 
 # 生命周期：注册 → 待验 → 激活 → （暂停 ⇄ 激活）→ 退役
 # 说明：pending 需要规则层「放行」或人工激活才到 active；retired 是终态。
@@ -46,7 +51,9 @@ CREATE TABLE IF NOT EXISTS agents (
     tenant       TEXT NOT NULL DEFAULT 'default',
     state        TEXT NOT NULL DEFAULT 'pending',
     batch        TEXT NOT NULL DEFAULT '',    -- 准入批次（批量注册的分组）
-    secret       TEXT NOT NULL,               -- per-agent 凭据（投递签名用）
+    secret       TEXT NOT NULL,               -- 凭据**哈希**（auth.hash_secret），不是明文
+    secret_fp    TEXT NOT NULL DEFAULT '',    -- 明文前 8 位指纹（对账用，不能认证）
+    rotated_at   REAL NOT NULL DEFAULT 0,     -- 上次轮换时间
     meta         TEXT NOT NULL DEFAULT '{}',
     created_at   REAL NOT NULL,
     updated_at   REAL NOT NULL
@@ -88,6 +95,12 @@ CREATE TABLE IF NOT EXISTS audit (
     detail       TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action);
+
+CREATE TABLE IF NOT EXISTS meta (
+    k            TEXT PRIMARY KEY,      -- 配置键
+    v            TEXT NOT NULL,         -- 配置值
+    updated_at   REAL NOT NULL
+);
 """
 
 
@@ -120,7 +133,22 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self):
+        """老库补列（幂等）。
+
+        加列不是加表，`CREATE TABLE IF NOT EXISTS` 补不上——所以显式探测。
+        这一步的存在本身就是断言 1.x 在验的东西：**升级路径要能跑**，
+        不能让「新装的库好好的、老的库一开就炸」。
+        """
+        cols = {r["name"] for r in
+                self._conn.execute("PRAGMA table_info(agents)").fetchall()}
+        for name, ddl in (("secret_fp", "TEXT NOT NULL DEFAULT ''"),
+                          ("rotated_at", "REAL NOT NULL DEFAULT 0")):
+            if name not in cols:
+                self._conn.execute(f"ALTER TABLE agents ADD COLUMN {name} {ddl}")
 
     def close(self):
         with self._lock:
@@ -195,16 +223,24 @@ class Store:
 
     def add_agent(self, *, name, project, endpoint, caps=None, tenant="default",
                   state="pending", batch="", secret=None, meta=None):
+        """落库一个 agent。**明文 secret 只在这里出现一次，进库前就变成哈希。**
+
+        返回里带 `secret`（明文）+ `secret_fp`（指纹）——这是调用方唯一一次
+        能看到明文的机会，注册响应必须把它交付给对接方。
+        """
         aid = new_id("agt")
-        secret = secret or uuid.uuid4().hex
+        plain = secret or _auth.new_secret()
         t = now()
         self._x(
             "INSERT INTO agents(agent_id,name,project,endpoint,caps,tenant,state,"
-            "batch,secret,meta,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "batch,secret,secret_fp,rotated_at,meta,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (aid, name, project, endpoint, json.dumps(caps or [], ensure_ascii=False),
-             tenant, state, batch, secret,
-             json.dumps(meta or {}, ensure_ascii=False), t, t))
-        return self.get_agent(aid, with_secret=True)
+             tenant, state, batch, _auth.hash_secret(plain), _auth.fingerprint(plain),
+             t, json.dumps(meta or {}, ensure_ascii=False), t, t))
+        a = self.get_agent(aid) or {}
+        a["secret"] = plain          # 只在这一条返回路径上带明文
+        return a
 
     def list_agents(self, state=None, tenant=None, batch=None, project=None, limit=1000):
         sql, args = "SELECT * FROM agents WHERE 1=1", []
@@ -241,9 +277,24 @@ class Store:
                    {"from": frm, "to": to_state, "reason": reason})
         return self.get_agent(agent_id), None
 
-    def set_secret(self, agent_id, secret):
-        self._x("UPDATE agents SET secret=?,updated_at=? WHERE agent_id=?",
-                (secret, now(), agent_id))
+    def get_secret_hash(self, agent_id):
+        """取凭据哈希（认证用）。**不返回明文**——库里本来也没有明文。"""
+        rows = self._q("SELECT secret FROM agents WHERE agent_id=?", (agent_id,))
+        return rows[0]["secret"] if rows else None
+
+    def set_secret(self, agent_id, secret=None):
+        """轮换：写新哈希 + 新指纹。返回明文给调用方交付（只此一次）。"""
+        plain = secret or _auth.new_secret()
+        self._x("UPDATE agents SET secret=?,secret_fp=?,rotated_at=?,updated_at=?"
+                " WHERE agent_id=?",
+                (_auth.hash_secret(plain), _auth.fingerprint(plain), now(), now(),
+                 agent_id))
+        return plain
+
+    def revoke_secret(self, agent_id):
+        """吊销：把哈希清空。之后任何带密钥的认证都失败（`verify_secret` 对空返回 False）。"""
+        self._x("UPDATE agents SET secret='',rotated_at=?,updated_at=? WHERE agent_id=?",
+                (now(), now(), agent_id))
 
     def set_batch(self, agent_id, batch):
         self._x("UPDATE agents SET batch=?,updated_at=? WHERE agent_id=?",
@@ -336,6 +387,16 @@ class Store:
                     (status, now(), msg_id))
         return self.get_message(msg_id)
 
+    # ---- meta（网关自身配置） ----
+    def meta_get(self, k, default=None):
+        rows = self._q("SELECT v FROM meta WHERE k=?", (k,))
+        return rows[0]["v"] if rows else default
+
+    def meta_set(self, k, v):
+        self._x("INSERT INTO meta(k,v,updated_at) VALUES(?,?,?)"
+                " ON CONFLICT(k) DO UPDATE SET v=excluded.v,updated_at=excluded.updated_at",
+                (k, str(v), now()))
+
     # ---- 俯瞰 ----
     def overview(self):
         agents = self.list_agents(limit=100000)
@@ -351,9 +412,13 @@ class Store:
         for a in agents:
             if a["batch"]:
                 batches[a["batch"]] = batches.get(a["batch"], 0) + 1
+        with_hash = 0
+        for a in agents:
+            if a.get("secret_fp") or a.get("secret"):
+                with_hash += 1 if self.get_secret_hash(a["agent_id"]) else 0
         return {
             "agents": {"total": len(agents), "by_state": by_state,
-                       "by_batch": batches,
+                       "by_batch": batches, "with_credential": with_hash,
                        "tenants": sorted({a["tenant"] for a in agents})},
             "subscriptions": len(subs),
             "messages": {"total": len(msgs), "by_status": by_msg},

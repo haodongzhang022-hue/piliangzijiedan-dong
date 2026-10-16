@@ -21,9 +21,40 @@
 
 ---
 
+## 0.5 先设两把钥匙（**不设就等于没加固**）
+
+网关和本仓管理台现在都有鉴权（Issue #34）。两把钥匙都是 env：
+
+```bash
+export GATEWAY_OPERATOR_TOKEN="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
+export GATEWAY_MASTER_KEY="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"  # 可选
+```
+
+| 钥匙 | 给谁 | 能做什么 | env |
+|---|---|---|---|
+| **operator 令牌** | 治理方（你 / 部署方 / 管理台） | 注册、读全景、触发事件、看审计、轮换吊销 | `GATEWAY_OPERATOR_TOKEN` |
+| **master key** | 运维脚本（可不设） | 同上（受信操作） | `GATEWAY_MASTER_KEY` |
+| **agent 凭据** | 每个接入方 | 只能动自己：生命周期、订阅、自己的消息 | 注册时签发 |
+
+**不设会怎样**：会落到一个**可预测的内置默认值**（`op_local_dev_token`）。
+这不是「能用就行」——任何读到本仓源码的人都能调治理面。
+所以网关会**自己招认**这件事：
+
+```bash
+curl -s localhost:8091/api/v1/health | grep operator_token_default
+# → true  ← 看到 true 就别对外开
+curl -s localhost:8091/api/v1/security -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN"
+```
+
+> 为什么默认值不随机：随机的默认值一旦没设，连本机调试都会被锁在门外；
+> 而可预测的默认值能**被断言**——「没换 = 没加固」这条进了信号灯（网关组 8.2）。
+
+---
+
 ## 1. 起网关（部署方）
 
 ```bash
+export GATEWAY_OPERATOR_TOKEN=...      # 见 §0.5
 python3 -m admin.gateway --serve --port 8091
 ```
 
@@ -34,8 +65,10 @@ python3 -m admin.gateway --serve --port 8091
 自检：
 
 ```bash
-curl -s http://localhost:8091/api/v1/meta      # 接口自描述（对接方先看这个）
-curl -s http://localhost:8091/api/v1/health     # 健康 + 总览
+curl -s http://localhost:8091/api/v1/meta      # 接口自描述（匿名可读，不含运行态）
+curl -s http://localhost:8091/api/v1/health     # 健康 + 规模 + 「是否还在用默认令牌」
+curl -s http://localhost:8091/api/v1/agents \
+  -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN"   # 注册表全景（要 operator）
 ```
 
 > **想看「注册进来之后长什么样」**：管理台的「接入网关」页（`python3 -m admin --serve`
@@ -50,6 +83,7 @@ curl -s http://localhost:8091/api/v1/health     # 健康 + 总览
 
 ```bash
 curl -s -X POST http://localhost:8091/api/v1/agents \
+  -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "name": "my-agent",
@@ -62,6 +96,9 @@ curl -s -X POST http://localhost:8091/api/v1/agents \
   }'
 ```
 
+> **注册要 operator 令牌**（Issue #34 起）。注册是把身份写进注册表，等于发钥匙——
+> 这个动作不能匿名做。你要做的只是「把凭据交给对接方」，那一步由治理方做。
+
 返回（**务必存下 `credential`，secret 只在这里给一次**）：
 
 ```json
@@ -69,8 +106,18 @@ curl -s -X POST http://localhost:8091/api/v1/agents \
   "ok": true,
   "agent": {"agent_id": "agt_...", "state": "active", ...},
   "verdict": {"admit": true, "state": "active", "rule": "allow-self"},
-  "credential": {"agent_id": "agt_...", "secret": "..."}
+  "credential": {"agent_id": "agt_...", "secret": "ak_...", "secret_fp": "ak_1a2b3c4d",
+                 "note": "明文只此一次；库里存的是哈希"}
 }
+```
+
+**同名重复注册是幂等的，且不重发凭据**（`credential: null`）。要新密钥就显式轮换：
+
+```bash
+curl -s -X POST .../api/v1/agents/$AID/rotate -H "X-Operator-Token: $OP"
+# 失窃时：先吊销（旧密钥当场作废），再轮换
+curl -s -X POST .../api/v1/agents/$AID/revoke -H "X-Operator-Token: $OP" \
+  -H 'Content-Type: application/json' -d '{"reason": "secret leaked"}'
 ```
 
 **`state` 由规则决定，不是你选的：**
@@ -136,10 +183,14 @@ retired  → （终态）
 
 ## 3. 触发方（事件源）
 
-任何一方都能触发事件，网关按订阅扇出：
+**触发要 operator 令牌**（Issue #34 起）。原来「任何一方都能触发」是个真缺陷：
+一次匿名 POST 就能向全体 active agent 扇出任意事件——`payload` 也会原样进别人的队列。
+伪造一条 `pr.review`／`issue.comment` 足以让 500 个 agent 一起动。事件源是**受信方**，
+不是公开入口。
 
 ```bash
 curl -s -X POST http://localhost:8091/api/v1/events \
+  -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"event_type": "issue.comment",
        "payload": {"issue": 32, "author": "zhanghaodong"}}'
@@ -157,31 +208,51 @@ curl -s -X POST http://localhost:8091/api/v1/events \
 
 ## 4. 接口清单（v1）
 
-前缀 `/api/v1`。`auth=是` 的接口必须带 `X-Agent-Id` + `X-Agent-Secret`。
+前缀 `/api/v1`。每个接口都声明了 `level`（**要谁的钥匙**），自描述里也带
+（`GET /api/v1/meta` 的 `endpoints[].level`）——对接方不用翻文档就知道该找谁要钥匙。
 
-| 方法 | 路径 | auth | 作用 |
+| 方法 | 路径 | level | 作用 |
 |---|---|---|---|
-| GET | `/meta` | 否 | 接口自描述 + 规则模板 id + 手册路径 |
-| GET | `/health` | 否 | 健康 + 总览 |
-| GET | `/rules` | 否 | 当前生效的准入规则（数据，可读） |
-| POST | `/rules/dry-run` | 否 | **批量注册预演**（不写库，先看结果） |
-| POST | `/agents` | 否 | 注册单个 agent（返回凭据） |
-| POST | `/agents/batch` | 否 | **批量注册**（支持 `dry_run`） |
-| GET | `/agents` | 否 | agent 列表（可带 `state/tenant/batch/project/limit`） |
-| GET | `/agents/{id}` | 否 | 单个 agent 详情（含订阅） |
-| POST | `/agents/{id}/activate` | 是 | 激活 |
-| POST | `/agents/{id}/suspend` | 是 | 暂停 |
-| POST | `/agents/{id}/retire` | 是 | 退役（清理订阅） |
-| POST | `/agents/{id}/subscriptions` | 是 | 新增/覆盖订阅 |
-| DELETE | `/agents/{id}/subscriptions` | 是 | 删除订阅（可带 `event_type`） |
-| GET | `/subscriptions` | 否 | 订阅列表 |
-| GET | `/agents/{id}/messages` | 是 | **拉取待投消息** |
-| POST | `/agents/{id}/messages/{mid}/ack` | 是 | 确认消息 |
-| GET | `/messages` | 否 | 消息列表（可带 `agent_id/status`） |
-| GET | `/audit` | 否 | 审计流水（append-only） |
+| GET | `/meta` | `anonymous` | 接口自描述（**不含运行态**） |
+| GET | `/health` | `anonymous` | 健康 + 规模 + 「是否还在用默认令牌」 |
+| GET | `/rules` | `operator` | 当前生效的准入规则（谁被免审 / 谁要人工） |
+| POST | `/rules/dry-run` | `operator` | **批量注册预演**（不写库；会暴露注册表规模） |
+| GET | `/agents` | `operator` | agent 列表（注册表全景） |
+| GET | `/agents/{id}` | `operator_or_self` | 单个 agent 详情（含订阅） |
+| GET | `/subscriptions` | `operator` | 订阅列表 |
+| GET | `/messages` | `operator` | 消息列表（**含他人消息体** → 治理面） |
+| GET | `/audit` | `operator` | 审计流水（append-only，含被拒记录） |
+| GET | `/security` | `operator` | 安全态势（凭据存储 / 令牌是否默认 / 限流额度） |
+| POST | `/agents` | `operator` | 注册单个 agent（返回凭据） |
+| POST | `/agents/batch` | `operator` | **批量注册**（支持 `dry_run`） |
+| POST | `/events` | `operator` | **触发事件**（事件源，不能匿名伪造扇出） |
+| POST | `/agents/{id}/rotate` | `operator` | 轮换凭据（旧密钥当场失效） |
+| POST | `/agents/{id}/revoke` | `operator` | 吊销凭据（不删身份） |
+| POST | `/agents/{id}/activate` | `agent_or_operator` | 激活 |
+| POST | `/agents/{id}/suspend` | `agent_or_operator` | 暂停 |
+| POST | `/agents/{id}/retire` | `agent_or_operator` | 退役（清理订阅） |
+| POST | `/agents/{id}/subscriptions` | `agent_or_operator` | 新增/覆盖订阅 |
+| DELETE | `/agents/{id}/subscriptions` | `agent_or_operator` | 删除订阅 |
+| GET | `/agents/{id}/messages` | `agent_or_operator` | **拉取自己的待投消息** |
+| POST | `/agents/{id}/messages/{mid}/ack` | `agent_or_operator` | 确认消息 |
+
+`level` 的含义：
+
+- `anonymous` 谁都能调（**只剩自描述与健康**）；
+- `operator` 要 `X-Operator-Token`（`GATEWAY_MASTER_KEY` 也可代）；
+- `agent_or_operator` / `operator_or_self` **两把钥匙都能进，但 agent 只能动自己**：
+  拿自己的凭据动别人的 agent → `403`（`need` 字段告诉你这条路要什么身份）。
+
+**只读不等于公开**：注册表、订阅、消息体、审计全是「谁在这个系统里、在聊什么」的地图，
+所以它们都要 `operator`。`GET /agents` 曾经是 `auth=False`，那是 Issue #34 修掉的最直接一处。
 
 错误形状统一：`{"ok": false, "error": "...", ...}`，配 HTTP 状态码
-（`401` 凭据 / `403` 准入拒 / `404` 不存在 / `405` 方法不允许 / `409` 非法跃迁 / `422` 缺字段）。
+（`401` 没钥匙/钥匙不对 / `403` 越权或准入拒 / `404` 不存在 / `405` 方法不允许 /
+`409` 非法跃迁 / `422` 缺字段 / `429` 超额度）。
+
+写路径会回 `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Kind`；
+被限流时回 `429` + `Retry-After`（秒）。默认额度：
+operator 600/分、agent 读 120/分 写 60/分、匿名只能读 60/分。
 
 ---
 
@@ -190,8 +261,9 @@ curl -s -X POST http://localhost:8091/api/v1/events \
 **先预演，再落库。** 别写完才发现一半进了垃圾桶：
 
 ```bash
-# 预演：给一批注册请求，看 summary
+# 预演：给一批注册请求，看 summary（要 operator 令牌）
 curl -s -X POST http://localhost:8091/api/v1/rules/dry-run \
+  -H "X-Operator-Token: $GATEWAY_OPERATOR_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"agents": [
         {"name": "a1", "project": "trusted-org", "endpoint": "http://h/1"},
@@ -252,6 +324,36 @@ python3 -m admin.gateway --register-batch "$(cat agents.json)"
 
 ---
 
+## 6.5 鉴权与密钥（Issue #34 补全的那部分）
+
+这一节是 §0.5 的展开。三条硬口径：
+
+1. **注册 / 触发 / 读全景 = operator**。它们是「发钥匙」「伪造扇出」「看地图」，
+   不是接入方日常要做的动作。
+2. **agent 只能动自己**。拿自己的凭据去停别人的 agent → `403`，
+   `need` 字段告诉你那条路要什么身份。
+3. **明文只发一次**。库里存的是 `salt$sha256`；要新密钥走 `rotate`。
+   同名重复注册是幂等的，且**不会**重发凭据。
+
+```bash
+# 注册（operator）→ 拿到 credential（明文只此一次）
+# 激活（agent 自己，或 operator）
+curl -s -X POST .../api/v1/agents/$AID/activate \
+  -H "X-Agent-Id: $AID" -H "X-Agent-Secret: $SEC"
+
+# 读自己的详情（agent 自己）；读别人的 → 403
+curl -s .../api/v1/agents/$AID -H "X-Agent-Id: $AID" -H "X-Agent-Secret: $SEC"
+
+# 轮换 / 吊销（operator）
+curl -s -X POST .../api/v1/agents/$AID/rotate -H "X-Operator-Token: $OP"
+curl -s -X POST .../api/v1/agents/$AID/revoke -H "X-Operator-Token: $OP" \
+  -H 'Content-Type: application/json' -d '{"reason": "leaked"}'
+```
+
+完整设计取舍与剩余缺口见 [SECURITY.md](SECURITY.md)。
+
+---
+
 ## 7. 对接客户端示例（可直接抄）
 
 见 `docs/examples/agent_client.py`——一个 60 行的标准库客户端，覆盖
@@ -284,13 +386,16 @@ python3 docs/examples/agent_client.py --base http://localhost:8091 \
 
 | 缺口 | 现状 | 该去哪补 |
 |---|---|---|
-| 鉴权强度 | 凭据是共享 secret，**无签名/时间戳/防重放** | 生产前加 HMAC 签名 + nonce |
-| TLS | 无 | 前置反向代理 |
-| 拨号投递 | `endpoint` 已登记，默认走拉取模式 | 需要主动投递时加投递 worker + 重试退避 |
-| 多租户隔离 | `tenant` 字段已留，**未强制跨租户不可见** | 加 scoped query（对齐上游 Governed Shared Memory 的坑） |
-| 限流 | 规则里 `rate_per_min` 已声明，**未强制** | 加令牌桶中间件 |
-| 事件契约 | 事件类型未做 schema 校验（上游 M5 有） | 引入 `EVENT_CONTRACT` 式校验 |
-| 审计导出 | 只在库/接口 | 需要落盘归档时加 exporter |
+| 鉴权 | ✅ 已做：两平面（operator / agent）+ 自限 + 拒绝留痕（Issue #34） | — |
+| 密钥治理 | ✅ 已做：只存哈希、明文只发一次、轮换 + 吊销 | 硬件密钥/KMS 归部署方 |
+| 限流 | ✅ 已做：按主体分档，`429` + `Retry-After` | — |
+| 请求签名/防重放 | ❌ **仍是共享 secret，无签名、无时间戳、无 nonce** | 生产前加 HMAC 签名 + nonce 窗口 |
+| TLS | ❌ 无 | 前置反向代理 |
+| 多租户隔离 | ❌ `tenant` 字段已留，**未强制跨租户不可见**：有 operator 钥匙就能看全部 | 加 scoped query（对齐上游 Governed Shared Memory 的坑） |
+| 限流是**进程内**的 | ❌ 单实例够用；多副本各算各的 | 换共享存储（Redis 等） |
+| 审计导出 | ❌ 只在库/接口 | 需要落盘归档时加 exporter |
+| 拨号投递 | ❌ `endpoint` 已登记，默认走拉取模式 | 需要主动投递时加投递 worker + 重试退避 |
+| 事件契约 | ❌ 事件类型未做 schema 校验（上游 M5 有） | 引入 `EVENT_CONTRACT` 式校验 |
 
 这些缺口是**已知欠债**，写在手册里而不是藏起来——对接方按现状用，
 用到哪条撞墙了，就来这里找到对应的补法。

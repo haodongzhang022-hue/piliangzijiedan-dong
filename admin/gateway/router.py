@@ -39,11 +39,15 @@ class Response:
 
 class Route:
     def __init__(self, method, path, handler, *, auth=True, desc="",
-                 middleware=()):
+                 level=None, middleware=()):
         self.method = method.upper()
         self.path = path
         self.handler = handler
-        self.auth = auth      # 是否要求 agent 凭据（外部写入默认要求）
+        # `auth=True/False` 保留成对外的布尔表述（自描述要用它，人类读得懂）；
+        # 内部按 `level` 判——因为「要不要凭据」不够，还得问「要多高的身份」。
+        self.auth = auth
+        self.level = level if level is not None else (
+            "agent" if auth is True else "anonymous")
         self.desc = desc
         self.middleware = list(middleware)
         # 路径参数：/api/v1/agents/{agent_id} → (?P<agent_id>[^/]+)
@@ -143,5 +147,11 @@ class Router:
 
     # ---- 自描述（对接方看这个就知道有哪些接口）----
     def describe(self):
+        """自描述。同时给 `auth`（布尔，人读）与 `level`（机器判）。
+
+        两个都给是刻意的：`auth` 说「要不要钥匙」，`level` 说「要谁的钥匙」。
+        只给 `auth` 时对接方会以为「注册接口不需要凭据」——那是旧口径，
+        现在注册要 operator 钥匙，这条在手册里是最容易踩的一个变化。
+        """
         return [{"method": r.method, "path": r.path, "auth": r.auth,
-                 "desc": r.desc} for r in self._routes]
+                 "level": r.level, "desc": r.desc} for r in self._routes]

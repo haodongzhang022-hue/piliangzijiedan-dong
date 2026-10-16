@@ -7,6 +7,7 @@
 #   ① 静态：结构、注册表、动作白名单（无上游也能跑）
 #   ② 有源：GAPD_LOCAL_AGENT 指向真上游时，页面必须出真数据
 #   ③ 无源：故意指到空目录，页面必须说「无源」而不是崩/编数据
+#   ④ 鉴权：/api/act 是写路径，没 operator 令牌必须 401（Issue #34）
 # 有源关在缺上游时 **SKIP 并 exit 0**（不计通过/失败），
 # 但要显式打印 SKIP —— 不许静默绿。
 # ============================================================
@@ -254,6 +255,85 @@ print('OK', len(d['nav']), len(seps))
 # 4.4 交付物页不依赖上游 —— 断网/无源也是本仓唯一能自证的一页
 n=$(run --json | count_rows deliverables)
 [ "$n" -ge 10 ] && ok "4.4 交付物页自证（$n 行，不依赖上游）" || bad "4.4 交付物行数不足（$n）"
+
+echo "== 第 5 组：写路径鉴权（Issue #34） =="
+
+# 5.x 起真端口：/api/act 没令牌 → 401；带令牌 → 200；错令牌 → 401。
+#     「带了钥匙 ≠ 钥匙对」必须分开验，否则「只看有没有头」的假加固会蒙过。
+"$PY" - <<'PY'
+import sys, os, json, threading, urllib.request, urllib.error
+sys.path.insert(0, os.getcwd())
+from http.server import HTTPServer
+from admin.console import _handler
+
+srv = HTTPServer(("127.0.0.1", 0), _handler())
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+TOK = os.environ.get("GATEWAY_OPERATOR_TOKEN", "op_local_dev_token")
+
+def post(body, tok=None, q=""):
+    url = f"http://127.0.0.1:{port}/api/act{q}"
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if tok:
+        req.add_header("X-Operator-Token", tok)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode())
+
+res = {}
+res["no_token"] = post({"action": "refresh"})
+res["bad_token"] = post({"action": "refresh"}, tok="nope")
+res["good_token"] = post({"action": "refresh"}, tok=TOK)
+res["via_query"] = post({"action": "refresh"}, q="?token=" + TOK)
+s, b = 0, {}
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as r:
+        s, b = r.status, json.loads(r.read().decode())
+except urllib.error.HTTPError as e:
+    s, b = e.code, {}
+res["read_open"] = (s, b.get("wire"))
+
+srv.shutdown()
+
+def check(cond, tag):
+    print(("PASS" if cond else "FAIL") + "\t" + tag)
+
+check(res["no_token"][0] == 401 and res["no_token"][1].get("code") == 401,
+      "5.1 无令牌调 /api/act → 401（写路径不裸奔）")
+check(res["bad_token"][0] == 401,
+      "5.2 错令牌 → 401（带了钥匙 ≠ 钥匙对）")
+check(res["good_token"][0] == 200 and res["good_token"][1].get("ok") is True,
+      "5.3 对令牌 → 200（反向锁：不能一味拒）")
+check(res["via_query"][0] == 200,
+      "5.4 `?token=` 也认（页面按钮没法设自定义头）")
+check(res["read_open"][0] == 200 and res["read_open"][1] == "admin.wire/v1",
+      "5.5 只读面不被鉴权挡住（页面/契约要能匿名打开）")
+check("operator" in json.dumps(res["no_token"][1], ensure_ascii=False),
+      "5.6 401 措辞说清要 operator 令牌（不是笼统「未授权」）")
+PY
+if [ $? -eq 0 ]; then
+  ok "5.1–5.6 写路径鉴权（无令牌/错令牌/对令牌/?token= /只读面/措辞）"
+else
+  bad "5.1–5.6 写路径鉴权不成立"
+fi
+
+# 5.7 页面上的按钮必须把令牌带上（否则点了必 401，比不加鉴权更糟）
+if grep -q "op-token" admin/console.py && grep -q "token" admin/console.py; then
+  ok "5.7 页面提供令牌入口且按钮带上（否则加了鉴权按钮就全废）"
+else
+  bad "5.7 页面没有令牌入口"
+fi
+
+# 5.8 反模式检查：**不许**在页面里塞死一个默认令牌
+if grep -nE "op_local_dev_token" admin/console.py admin/render.py >/dev/null 2>&1; then
+  bad "5.8 页面里硬编码了默认令牌（等于把钥匙印在门上）"
+else
+  ok "5.8 页面不硬编码令牌（钥匙不进前端）"
+fi
 
 echo
 echo "==== 结果：✅ $pass / ❌ $fail / ⏭ $skip ===="

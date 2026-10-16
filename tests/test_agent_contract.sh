@@ -690,12 +690,18 @@ srv = HTTPServer(("127.0.0.1", 0), _handler())
 port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-def call(path, body=None, method="GET"):
+# Issue #34 起 `/api/act` 是**鉴权过的写路径**：不带令牌一律 401。
+# 这里统一带上 operator 令牌——本组验的是「响应形状」，不是鉴权（鉴权在网关第 7 组）。
+OP_TOKEN = os.environ.get("GATEWAY_OPERATOR_TOKEN", "op_local_dev_token")
+
+def call(path, body=None, method="GET", token=True, tokval=None):
     url = f"http://127.0.0.1:{port}{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     if data:
         req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("X-Operator-Token", tokval or OP_TOKEN)
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read().decode())
@@ -719,10 +725,17 @@ s, b = call("/api/act", {"line": "gc-collect"}, "POST")
 assert s == 400 and b.get("grammar"), (s, b)
 s, b = call("/api/act", {"action": "refresh"}, "POST")
 assert s == 200 and b["ok"] is True, (s, b)
+# 第五类：没有 operator 令牌 → 401，且**形状不变**（仍是有形状的 JSON）
+s, b = call("/api/act", {"action": "refresh"}, "POST", token=False)
+assert s == 401 and b.get("ok") is False and b.get("code") == 401, (s, b)
+# 错的令牌 ≠ 对的令牌：不能「带了就算」
+s, b = call("/api/act", {"action": "refresh"}, "POST")
+s2, b2 = call("/api/act", {"action": "refresh"}, "POST", tokval="wrong")
+assert s2 == 401 and b2.get("ok") is False, (s2, b2)
 srv.shutdown()
 print("OK")
 PY
-[ $? -eq 0 ] && ok "7.2 真端口：4 类响应都有形状（含 400/403/404）" || bad "7.2 HTTP 响应形状不对"
+[ $? -eq 0 ] && ok "7.2 真端口：5 类响应都有形状（含 401 未鉴权 / 400 / 403 / 404）" || bad "7.2 HTTP 响应形状不对"
 
 echo
 echo "==== 结果：✅ $pass / ❌ $fail ===="

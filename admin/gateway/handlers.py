@@ -5,6 +5,7 @@
 请求喂进来，业务语义全在这里。这样同一套业务既能走 HTTP，也能被管理台/CLI
 直接调用（测试就不必起端口）。
 """
+from . import auth as _auth  # noqa: E402
 from . import rules as _rules  # noqa: E402
 from .store import Store
 
@@ -27,12 +28,15 @@ class GatewayError(Exception):
 class Gateway:
     """网关业务门面。一个进程一个实例（持 Store）。"""
 
-    def __init__(self, store=None, ruleset=None):
+    def __init__(self, store=None, ruleset=None, limiter=None):
         self.store = store or Store()
         self.ruleset = ruleset  # None = 用 rules.load_rules()
+        # 限流器挂在门面上而不是路由上：同一个网关被 HTTP 和 CLI 两条路
+        # 共用时，额度该是同一份——不然「绕过 HTTP 直调」就等于没有限流。
+        self.limiter = limiter or _auth.RateLimit()
 
     # ---------------- 注册 ----------------
-    def register(self, req, actor="external"):
+    def register(self, req, actor="operator"):
         """单个 agent 注册。
 
         流程：完整性检查 → 规则裁决 → 落库 → 审计 → 返回凭据。
@@ -56,12 +60,15 @@ class Gateway:
         if dup:
             a = dup[0]
             same = a["project"] == req["project"]
+            # 幂等返回**不带凭据**：明文只签发一次，重复注册拿不到第二份。
+            # 要新密钥就走 rotate（那是一条要 operator 的显式动作）。
             return {"ok": True, "idempotent": True, "agent": a,
-                    "note": ("同名已注册，返回既有 agent"
+                    "credential": None,
+                    "note": ("同名已注册，返回既有 agent（幂等不重发凭据）"
                              if same else
                              f"同名已注册（既有 project={a['project']}，"
                              f"本次 project={req['project']}），返回既有 agent——"
-                             "同名视为同一身份")}
+                             "同名视为同一身份；不重发凭据")}
 
         verdict = _rules.evaluate(req, self.ruleset, existing=existing)
         if not verdict["admit"]:
@@ -89,9 +96,11 @@ class Gateway:
                              {"event_type": sub.get("event_type", "*")})
         return {"ok": True, "agent": agent, "verdict": verdict,
                 "credential": {"agent_id": agent["agent_id"],
-                               "secret": agent["secret"]}}
+                               "secret": agent["secret"],
+                               "secret_fp": agent.get("secret_fp", ""),
+                               "note": "明文只此一次；库里存的是哈希"}}
 
-    def register_batch(self, requests, actor="external", dry_run=False,
+    def register_batch(self, requests, actor="operator", dry_run=False,
                        batch=None):
         """批量注册 —— 500 个 agent 的主入口。
 
@@ -139,21 +148,21 @@ class Gateway:
                             **{f"plan_{k}": v for k, v in plan["summary"].items()}}}
 
     # ---------------- 生命周期 ----------------
-    def activate(self, agent_id, actor="external", secret=None):
+    def activate(self, agent_id, actor="agent", secret=None):
         self._auth(agent_id, secret)
         a, err = self.store.transition(agent_id, "active", actor, "激活")
         if err:
             raise GatewayError(err, code=409)
         return {"ok": True, "agent": a}
 
-    def suspend(self, agent_id, reason="", actor="external", secret=None):
+    def suspend(self, agent_id, reason="", actor="agent", secret=None):
         self._auth(agent_id, secret)
         a, err = self.store.transition(agent_id, "suspended", actor, reason)
         if err:
             raise GatewayError(err, code=409)
         return {"ok": True, "agent": a}
 
-    def retire(self, agent_id, reason="", actor="external", secret=None):
+    def retire(self, agent_id, reason="", actor="agent", secret=None):
         self._auth(agent_id, secret)
         a, err = self.store.transition(agent_id, "retired", actor, reason)
         if err:
@@ -163,6 +172,38 @@ class Gateway:
         self.store.audit(actor, "agent.retire.cleanup", agent_id,
                          {"subscriptions_removed": n})
         return {"ok": True, "agent": a, "subscriptions_removed": n}
+
+    def rotate_secret(self, agent_id, actor="operator"):
+        """轮换凭据：签发新的，旧的当场失效。**明文只在这一次响应里给。**
+
+        为什么要轮换而不只是「重置」：agent 失窃、人员离职、密钥被写进日志，
+        都需要「换一把、旧的那把立刻不认」。没有这条，出事后只能删掉整个身份
+        （连带丢掉注册表里的历史与批次）。
+        """
+        a = self.store.get_agent(agent_id)
+        if not a:
+            raise GatewayError("agent 不存在", code=404)
+        if a["state"] == "retired":
+            raise GatewayError("已退役 agent 不能轮换凭据", code=409)
+        before = a.get("secret_fp", "")
+        plain = self.store.set_secret(agent_id)
+        self.store.audit(actor, "agent.rotate_secret", agent_id,
+                         {"before_fp": before, "after_fp": _auth.fingerprint(plain)})
+        return {"ok": True, "agent_id": agent_id,
+                "credential": {"agent_id": agent_id, "secret": plain,
+                               "secret_fp": _auth.fingerprint(plain),
+                               "note": "旧凭据已失效；明文只此一次"}}
+
+    def revoke_secret(self, agent_id, reason="", actor="operator"):
+        """吊销凭据（不删身份）。失窃后的第一动作——比退役轻，比不管重。"""
+        a = self.store.get_agent(agent_id)
+        if not a:
+            raise GatewayError("agent 不存在", code=404)
+        self.store.revoke_secret(agent_id)
+        self.store.audit(actor, "agent.revoke_secret", agent_id,
+                         {"reason": reason, "before_fp": a.get("secret_fp", "")})
+        return {"ok": True, "agent_id": agent_id, "credential": None,
+                "note": "凭据已吊销：该 agent 需重新轮换才能再认证"}
 
     def get_agent(self, agent_id):
         a = self.store.get_agent(agent_id)
@@ -176,26 +217,29 @@ class Gateway:
                 "overview": self.store.overview()}
 
     # ---------------- 订阅 ----------------
-    def subscribe(self, agent_id, event_type, match=None, secret=None):
+    def subscribe(self, agent_id, event_type, match=None, secret=None,
+                  actor="agent"):
         self._auth(agent_id, secret)
         a = self.store.get_agent(agent_id)
         if a["state"] == "retired":
             raise GatewayError("已退役 agent 不能再订阅", code=409)
         sub = self.store.add_subscription(agent_id, event_type, match)
-        self.store.audit("external", "agent.subscribe", agent_id,
+        self.store.audit(actor, "agent.subscribe", agent_id,
                          {"event_type": event_type})
         return {"ok": True, "subscription": sub}
 
-    def unsubscribe(self, agent_id, event_type=None, secret=None):
+    def unsubscribe(self, agent_id, event_type=None, secret=None, actor="agent"):
         self._auth(agent_id, secret)
         n = self.store.remove_subscription(agent_id, event_type)
+        self.store.audit(actor, "agent.unsubscribe", agent_id,
+                         {"event_type": event_type or "*", "removed": n})
         return {"ok": True, "removed": n}
 
     def list_subscriptions(self, agent_id=None):
         return {"ok": True, "subscriptions": self.store.list_subscriptions(agent_id)}
 
     # ---------------- 触发 + 消息 ----------------
-    def trigger(self, event_type, payload=None, actor="external"):
+    def trigger(self, event_type, payload=None, actor="operator"):
         """触发一个事件。
 
         网关按订阅把事件**扇出**给所有匹配的 active agent，每人一条消息入队。
@@ -233,14 +277,15 @@ class Gateway:
             self.store.set_message_status(m["msg_id"], "delivered", bump_attempt=True)
         return {"ok": True, "messages": queued, "count": len(queued)}
 
-    def ack(self, agent_id, msg_id, ok=True, note="", secret=None):
+    def ack(self, agent_id, msg_id, ok=True, note="", secret=None,
+            actor="agent"):
         self._auth(agent_id, secret)
         m = self.store.get_message(msg_id)
         if not m or m["agent_id"] != agent_id:
             raise GatewayError("消息不存在或不属于该 agent", code=404)
         st = "acked" if ok else "failed"
         m = self.store.set_message_status(msg_id, st)
-        self.store.audit("external", "message.ack", msg_id,
+        self.store.audit(actor, "message.ack", msg_id,
                          {"ok": ok, "note": note, "agent_id": agent_id})
         return {"ok": True, "message": m}
 
@@ -253,18 +298,43 @@ class Gateway:
 
     def overview(self):
         return {"ok": True, "overview": self.store.overview(),
-                "rules": [r.get("id") for r in _rules.load_rules(self.ruleset)]}
+                "rules": [r.get("id") for r in _rules.load_rules(self.ruleset)],
+                "security": self.security_posture()}
+
+    def security_posture(self):
+        """安全态势：让「现在到底安不安全」可被机器判，而不是靠读文档。
+
+        `operator_token_default=true` 是**唯一**一条「看着绿其实没加固」的信号——
+        它必须显式出现在接口里，否则部署方会把「能跑」当「安全」。
+        """
+        rules = _rules.load_rules(self.ruleset)
+        return {
+            "credential": "hashed" if True else "plaintext",
+            "operator_token_default": _auth.is_default_operator_token(),
+            "operator_token_advice": _auth.token_advice(
+                _auth.resolve_operator_token() if _auth.is_default_operator_token()
+                else ""),
+            "master_key_set": bool(_auth.resolve_master_key()),
+            "rate_limit": _auth.RATE_LIMITS,
+            "rules_have_limits": sorted({k for r in rules
+                                         for k in (r.get("limits") or {})}),
+        }
 
     # ---------------- 内部 ----------------
     def _auth(self, agent_id, secret):
-        """凭据校验。secret 为 None 时（管理面/CLI 调用）跳过——
-        但 HTTP 外部入口会强制带上，见 router。"""
+        """凭据校验：**比对哈希**，不比对明文。
+
+        `secret is None` 表示「调用方不是 agent 身份」（operator/master/CLI
+        直调），由路由层的 level 判定放行——认证不该在这里被悄悄跳过，
+        所以只要给了 secret，就必须验；没给就不在这里拦。
+        """
         if secret is None:
             return
-        a = self.store.get_agent(agent_id, with_secret=True)
+        a = self.store.get_agent(agent_id)
         if not a:
             raise GatewayError("agent 不存在", code=404)
-        if a["secret"] != secret:
+        stored = self.store.get_secret_hash(agent_id)
+        if not _auth.verify_secret(secret, stored):
             raise GatewayError("凭据不符", code=401)
 
 

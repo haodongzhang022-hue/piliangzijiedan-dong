@@ -5,10 +5,11 @@
 它看的是本仓自持的网关库（`.gateway/gateway.sqlite3`）。
 这正是 Issue #32 要的方向：本仓自己就是控制面，不耦合 dongjiagoushi。
 
-一页包含三块：
+一页包含四块：
   1. 注册表：谁接进来了、什么状态、哪个批次
   2. 准入规则：现在生效的规则模板（可被接口读改的数据）
   3. 生命周期与消息：状态分布、消息队列吞吐、审计尾部
+  4. 安全态势（Issue #34）：凭据怎么存、令牌是否还是默认、限流额度
 """
 import os
 
@@ -80,8 +81,32 @@ def build(ctx):
                a["actor"], a["action"], a["subject"][:24],
                str(a["detail"])[:60]] for a in audit]
 
+    sec = gw.security_posture()
+    posture = [
+        kv([
+            ["凭据存储", sec["credential"]],
+            ["operator 令牌仍是内置默认", "是（**必须换掉**）" if sec["operator_token_default"]
+             else "否（已自定义）"],
+            ["master key", "已设置" if sec["master_key_set"] else "未设置"],
+            ["限流（operator 读/写）",
+             f'{sec["rate_limit"]["operator"]["read"]}/{sec["rate_limit"]["operator"]["write"]} 每分钟'],
+            ["限流（agent 读/写）",
+             f'{sec["rate_limit"]["agent"]["read"]}/{sec["rate_limit"]["agent"]["write"]} 每分钟'],
+        ]),
+    ]
+    if sec["operator_token_default"]:
+        # 这一条是**告警不是说明**：默认令牌可预测，没换就等于没加固。
+        # 它必须显眼，不然部署方会把「页面能打开」当成「已经安全了」。
+        posture.append(note(
+            "operator 令牌仍是内置默认值，任何读到本仓源码的人都能调治理面。"
+            "对外部署前设 GATEWAY_OPERATOR_TOKEN=<随机串>。", level="warn"))
+    posture.append(note(
+        "密钥只存哈希（`salt$sha256`），明文只在注册/轮换时给一次；"
+        "轮换或吊销后旧密钥当场失效。", level="info"))
+
     return [
         section("接入总览", blocks_reg),
+        section("安全态势（Issue #34）", posture),
         section("准入规则（批量放行靠这层）", blocks_rules),
         section("生命周期分布", [
             table(["状态", "数量"], by_state, title="生命周期分布"),

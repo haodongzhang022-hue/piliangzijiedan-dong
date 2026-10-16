@@ -8,7 +8,11 @@
 
     GET  /                 管理台（hash 路由到子页面）
     GET  /api/state[?p=k]  当前各子页面数据（JSON，供脚本/其它平台消费）
-    POST /api/act          控制动作（真落到上游模块，不是假按钮）
+    POST /api/act          控制动作（真落到上游模块，不是假按钮）**要 operator 令牌**
+
+`/api/act` 是**写路径**（能扫上游队列、放行 auto 意图），Issue #34 起必须带
+`X-Operator-Token`（或 `?token=`，给浏览器按钮用）。内网没鉴权时它能被
+同网段随手调——「能造成大麻烦」指的就是这类副作用点，而不是页面本身。
 
 动作白名单写死在本文件，`subpages` 只声明「想做什么」，能不能做由这里判——
 权限与副作用点集中，不散在页面里。
@@ -43,6 +47,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from admin import contract as _contract        # noqa: E402
+from admin.gateway import auth as _gw_auth      # noqa: E402
 from admin import render as _render            # noqa: E402
 from admin import order as _order              # noqa: E402
 from admin import source as _source            # noqa: E402
@@ -390,7 +395,12 @@ a.lnk:hover{text-decoration:underline}
 
 _JS = """
 function act(name){
-  fetch('/api/act',{method:'POST',headers:{'Content-Type':'application/json'},
+  // 令牌从 URL `?token=` 或输入框取；两种都不给时后端会 401。
+  // 页面上不做「藏一个默认令牌」——那等于把钥匙印在门上。
+  var t = new URLSearchParams(location.search).get('token')
+        || (document.getElementById('op-token')||{}).value || '';
+  var q = t ? ('?token=' + encodeURIComponent(t)) : '';
+  fetch('/api/act'+q,{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action:name})})
   .then(r=>r.json()).then(j=>{
     document.getElementById('act-out').textContent =
@@ -577,12 +587,19 @@ def render_html(st=None):
   {nav}
 </nav>
 <main>
-  <div class="sec"><h3>控制动作<span class="n">白名单 {len(acts)} 个</span></h3>
+  <div class="sec"><h3>控制动作<span class="n">白名单 {len(acts)} 个 · 要 operator 令牌</span></h3>
+    <div class="mono-sm" style="margin-bottom:6px">
+      令牌：<input id="op-token" type="password" placeholder="X-Operator-Token"
+        style="width:220px;padding:3px 6px" autocomplete="off">
+      <span style="color:var(--dim)">（也可用 <code>?token=</code> 带在地址里；后端 401 时看提示）</span>
+    </div>
     <div>{act_btns}</div>
     <div class="mono-sm" style="margin-top:8px">
       也能直接发一行指令（正则文法见 <code>docs/AGENT-CONTRACT.md</code>）：
     </div>
-    <pre>curl -s -X POST localhost:8090/api/act -H 'Content-Type: application/json' \
+    <pre>curl -s -X POST localhost:8090/api/act \
+  -H 'X-Operator-Token: $GATEWAY_OPERATOR_TOKEN' \
+  -H 'Content-Type: application/json' \
   -d '{{"line": "dispatch.scan"}}'
 
 {_esc(cmds_txt)}</pre>
@@ -671,6 +688,22 @@ def _handler():
         def do_POST(self):
             if self.path.split("?", 1)[0] != "/api/act":
                 self._send(404, json.dumps({"error": "not found"}), "application/json")
+                return
+            # 鉴权：写动作要 operator 令牌。两种带法都收：
+            #   头 `X-Operator-Token`（脚本/服务调）
+            #   query `?token=`（浏览器按钮——页面自己没法设自定义头）
+            # 都不带 → 401。**不做「无令牌也能扫」的兼容**：那等于没加。
+            from urllib.parse import urlparse as _up, parse_qs as _pq
+            _q = {k: v[0] for k, v in _pq(_up(self.path).query).items()}
+            _tok = self.headers.get("X-Operator-Token") or _q.get("token")
+            if not _gw_auth.token_ok(_tok, _gw_auth.resolve_operator_token()):
+                self._send(401, json.dumps({
+                    "ok": False, "code": 401,
+                    "error": ("控制动作需要 operator 令牌："
+                              "带 X-Operator-Token 头，或页面上的令牌框"),
+                    "hint": ("默认令牌可预测（见 docs/ADMIN-CONSOLE.md §6），"
+                             "对外部署必须设 GATEWAY_OPERATOR_TOKEN 换掉"),
+                }, ensure_ascii=False), "application/json")
                 return
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n).decode("utf-8") if n else "{}"

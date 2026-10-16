@@ -16,6 +16,8 @@
    页面数据同时投影成 agent 能读的形态（一行一条 / 可正则切分），
    控制动作也能用**一行指令**驱动。见
    [docs/AGENT-CONTRACT.md](docs/AGENT-CONTRACT.md)（含全部正则与切分规则）。
+5. **鉴权与密钥**：`admin/gateway/auth.py` —— 两平面（operator / agent）、
+   自限、限流、只存哈希、轮换与吊销。见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 ## Agent 网关（解耦方向）
 
@@ -27,11 +29,13 @@ python3 -m admin.gateway --serve --port 8091     # 起网关
 curl -s http://localhost:8091/api/v1/meta        # 接口自描述（对接方先看这个）
 python3 -m admin.gateway --overview              # 总览
 python3 -m admin.gateway --rules-templates       # 准入规则
+python3 -m admin.gateway --security              # 安全态势（凭据/令牌/限流）
+python3 -m admin.gateway --rotate agt_xxx        # 轮换凭据（旧密钥当场失效）
 ```
 
 对接方照 [docs/AGENT-ONBOARDING.md](docs/AGENT-ONBOARDING.md) 做四步：
-**注册 → （激活）→ 订阅/收消息 → 退役**。示例客户端：
-`python3 docs/examples/agent_client.py --base http://localhost:8091 --name x --project y --endpoint http://z/h`
+**注册 → （激活）→ 订阅/收消息 → 退役**（注册要 operator 令牌）。示例客户端：
+`python3 docs/examples/agent_client.py --base http://localhost:8091 --operator-token $OP --name x --project y --endpoint http://z/h`
 
 关键性质：
 
@@ -40,7 +44,21 @@ python3 -m admin.gateway --rules-templates       # 准入规则
 - **纯标准库**：无 FastAPI/Flask 依赖，`python:3.11` 裸镜像直接跑；
 - **规则即数据**：准入规则可 JSON 化、可读、可换，**无规则命中 = 默认拒绝**（fail-closed）；
 - **批量接入**：`POST /api/v1/agents/batch` + `dry-run` 预演，500 个 agent 分批接入；
-- **生命周期硬状态机**：`pending → active ⇄ suspended → retired`，非法跃迁 `409`。
+- **生命周期硬状态机**：`pending → active ⇄ suspended → retired`，非法跃迁 `409`；
+- **两平面鉴权**（Issue #34）：治理面要 `X-Operator-Token`，接入面用自己凭据**且只能动自己**；
+  密钥只存哈希、明文只发一次、可轮换可吊销；限流 `429` + `Retry-After`。
+
+### 先设钥匙（不设 = 没加固）
+
+```bash
+export GATEWAY_OPERATOR_TOKEN="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
+```
+
+不设会落到**可预测的内置默认值**，而网关会自己招认这件事：
+
+```bash
+curl -s localhost:8091/api/v1/health | grep operator_token_default   # true = 还没加固
+```
 
 ## 管理台
 
@@ -107,9 +125,9 @@ bash tests/test_agent_contract.sh     # 信息契约：7 组 38 条
 
 | 环境 | 管理台 | 契约 | 网关 | repro 脚本 | `test_all.sh` 退出码 |
 |---|---|---|---|---|---|
-| 没有上游 | 18/0 + 1 SKIP | 38/0 | 39/0 | 全部 SKIP | `0` |
-| 有上游（**未打批次**） | 24/0 | 38/0 | 39/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
-| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 24/0 | 38/0 | 39/0 | 14/14 PASS | `0` |
+| 没有上游 | 21/0 + 1 SKIP | 38/0 | 87/0 | 全部 SKIP | `0` |
+| 有上游（**未打批次**） | 27/0 | 38/0 | 87/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
+| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 27/0 | 38/0 | 87/0 | 14/14 PASS | `0` |
 
 **第二行会红，但红的意思和别人不一样。** repro 脚本打的是上游代码：
 上游没打那批 patch，脚本 FAIL 是在**证明缺陷还在**（它本来就是个复现器），
@@ -124,8 +142,8 @@ bash tests/test_agent_contract.sh     # 信息契约：7 组 38 条
 > 而不是「上游必须是建好表的」——有源未建表会走「未建表」那一类，照样通过。
 
 管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。三套断言都做过变异验证——
-拆掉即转红：网关 6 发、管理台 4 发、信息契约 **15 发**全 RED
-（见 `docs/AGENT-ONBOARDING.md` / `docs/ADMIN-CONSOLE.md` §5 /
+拆掉即转红：网关 **15 发**、管理台 8 发、信息契约 **15 发**全 RED
+（见 `docs/SECURITY.md` §7 / `docs/ADMIN-CONSOLE.md` §5 /
 `docs/AGENT-CONTRACT.md` §7）。
 
 ## 与上游的关系

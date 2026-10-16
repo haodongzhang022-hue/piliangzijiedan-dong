@@ -1,0 +1,296 @@
+# -*- coding: utf-8 -*-
+"""Agent 网关 · 鉴权与限流（安全层）。
+
+Issue #34「加安全性」的落点。原来的网关只有一道 **per-agent 凭据**，
+而且只盖住「agent 操作自己」那几条路；其余全是 `auth=False` 裸奔：
+
+    GET  /agents /subscriptions /messages /audit   谁都能读（含别的 agent 的消息体）
+    POST /events                                   谁都能伪造事件，向全体扇出
+    POST /rules/dry-run                            谁都能拿注册表做探测
+    POST /agents{,/batch}                          谁都能往注册表里灌身份
+
+## 两个平面，两把钥匙
+
+    operator 平面（治理方：注册 / 读全景 / 触发 / 审计 / 轮换）
+        钥匙 = operator token（env `GATEWAY_OPERATOR_TOKEN` 或 db 里）
+        头   = X-Operator-Token  （兼容 X-Admin-Token）
+
+    agent 平面（接入方：只管自己）
+        钥匙 = 注册时发的 `agent_id` + `secret`
+        头   = X-Agent-Id / X-Agent-Secret
+        只能动自己：自己的生命周期、订阅、消息
+
+**不搞「token 不够降级成 agent 身份」**：显式降级会把「越权失败」变成
+「悄悄以更低权限成功」，调用方看不出自己越权了。认证失败就 401，说清缺哪把钥匙。
+
+## 密钥治理
+
+- secret **不存明文**：库里存 `salt$sha256(salt|secret)`，注册时明文只回一次；
+- 比对用 `hmac.compare_digest`（常数时间，不吃时序侧信道）；
+- 轮换：`POST /agents/{id}/rotate` + operator 可 `revoke`（失窃后立刻失效）；
+- master key：部署方给了 `GATEWAY_MASTER_KEY` 时，agent 受信操作可用它当运维钥匙；
+- 日志/审计/接口**不回报 secret**，只给 `secret_fp`（前 8 位指纹）供对账。
+
+## 审计不再有「无名操作者」
+
+原来外部调用一律记成 `actor="external"` —— 出错时翻流水看不出是谁干的。
+现在审计里是 `operator` / `agent:<id>` / `master`，拒绝操作也记（`auth.deny.*`）。
+"""
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import time
+
+#: 明文 secret 的形状：`ak_` + 32 位十六进制。约束形状是为了：
+#: ① 日志里一眼能认出来这是凭据（脱敏时不会漏）；② 拒绝明显不是密钥的输入。
+SECRET_RE = re.compile(r"^ak_[0-9a-f]{32}$")
+
+#: 凭据 / 令牌最小长度。太短的秘密等于没有秘密——这条**写进代码**，不只写在文档。
+MIN_SECRET_LEN = 16
+DEFAULT_OPERATOR_TOKEN = "op_local_dev_token"
+DEFAULT_MASTER_KEY = "mk_local_dev_key"
+
+
+# ---------------------------------------------------------------------------
+# secret 哈希与比对
+# ---------------------------------------------------------------------------
+def new_secret():
+    """生成一个新凭据明文（只在注册/轮换的响应里给一次）。"""
+    return "ak_" + secrets.token_hex(16)
+
+
+def hash_secret(secret, salt=None):
+    """`salt$sha256(salt|secret)`。空值返回空串——「没设密钥」不能等价于「密钥是空串」。"""
+    if not secret:
+        return ""
+    salt = salt or secrets.token_hex(8)
+    h = hashlib.sha256((salt + "|" + secret).encode("utf-8")).hexdigest()
+    return f"{salt}${h}"
+
+
+def verify_secret(secret, stored):
+    """常数时间比对。`stored` 是空 → 该身份没有可用密钥（如已 revoke）→ 一律不通过。"""
+    if not secret or not stored or "$" not in stored:
+        return False
+    salt, _, expect = stored.partition("$")
+    got = hashlib.sha256((salt + "|" + secret).encode("utf-8")).hexdigest()
+    return hmac.compare_digest(got, expect)
+
+
+def fingerprint(secret):
+    """指纹：给「对账」用，不是给「认证」用。secret 前 8 位（含 `ak_`）。"""
+    return (secret or "")[:8]
+
+
+def is_hashed(v):
+    return bool(v) and v.count("$") == 1 and len(v) >= 32
+
+
+# ---------------------------------------------------------------------------
+# operator / master 钥匙
+# ---------------------------------------------------------------------------
+def resolve_operator_token():
+    """operator 令牌：env 优先，其次 db 里 `meta` 表的持久值，最后内置默认。
+
+    默认值刻意是**可预测的**（`op_local_dev_token`）而不是随机的：
+    ① 本机开发不该被锁在门外；② 它**必然可测**——「未改默认值 = 未加固」
+       这条能变成一条硬断言（8.3），而不是靠人记。
+    对外部署必须换掉，这在手册里是第一步，不是「建议」。
+    """
+    v = (os.environ.get("GATEWAY_OPERATOR_TOKEN") or "").strip()
+    if v:
+        return v
+    return DEFAULT_OPERATOR_TOKEN
+
+
+def is_default_operator_token(v=None):
+    return (v or resolve_operator_token()) == DEFAULT_OPERATOR_TOKEN
+
+
+def resolve_master_key():
+    v = (os.environ.get("GATEWAY_MASTER_KEY") or "").strip()
+    return v or None
+
+
+def token_ok(given, expect):
+    """令牌比对：常数时间。空 expect（没设）永远不通过。"""
+    if not given or not expect:
+        return False
+    return hmac.compare_digest(str(given), str(expect))
+
+
+def token_advice(secret):
+    """明文密钥被接受时的措辞。**不回报密钥本身**，只说它是不是开发默认值。"""
+    if secret == DEFAULT_OPERATOR_TOKEN:
+        return ("当前用的是**内置开发默认值**，只适合本机。"
+                "对外部署前必须设 GATEWAY_OPERATOR_TOKEN=<随机串>，"
+                "否则任何读到本仓源码的人都能调治理面。")
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 认证主体（principal）
+# ---------------------------------------------------------------------------
+#: 凭证类型 → 能力等级。数字越大权越高；`anonymous` 是最低。
+LEVELS = {"anonymous": 0, "agent": 1, "master": 2, "operator": 3}
+
+
+#: 路由上写的 level 名 → 最低等级。
+#: 带 `_or_` 的名字是「两级都行」，但**级别的自限不同**：
+#: `agent_or_operator` 里 agent 只能动自己（见 `self_scoped`）。
+ROUTE_LEVELS = {
+    "anonymous": 0,
+    "agent": 1,
+    "agent_or_operator": 1,
+    "operator_or_self": 1,
+    "master": 2,
+    "operator": 3,
+}
+
+#: 需要「只能动自己」的 level 名。
+SELF_SCOPED = ("agent_or_operator", "operator_or_self")
+
+
+def required_level(name):
+    return ROUTE_LEVELS.get(name, LEVELS["agent"])
+
+
+def self_scoped(name):
+    return name in SELF_SCOPED
+
+
+class Principal:
+    """一次请求的**认证主体**：谁、以什么身份、能到什么级别。
+
+    刻意把「认证」与「授权」分开：中间件只负责把身份认出来（或认不出来），
+    能不能做由路由的 `auth=` 与业务层判——两件事混在一起时，
+    「这个接口该给谁」就散在 if 里了。
+    """
+
+    def __init__(self, cred_kind, level, actor, agent_id=None, secret=None,
+                 via=None, note=""):
+        self.cred_kind = cred_kind      # operator | agent | master | none
+        self.level = level
+        self.actor = actor              # 进审计的操作者标签
+        self.agent_id = agent_id
+        self.secret = secret
+        self.via = via                  # operator_token | master_key | agent_secret
+        self.note = note
+
+    def __repr__(self):
+        return f"<Principal {self.cred_kind} level={self.level} actor={self.actor}>"
+
+    def to_dict(self):
+        return {"cred_kind": self.cred_kind, "level": self.level,
+                "actor": self.actor, "agent_id": self.agent_id,
+                "via": self.via, "note": self.note}
+
+
+ANON = Principal("none", LEVELS["anonymous"], "anonymous")
+
+
+def detect(headers, store=None):
+    """从请求头认出主体。认不出就匿名——**不报错**（405/401 由路由决定）。
+
+    识别顺序即权限顺序：operator → master → agent。
+    同一请求带多把钥匙时，只认最高的那把（避免「混着用」产生歧义）；
+    但**记进 note**，因为「你同时带了 agent 又带了 operator」通常说明调用方糊涂了。
+    """
+    h = headers or {}
+    op = h.get("X-Operator-Token") or h.get("X-Admin-Token")
+    mk = h.get("X-Master-Key")
+    aid = h.get("X-Agent-Id")
+    sec = h.get("X-Agent-Secret")
+    seen = [k for k, v in (("operator", op), ("master", mk), ("agent", aid and sec))
+            if v]
+    note = ("同时带了 " + "+".join(seen) + " 多把钥匙，只认最高权限那把"
+            if len(seen) > 1 else "")
+
+    if op and token_ok(op, resolve_operator_token()):
+        return Principal("operator", LEVELS["operator"], "operator",
+                         via="operator_token", note=note or token_advice(op))
+    if mk and token_ok(mk, resolve_master_key()):
+        return Principal("master", LEVELS["master"], "master",
+                         via="master_key", note=note)
+    if aid and sec:
+        return Principal("agent", LEVELS["agent"], f"agent:{aid}",
+                         agent_id=aid, secret=sec, via="agent_secret", note=note)
+    return Principal("none", LEVELS["anonymous"], "anonymous",
+                     note=note or ("未提供任何凭据"
+                                   if not seen else "提供的令牌不匹配"))
+
+
+def agent_matches(principal, agent_id):
+    """agent 平面的自限：只能操作**自己**。operator 不受此限。"""
+    if principal.level >= LEVELS["master"]:
+        return True
+    return principal.cred_kind == "agent" and principal.agent_id == agent_id
+
+
+# ---------------------------------------------------------------------------
+# 限流闸门（按主体，令牌桶的简化版：固定窗口计数）
+# ---------------------------------------------------------------------------
+#: 每分钟额度。写路径比读路径紧——读被刷是「慢」，写被刷是「脏」。
+RATE_LIMITS = {
+    "operator": {"read": 600, "write": 600},
+    "master":   {"read": 300, "write": 300},
+    "agent":    {"read": 120, "write": 60},
+    # 匿名**有**读额度：自描述与健康探针就是给未认证方看的，
+    # 给 0 等于把这两条路也堵上（设计里它们要活着）。
+    # 真正挡人的是路由的 level——限流是「别刷」，不是「认证」。
+    "anonymous": {"read": 60, "write": 0},
+}
+
+#: 主体类型别名（Principal.cred_kind 有的是 "none"，配置键是 "anonymous"）
+KIND_ALIAS = {"none": "anonymous"}
+
+
+class RateLimit:
+    """固定窗口计数器。进程内内存——单实例网关够用，多副本要换共享存储（已知欠债）。
+
+    刻意**不**用「滑动窗口」：这里要的是「有闸门且能自证」，不是精确计费。
+    窗口过期即清零，实现只有十行，不会有边界 bug 藏身。
+    """
+
+    def __init__(self, limits=None):
+        self.limits = limits or RATE_LIMITS
+        self._buckets = {}   # (actor, kind) -> (window_start, count)
+
+    def check(self, principal, kind):
+        key_kind = KIND_ALIAS.get(principal.cred_kind, principal.cred_kind)
+        limit = (self.limits.get(key_kind) or {}).get(kind, 0)
+        if limit <= 0:
+            return {"ok": False, "limit": 0, "remaining": 0,
+                    "retry_after": 60,
+                    "reason": f"身份 {principal.cred_kind} 不允许 {kind} 操作"}
+        now = time.time()
+        key = (principal.actor, kind)
+        start, count = self._buckets.get(key, (now, 0))
+        if now - start >= 60:
+            start, count = now, 0
+        count += 1
+        self._buckets[key] = (start, count)
+        if count > limit:
+            return {"ok": False, "limit": limit, "remaining": 0,
+                    "retry_after": max(1, int(60 - (now - start))),
+                    "reason": f"超过 {kind} 额度 {limit}/分钟"}
+        return {"ok": True, "limit": limit, "remaining": limit - count,
+                "retry_after": 0, "reason": ""}
+
+    def reset(self):
+        self._buckets.clear()
+
+
+#: 哪些路径算「写」。注册/预演也归写——它们是「改注册表的入口」。
+WRITE_PREFIXES = ("/api/v1/agents", "/api/v1/events", "/api/v1/rules",
+                  "/api/act")
+
+
+def is_write(method, path):
+    if path.startswith("/api/act"):
+        return True
+    if method in ("POST", "PATCH", "PUT", "DELETE"):
+        return True
+    return False

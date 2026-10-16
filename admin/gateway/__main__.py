@@ -35,6 +35,10 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="配合 --register-batch：只预演")
     ap.add_argument("--trigger", default=None, help="触发事件（JSON: {event_type,payload}）")
     ap.add_argument("--endpoints", action="store_true", help="打印 API 自描述")
+    ap.add_argument("--security", action="store_true", help="安全态势（凭据/令牌/限流）")
+    ap.add_argument("--rotate", default=None, help="轮换某 agent 的凭据（agent_id）")
+    ap.add_argument("--revoke", default=None, help="吊销某 agent 的凭据（agent_id）")
+    ap.add_argument("--reason", default="", help="配合 --revoke：吊销原因")
     args = ap.parse_args(argv)
 
     if args.db:
@@ -67,6 +71,12 @@ def main(argv=None):
         elif args.trigger:
             spec = json.loads(args.trigger)
             _out(gw.trigger(spec.get("event_type"), spec.get("payload") or {}))
+        elif args.security:
+            _out({"ok": True, "security": gw.security_posture()})
+        elif args.rotate:
+            _out(gw.rotate_secret(args.rotate, actor="operator"))
+        elif args.revoke:
+            _out(gw.revoke_secret(args.revoke, reason=args.reason, actor="operator"))
         elif args.endpoints:
             router, _ = build_router(gw)
             _out({"ok": True, "endpoints": router.describe()})
