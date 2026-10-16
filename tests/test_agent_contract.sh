@@ -511,22 +511,44 @@ assert b["ok"] is False and b.get("code") == 403, b
 assert set(b["allowed"]) == set(console.ACTIONS), b["allowed"]
 assert "grammar" not in b, "白名单错不该回文法"
 
-# (c) 无源 → 执行不了，但不是语法/权限问题
+# (c) 无源 → 执行不了，但不是语法/权限问题。
+#     注意：这一路只在**真无源**时出现。环境里若指向了「模块在、库没建表」的
+#     真上游，(c) 会走到 (f) 那一类，措辞不同——那不叫失败，叫分类正确。
+#     所以这里只锁「不是语法/权限错」，措辞归属交给下面的分类断言。
 c = console.act("dispatch.scan")
 if c["ok"] is False:
-    assert "无 local-agent 源" in c["error"], c
-    assert "code" not in c or c["code"] != 400
+    assert "code" not in c or c["code"] != 400, f"无源/未建表不该是语法错：{c}"
+    assert not c.get("allowed"), f"无源/未建表不该回白名单：{c}"
+    if not c.get("uninitialized"):
+        assert "无 local-agent 源" in c["error"], c
 
 # (d) 白名单内且无副作用 → 必须成功（不然「全拒」也能过 (a)(b)）
 d = console.act("refresh")
 assert d["ok"] is True, d
 
-# (e) 三种失败的错误文本必须**互不相同**（不然调用方分不清）
-msgs = {a["error"], b["error"], c.get("error")}
+# (f) 第四类：**上游接了、但库没建表**——既不是语法错也不是越权，更不是无源。
+#     这一路只有「有源 + 未建表」时才出现，无源环境跑不到，所以在这里显式构造：
+#     注入一个「模块在、一调用就报 no such table」的假源。
+#     不构造就漏检——第六组原本只认三类，第四类一冒头（真上游未建表）直接红。
+class _UninitSource:
+    present = True
+    def module(self, name):
+        class _M:
+            def Dispatcher(self_inner):
+                raise RuntimeError("no such table: dispatch")
+        return _M() if name == "dispatcher.engine" else None
+
+f = console.act("dispatch.scan", src=_UninitSource())
+assert f["ok"] is False, f
+assert f.get("uninitialized") is True, f"未建表没被标出来：{f}"
+assert "init_schema" in f.get("hint", ""), f"没给出正确修法（该指向 init_schema）：{f}"
+
+# (e) 四类失败的错误文本必须**互不相同**（不然调用方分不清）
+msgs = {a["error"], b["error"], c.get("error"), f["error"]}
 assert len(msgs) == len([m for m in msgs if m]), f"错误文本有重复：{msgs}"
 print("OK")
 PY
-[ $? -eq 0 ] && ok "6.1 语法错/越权/无源三类失败可区分（含反向：合法动作必须成功）" \
+[ $? -eq 0 ] && ok "6.1 语法错/越权/无源/未建表四类失败可区分（含反向：合法动作必须成功）" \
   || bad "6.1 动作失败不可区分"
 
 # 6.2 白名单是唯一事实源：页面出现的动作必须在白名单里

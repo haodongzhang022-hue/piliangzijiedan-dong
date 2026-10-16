@@ -8,6 +8,15 @@
 
 main:
   push:
+    - name: one-shot self check
+      docker:
+        image: python:3.11
+      stages:
+        - name: tests/test_all.sh
+          # 拉到本地第一件事跑的就是这个。CI 上跑同一支，口径不分裂。
+          # 无上游 → 管理台第 3 组 SKIP、repro 脚本全 SKIP，都显式打印，不静默绿。
+          script: bash tests/test_all.sh
+
     - name: admin console signal lights
       docker:
         image: python:3.11

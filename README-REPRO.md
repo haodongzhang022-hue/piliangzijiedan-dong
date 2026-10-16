@@ -5,6 +5,10 @@
 > 所以 patch 与脚本不能直接在本仓库 apply/运行——这是设计如此，不是缺文件。
 > 本文件把「目标仓库 + 前置条件 + 复跑命令」一次写清，消除「不可 apply / 不可复跑」的歧义。
 
+> **只想看「拉到本地是不是好的」**：跑 `bash tests/test_all.sh`（见仓库 [README](README.md#拉到本地怎么测)）。
+> 它会把本节这套脚本和三套信号灯一起跑、给退出码。**注意**：未打批次的上游跑出 FAIL 是
+> 本节第 4 节矩阵里的**预期列**，不是环境坏了。
+
 ---
 
 ## 1. 前置条件（必须先准备）
@@ -100,10 +104,15 @@ python3 scripts/repro_gapD_stress.py               # 通过 → exit 0；失败 
 for s in hotpath_lock stress race toctou conflict_pollution conflicts_blind \
          branch tx_base update_entity legacy_conflict ddl_pending \
          pg_tx_path pg_tx_semantics pg_tx_concurrency; do
-  python3 scripts/repro_gapD_$s.py > /dev/null 2>&1 \
-    && echo "PASS $s" || echo "FAIL $s"
+  python3 scripts/repro_gapD_$s.py > /dev/null 2>&1
+  # rc: 0=PASS · 1=FAIL（缺陷还在）· 2=环境未就绪（如缺 sqlalchemy，不计通过也不计失败）
+  case $? in 0) echo "PASS $s";; 2) echo "SKIP $s";; *) echo "FAIL $s";; esac
 done
 ```
+
+同样的清单也在 `tests/test_all.sh` 里（不带 `pg_*` 的 `sqlalchemy` 依赖差异会自动判 SKIP）。
+**脚本可移植性**：全部脚本自带 `sys.path` 装配，从任意目录跑都行——
+`repro_common.py` 按脚本自身位置找同级目录，不再依赖写死的绝对路径。
 
 ---
 

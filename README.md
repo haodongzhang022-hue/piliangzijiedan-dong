@@ -79,13 +79,49 @@ GAPD_LOCAL_AGENT=/path/to/dongjiagoushi/local-agent python3 -m admin --serve
 每页在「面板」（人看）之外还有一个「契约」Tab（agent 读）：
 wire 文本 + 事实表 + 本页可用指令，都可直接复制。
 
-## 信号灯
+## 拉到本地怎么测
+
+**第一件事就跑这个：**
+
+```bash
+bash tests/test_all.sh
+```
+
+它自己探测上游、跑完三套信号灯、报结果、给退出码；没上游时**显式打印跳过了什么**
+（不是静默绿）。指上游：
+
+```bash
+git clone https://cnb.cool/dongdongxiaozu/dongjiagoushi.git
+GAPD_LOCAL_AGENT="$PWD/../dongjiagoushi/local-agent" bash tests/test_all.sh
+```
+
+也可以单跑某一套：
 
 ```bash
 bash tests/test_agent_gateway.sh      # 网关：6 组 39 条
 bash tests/test_admin_console.sh      # 管理台：4 组 24 条（无上游时第 3 组 SKIP）
 bash tests/test_agent_contract.sh     # 信息契约：7 组 38 条
 ```
+
+### 三种环境，跑出来的东西不一样
+
+| 环境 | 管理台 | 契约 | 网关 | repro 脚本 | `test_all.sh` 退出码 |
+|---|---|---|---|---|---|
+| 没有上游 | 18/0 + 1 SKIP | 38/0 | 39/0 | 全部 SKIP | `0` |
+| 有上游（**未打批次**） | 24/0 | 38/0 | 39/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
+| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 24/0 | 38/0 | 39/0 | 14/14 PASS | `0` |
+
+**第二行会红，但红的意思和别人不一样。** repro 脚本打的是上游代码：
+上游没打那批 patch，脚本 FAIL 是在**证明缺陷还在**（它本来就是个复现器），
+不是本仓坏了。所以 `test_all.sh` 照实给 `1`，同时把这句话打出来——
+「红是事实，怎么读这个红是另一回事」。想让它绿，就给上游打 patch，不是改脚本。
+
+脚本口径的唯一源是 [README-REPRO.md](README-REPRO.md) §4 的 `e087f5f` 基线矩阵——
+拿上游 `main` 当基线比会得到一屏假失败（实测：`main` 与 `e087f5f` 的 `local-agent`
+只差一个 `dsh-adapter` 提交，但 `main` 上**同样没打这七批 patch**，跑出来是同一屏 FAIL），别踩。
+
+> 顺带说明：契约信号灯在**有源但库没建表**时也是绿的。它锁的是「四类失败可区分」，
+> 而不是「上游必须是建好表的」——有源未建表会走「未建表」那一类，照样通过。
 
 管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。三套断言都做过变异验证——
 拆掉即转红：网关 6 发、管理台 4 发、信息契约 **15 发**全 RED

@@ -300,7 +300,14 @@ def act(action=None, payload=None, src=None, line=None):
                         "stats": report.get("stats"), "drained": drained}
             return {"ok": True, "drained": d.drain()}
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            # 第四类失败：「上游接了，但库没建表」——既不是语法错，也不是越权，
+            # 更不是无源。混进「无源」会把人指去接线上游，而正确动作是跑 init_schema()。
+            # 判据与 admin/source.py 的 db_uninit 同源（同一批措辞）。
+            err = f"{type(e).__name__}: {e}"
+            if "no such table" in err or "does not exist" in err:
+                return {"ok": False, "error": err, "uninitialized": True,
+                        "hint": "上游库尚未初始化：先跑一次上游 data.schema.init_schema()"}
+            return {"ok": False, "error": err}
     return {"ok": False, "error": "未实现"}
 
 

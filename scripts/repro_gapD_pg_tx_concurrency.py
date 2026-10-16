@@ -1,6 +1,6 @@
 # CP1-b 端到端并发：pg 代码路径 vs sqlite 分支，两条都该 ok=1/conflict=39/err=0/main=[1]
 import os, sys, tempfile, threading
-sys.path.insert(0, "/workspace/scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from repro_common import bootstrap, check, report
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "pg"

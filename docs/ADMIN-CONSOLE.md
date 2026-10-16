@@ -145,6 +145,13 @@ HTTP 状态码与 body 里的 `code` **一致**（不会有「200 但 body 说 4
 这条断言是变异测出来的——最早版本把「没建表」写成「无源」，
 页面看着没崩，但把「去配环境」误导成了「去接线上游」。
 
+**同一个坑在动作面又踩了一次（本轮补的）。** 页面上三类分得很清，
+但 `POST /api/act` 那条路上只有三类失败（语法错/越权/无源），
+「有源但未建表」跑出来是裸的 `OperationalError: no such table`——
+调用方看不出该去接线上游还是该去跑 `init_schema()`。
+现在它归为第四类，带 `uninitialized: true` + `hint`。见
+[`AGENT-CONTRACT.md` §5.4](AGENT-CONTRACT.md#54-失败必须可区分这是本层的核心)。
+
 ---
 
 ## 4. 边界与缺口（写在这里，不留给下一个人猜）
@@ -168,6 +175,7 @@ HTTP 状态码与 body 里的 `code` **一致**（不会有「200 但 body 说 4
 ## 5. 信号灯
 
 ```bash
+bash tests/test_all.sh                                      # 一键：探测上游 + 跑齐三套 + 报退出码
 bash tests/test_admin_console.sh                            # 无源组（18 PASS + 1 SKIP）
 GAPD_LOCAL_AGENT=/path/to/.../local-agent \
   bash tests/test_admin_console.sh                          # 全绿（含「有源真跑」组）
@@ -203,6 +211,15 @@ wire 标记与取值域、文本切分、四种投影一致性、指令正则、
 | MUT-2 | `console.ACTIONS` 白名单校验 | **RED** 1.6 |
 | MUT-3 | 子页面按 `order` 排序 | **RED** 1.7 |
 | MUT-4 | 能力矩阵的签名函数冒烟（模块在、接口没有） | **RED** 3.1b |
+| MUT-5 | 名册数据取空（`roles = []`） | **RED** 3.2 |
+| MUT-6 | 把「没建表」措辞改回「无源：上游…」 | **RED** 3.5 |
+
+MUT-5/6 是本轮补的：这两条断言原先**根本跑不到**——它们读 `p['key']`，
+而 JSON 里那个字段叫 `page`，所以每次都 KeyError，被 `|| bad` 吞成
+「名册空/错」和「空态混淆」。**看着像「断言在报错」，其实是「断言没在断言」**：
+红是真红，但它红的原因是自己的 `KeyError`，不是被测特性坏了。
+修法两步：字段名改对（`page`），失败时把 python 的 stderr 打进 `bad` 文本
+（原来被吞了，看报错只有「空/错」两个字，查不出根因）。
 
 **MUT-1 踩过的坑（记下来）**：最早 2.0 只是「`GAPD_LOCAL_AGENT` 指空目录 → 应为无源」。
 拆掉「显式优先」后它**照样通过**——因为本机本来也没有可被兜底发现的 local-agent，

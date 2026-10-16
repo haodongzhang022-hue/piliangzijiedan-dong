@@ -153,7 +153,8 @@ if [ -z "$LA" ] || [ ! -f "$LA/run.py" ]; then
   sk "3.x 未设 GAPD_LOCAL_AGENT 指向真上游（设了才会跑）"
 else
   # 反向锁：显式 env 指向真上游时必须连上（与 2.0 合起来锁住「显式优先」两个方向）
-  GAPD_LOCAL_AGENT="$LA" run --json | "$PY" -c "
+  export GAPD_LOCAL_AGENT="$LA"
+  run --json | "$PY" -c "
 import json,sys
 d=json.load(sys.stdin)
 assert d['source']['present'] is True, '显式 env 指向真上游却没连上'
@@ -191,11 +192,11 @@ assert yes>0, '有源却一条能力都不可连'
   echo "$st" | "$PY" -c "
 import json,sys
 d=json.load(sys.stdin)
-p=[x for x in d['pages'] if x['key']=='roles'][0]
+p=[x for x in d['pages'] if x['page']=='roles'][0]
 txt=json.dumps(p,ensure_ascii=False)
 assert '架构·秘书' in txt, '名册里没有秘书角色'
 assert '（空）' not in txt, '名册为空表'
-" && ok "3.2 团队名册出真数据" || bad "3.2 团队名册空/错"
+" >/tmp/_roles.out 2>&1 && ok "3.2 团队名册出真数据" || bad "3.2 团队名册空/错：$(cat /tmp/_roles.out)"
 
   # 3.3 能力索引必须读出上游 CAPABILITY_INDEX 的行
   n=$(echo "$st" | count_rows capabilities)
@@ -210,13 +211,13 @@ assert '（空）' not in txt, '名册为空表'
 import json,sys,re
 d=json.load(sys.stdin)
 for key in ('dispatch','collab'):
-    p=[x for x in d['pages'] if x['key']==key][0]
+    p=[x for x in d['pages'] if x['page']==key][0]
     if p['available'] is False:
         continue
     txt=json.dumps(p,ensure_ascii=False)
     # 有源（available=True）时，不得出现「无源：上游…不可用」的措辞
     assert not re.search(r'无源：上游', txt), f'{key} 有源却报无源'
-" && ok "3.5 有源/未建表两种空态不混淆" || bad "3.5 空态混淆"
+" >/tmp/_emptystate.out 2>&1 && ok "3.5 有源/未建表两种空态不混淆" || bad "3.5 空态混淆：$(cat /tmp/_emptystate.out)"
 fi
 
 echo "== 第 4 组：渲染与动作 =="
