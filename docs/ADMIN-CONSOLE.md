@@ -184,3 +184,37 @@ GAPD_LOCAL_AGENT=/path/to/.../local-agent \
 | 上游协作引擎 | `dongjiagoushi:local-agent/collab/` |
 | 上游聚合控制页 | `dongjiagoushi:local-agent/entries/dashboard.py` |
 | 上游实时面板 | `dongjiagoushi:local-agent/dispatcher/webui.py` |
+
+---
+
+## 7. 接入网关子页面（`gateway`）
+
+「接入网关」子页面与其它页**不同**：它不探测上游 `local-agent`，
+而是读**本仓自持**的网关库（`.gateway/gateway.sqlite3`）。
+
+这正是 Issue #32 方向上的分界：**管理台从「观测上游」扩到「本仓自己就是控制面」**。
+
+页面内容（五块）：
+
+| 区块 | 内容 |
+|---|---|
+| 接入总览 | agent 总数 / 订阅数 / 消息数 / 网关库路径 |
+| 注册表 | agent_id / 名称 / 来源项目 / 状态 / 能力 / 批次 |
+| 准入规则 | 生效规则模板（id / 说明 / 准入状态 / 裁决）——规则是**可读的数据** |
+| 生命周期分布 | pending / active / suspended / retired 各多少 |
+| 消息队列 | queued / delivered / acked / failed 各多少 |
+| 审计流水 | 最后 20 条（append-only） |
+
+网关本身与协议见 [AGENT-ONBOARDING.md](AGENT-ONBOARDING.md)。
+
+### 7.1 与既有子页面的关键差异
+
+其它子页面「连不上上游 = 无源」（`available: false`）；
+接入网关页的 `available` 只要 `admin.gateway` 这个**本仓模块**能 import 就是 true——
+因为它不依赖上游。库空只是「还没 agent 接进来」，不是「无源」。
+
+| 现象 | 真相 | 怎么修 |
+|---|---|---|
+| 网关页 `available=false` | 网关模块不可 import（本仓问题） | 检查 `admin/gateway/` |
+| 网关页显示「注册表为空」 | **真没数据**（不是无源） | 让 agent 去按手册注册 |
+| 网关库不可用（页面报 error） | 库文件损坏/权限 | 删掉 `.gateway/` 重来（库会自动重建） |

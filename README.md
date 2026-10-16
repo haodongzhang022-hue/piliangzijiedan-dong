@@ -1,12 +1,40 @@
-# piliangzijiedan-dong · 架构协作体系的「交付物 + 管理台」
+# piliangzijiedan-dong · 交付物 + 管理台 + Agent 接入网关
 
-本仓有两样东西：
+本仓有三样东西：
 
 1. **交付物**：`docs/research/` 的报告与 patch、`scripts/` 的复现脚本。
-   这些针对上游 `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树，
-   落地方式见 [README-REPRO.md](README-REPRO.md)（含前置条件与复跑命令）。
-2. **管理台**：`admin/` —— 一个页面，下面挂子页面，用来跨平台俯瞰协作运行态。
+   针对上游 `dongdongxiaozu/dongjiagoushi` 的 `local-agent/` 子树，
+   落地方式见 [README-REPRO.md](README-REPRO.md)。
+2. **管理台**：`admin/console.py` —— 一个页面，下面挂子页面，跨平台俯瞰协作运行态。
    见 [docs/ADMIN-CONSOLE.md](docs/ADMIN-CONSOLE.md)。
+3. **Agent 接入网关**：`admin/gateway/` —— **本仓自治**的注册 / 触发 / 消息控制面，
+   供任意 agent 项目（不限 dongjiagoushi 系）按规则接入。见
+   [docs/AGENT-ONBOARDING.md](docs/AGENT-ONBOARDING.md)（对接手册）。
+
+## Agent 网关（解耦方向）
+
+Issue #32 指的方向：本仓自己做管理面 + 一套规则批量放行其他 agent 注册进来，
+形成触发/消息全生命周期，**不耦合 `dongjiagoushi`**。
+
+```bash
+python3 -m admin.gateway --serve --port 8091     # 起网关
+curl -s http://localhost:8091/api/v1/meta        # 接口自描述（对接方先看这个）
+python3 -m admin.gateway --overview              # 总览
+python3 -m admin.gateway --rules-templates       # 准入规则
+```
+
+对接方照 [docs/AGENT-ONBOARDING.md](docs/AGENT-ONBOARDING.md) 做四步：
+**注册 → （激活）→ 订阅/收消息 → 退役**。示例客户端：
+`python3 docs/examples/agent_client.py --base http://localhost:8091 --name x --project y --endpoint http://z/h`
+
+关键性质：
+
+- **零上游耦合**：网关不 import `local-agent` 任何模块，自持 sqlite（`.gateway/`），
+  可整体 `cp` 到别处独立部署；
+- **纯标准库**：无 FastAPI/Flask 依赖，`python:3.11` 裸镜像直接跑；
+- **规则即数据**：准入规则可 JSON 化、可读、可换，**无规则命中 = 默认拒绝**（fail-closed）；
+- **批量接入**：`POST /api/v1/agents/batch` + `dry-run` 预演，500 个 agent 分批接入；
+- **生命周期硬状态机**：`pending → active ⇄ suspended → retired`，非法跃迁 `409`。
 
 ## 管理台
 
@@ -33,6 +61,7 @@ GAPD_LOCAL_AGENT=/path/to/dongjiagoushi/local-agent python3 -m admin --serve
 | 总览 | 连上什么、连不上什么 | 否 |
 | 调度中枢 | 事件 / Action 队列 / 人工闸门 / 驳回迭代 | 是 |
 | 协作引擎 | `loc://` 实体 / 空间 / 版本 | 是 |
+| **接入网关** | **注册表 / 准入规则 / 生命周期 / 消息队列 / 审计** | **否** |
 | 团队名册 | 角色 / 模块 / 触发词 | 是（`team.yaml`） |
 | 能力索引 | 模块 → 载体文件 → Issue | 是 |
 | 流水线 | CI job 与 anchor | 是 |
@@ -41,15 +70,16 @@ GAPD_LOCAL_AGENT=/path/to/dongjiagoushi/local-agent python3 -m admin --serve
 ## 信号灯
 
 ```bash
-bash tests/test_admin_console.sh
+bash tests/test_agent_gateway.sh      # 网关：6 组 39 条
+bash tests/test_admin_console.sh      # 管理台：4 组 24 条
 ```
 
-四组 24 条断言。无上游时第 3 组显式 **SKIP**（不是静默绿）。
-每条断言都做过变异验证——拆掉即转红，见 `docs/ADMIN-CONSOLE.md` 第 5 节。
+管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。两套断言都做过变异验证——
+拆掉即转红（网关 6 发变异全 RED，见 `docs/AGENT-ONBOARDING.md`；
+管理台 4 发见 `docs/ADMIN-CONSOLE.md` 第 5 节）。
 
 ## 与上游的关系
 
-本仓**不复制**上游代码。管理台只做「探测 + 转述」：
-零件在 `dongjiagoushi/local-agent/`，管理台只决定「能不能连上、怎么把它摊开给人看」。
+本仓**不复制**上游代码。管理台只做「探测 + 转述」；网关只做「协议」，两者都不 import 上游。
 M1–M6 的修法是 **patch 形态**（交上游 apply），本仓存 patch、不存实现——
 否则 patch 会失去落点，也就多出一个会漂移的事实源。

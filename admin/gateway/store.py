@@ -1,0 +1,358 @@
+# -*- coding: utf-8 -*-
+"""Agent 网关 · 存储层。
+
+自持一个 sqlite 库，**不依赖上游 dongjiagoushi** 的任何表/模块——
+这正是「解耦」的物理形态：网关的注册表是自己的，不是上游的一部分。
+
+四张表：
+
+    agents        注册表：一个 agent 一行，含状态、准入批次、能力声明
+    subscriptions 触发订阅：agent × 事件类型 × 匹配条件
+    messages      消息队列：网关投给 agent 的消息 + 投递/确认状态
+    audit         审计流水：append-only，改不动、删不掉（对齐本仓 M5 纪律）
+
+设计口径：
+  - 状态机收敛在 `AGENT_STATES`，非法跃迁硬拒（不静默改状态）；
+  - 审计 append-only：只 INSERT，没有 UPDATE/DELETE 入口；
+  - 「注册表是数据不是代码」——500 个 agent 靠 rules 批量写进来，不靠改源码。
+"""
+import json
+import os
+import sqlite3
+import threading
+import time
+import uuid
+
+# 生命周期：注册 → 待验 → 激活 → （暂停 ⇄ 激活）→ 退役
+# 说明：pending 需要规则层「放行」或人工激活才到 active；retired 是终态。
+AGENT_STATES = ("pending", "active", "suspended", "retired")
+
+# 合法跃迁表。任何不在表里的跃迁都被 `transition()` 硬拒。
+# 这是刻意的：状态机错了比状态机松了更难查。
+_TRANSITIONS = {
+    "pending":   {"active", "retired"},
+    "active":    {"suspended", "retired"},
+    "suspended": {"active", "retired"},
+    "retired":   set(),
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id     TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    project      TEXT NOT NULL,          -- 来源项目（不限于 dongjiagoushi）
+    endpoint     TEXT NOT NULL,          -- 回调地址（网关往这里投消息）
+    caps         TEXT NOT NULL DEFAULT '[]',  -- 能力声明 JSON 数组
+    tenant       TEXT NOT NULL DEFAULT 'default',
+    state        TEXT NOT NULL DEFAULT 'pending',
+    batch        TEXT NOT NULL DEFAULT '',    -- 准入批次（批量注册的分组）
+    secret       TEXT NOT NULL,               -- per-agent 凭据（投递签名用）
+    meta         TEXT NOT NULL DEFAULT '{}',
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agents_state  ON agents(state);
+CREATE INDEX IF NOT EXISTS idx_agents_tenant ON agents(tenant);
+CREATE INDEX IF NOT EXISTS idx_agents_batch  ON agents(batch);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    sub_id       TEXT PRIMARY KEY,
+    agent_id     TEXT NOT NULL,
+    event_type   TEXT NOT NULL,          -- 事件类型；'*' 表示全部
+    match        TEXT NOT NULL DEFAULT '{}',  -- 匹配条件（字段子集）
+    created_at   REAL NOT NULL,
+    UNIQUE(agent_id, event_type)
+);
+CREATE INDEX IF NOT EXISTS idx_subs_agent  ON subscriptions(agent_id);
+CREATE INDEX IF NOT EXISTS idx_subs_event  ON subscriptions(event_type);
+
+CREATE TABLE IF NOT EXISTS messages (
+    msg_id       TEXT PRIMARY KEY,
+    event_type   TEXT NOT NULL,
+    agent_id     TEXT NOT NULL,
+    payload      TEXT NOT NULL DEFAULT '{}',
+    status       TEXT NOT NULL DEFAULT 'queued',  -- queued|delivered|acked|failed
+    attempt      INTEGER NOT NULL DEFAULT 0,
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_msg_agent  ON messages(agent_id);
+CREATE INDEX IF NOT EXISTS idx_msg_status ON messages(status);
+
+CREATE TABLE IF NOT EXISTS audit (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at           REAL NOT NULL,
+    actor        TEXT NOT NULL,
+    action       TEXT NOT NULL,
+    subject      TEXT NOT NULL DEFAULT '',
+    detail       TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action);
+"""
+
+
+def now():
+    return time.time()
+
+
+def new_id(prefix):
+    return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+
+class Store:
+    """网关自持存储。线程安全（RLock），单进程多线程够用。"""
+
+    def __init__(self, path=None):
+        # 默认落在本仓 .gateway/ 下；:memory: 给测试用。
+        if path is None:
+            base = os.environ.get("GATEWAY_DB")
+            if base:
+                path = base
+            else:
+                root = os.path.dirname(os.path.dirname(os.path.dirname(
+                    os.path.abspath(__file__))))
+                d = os.path.join(root, ".gateway")
+                os.makedirs(d, exist_ok=True)
+                path = os.path.join(d, "gateway.sqlite3")
+        self.path = path
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
+
+    # ---- 底层 ----
+    def _q(self, sql, args=()):
+        with self._lock:
+            return self._conn.execute(sql, args).fetchall()
+
+    def _x(self, sql, args=()):
+        with self._lock:
+            cur = self._conn.execute(sql, args)
+            self._conn.commit()
+            return cur
+
+    def audit(self, actor, action, subject="", detail=None):
+        """审计流水：只追加。没有 update/delete 入口——这是刻意的。"""
+        self._x("INSERT INTO audit(at,actor,action,subject,detail) VALUES(?,?,?,?,?)",
+                (now(), actor, action, subject,
+                 json.dumps(detail or {}, ensure_ascii=False, default=str)))
+
+    def audit_tail(self, limit=50, action=None):
+        if action:
+            rows = self._q("SELECT * FROM audit WHERE action=? ORDER BY seq DESC LIMIT ?",
+                           (action, limit))
+        else:
+            rows = self._q("SELECT * FROM audit ORDER BY seq DESC LIMIT ?", (limit,))
+        return [self._audit_row(r) for r in rows]
+
+    @staticmethod
+    def _audit_row(r):
+        d = dict(r)
+        try:
+            d["detail"] = json.loads(d["detail"] or "{}")
+        except Exception:
+            pass
+        return d
+
+    # ---- agents ----
+    @staticmethod
+    def _agent_row(r):
+        if r is None:
+            return None
+        d = dict(r)
+        for k in ("caps", "meta"):
+            try:
+                d[k] = json.loads(d[k] or ("[]" if k == "caps" else "{}"))
+            except Exception:
+                pass
+        return d
+
+    def get_agent(self, agent_id, with_secret=False):
+        rows = self._q("SELECT * FROM agents WHERE agent_id=?", (agent_id,))
+        if not rows:
+            return None
+        d = self._agent_row(rows[0])
+        if not with_secret:
+            d.pop("secret", None)
+        return d
+
+    def find_agent_by_name(self, name, project=None):
+        if project is None:
+            rows = self._q("SELECT * FROM agents WHERE name=?", (name,))
+        else:
+            rows = self._q("SELECT * FROM agents WHERE name=? AND project=?",
+                           (name, project))
+        return [self._agent_row(r) for r in rows]
+
+    def add_agent(self, *, name, project, endpoint, caps=None, tenant="default",
+                  state="pending", batch="", secret=None, meta=None):
+        aid = new_id("agt")
+        secret = secret or uuid.uuid4().hex
+        t = now()
+        self._x(
+            "INSERT INTO agents(agent_id,name,project,endpoint,caps,tenant,state,"
+            "batch,secret,meta,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (aid, name, project, endpoint, json.dumps(caps or [], ensure_ascii=False),
+             tenant, state, batch, secret,
+             json.dumps(meta or {}, ensure_ascii=False), t, t))
+        return self.get_agent(aid, with_secret=True)
+
+    def list_agents(self, state=None, tenant=None, batch=None, project=None, limit=1000):
+        sql, args = "SELECT * FROM agents WHERE 1=1", []
+        if state:
+            sql += " AND state=?"; args.append(state)
+        if tenant:
+            sql += " AND tenant=?"; args.append(tenant)
+        if batch:
+            sql += " AND batch=?"; args.append(batch)
+        if project:
+            sql += " AND project=?"; args.append(project)
+        sql += " ORDER BY created_at DESC LIMIT ?"; args.append(limit)
+        return [self._agent_row(r) for r in self._q(sql, args)]
+
+    def count_agents(self, **kw):
+        rows = self.list_agents(limit=100000, **kw)
+        return len(rows)
+
+    def transition(self, agent_id, to_state, actor="system", reason=""):
+        """状态跃迁。非法跃迁返回 error，不改库（不静默）。"""
+        a = self.get_agent(agent_id)
+        if not a:
+            return None, f"agent 不存在：{agent_id}"
+        if to_state not in AGENT_STATES:
+            return None, f"未知状态：{to_state}"
+        frm = a["state"]
+        if to_state == frm:
+            return a, None
+        if to_state not in _TRANSITIONS.get(frm, set()):
+            return None, f"非法跃迁：{frm} → {to_state}"
+        self._x("UPDATE agents SET state=?,updated_at=? WHERE agent_id=?",
+                (to_state, now(), agent_id))
+        self.audit(actor, "agent.transition", agent_id,
+                   {"from": frm, "to": to_state, "reason": reason})
+        return self.get_agent(agent_id), None
+
+    def set_secret(self, agent_id, secret):
+        self._x("UPDATE agents SET secret=?,updated_at=? WHERE agent_id=?",
+                (secret, now(), agent_id))
+
+    def set_batch(self, agent_id, batch):
+        self._x("UPDATE agents SET batch=?,updated_at=? WHERE agent_id=?",
+                (batch, now(), agent_id))
+
+    # ---- subscriptions ----
+    def add_subscription(self, agent_id, event_type, match=None):
+        # 幂等：同一 agent × event_type 只一条，重复注册是覆盖而非重复
+        rows = self._q("SELECT * FROM subscriptions WHERE agent_id=? AND event_type=?",
+                       (agent_id, event_type))
+        if rows:
+            self._x("UPDATE subscriptions SET match=? WHERE sub_id=?",
+                    (json.dumps(match or {}, ensure_ascii=False), rows[0]["sub_id"]))
+            return self._sub_row(self._q("SELECT * FROM subscriptions WHERE sub_id=?",
+                                         (rows[0]["sub_id"],))[0])
+        sid = new_id("sub")
+        self._x("INSERT INTO subscriptions(sub_id,agent_id,event_type,match,created_at)"
+                " VALUES(?,?,?,?,?)",
+                (sid, agent_id, event_type,
+                 json.dumps(match or {}, ensure_ascii=False), now()))
+        return self._sub_row(self._q("SELECT * FROM subscriptions WHERE sub_id=?",
+                                     (sid,))[0])
+
+    @staticmethod
+    def _sub_row(r):
+        d = dict(r)
+        try:
+            d["match"] = json.loads(d["match"] or "{}")
+        except Exception:
+            pass
+        return d
+
+    def list_subscriptions(self, agent_id=None):
+        if agent_id:
+            rows = self._q("SELECT * FROM subscriptions WHERE agent_id=? ORDER BY created_at",
+                           (agent_id,))
+        else:
+            rows = self._q("SELECT * FROM subscriptions ORDER BY created_at")
+        return [self._sub_row(r) for r in rows]
+
+    def remove_subscription(self, agent_id, event_type=None):
+        if event_type:
+            cur = self._x("DELETE FROM subscriptions WHERE agent_id=? AND event_type=?",
+                          (agent_id, event_type))
+        else:
+            cur = self._x("DELETE FROM subscriptions WHERE agent_id=?", (agent_id,))
+        return cur.rowcount
+
+    # ---- messages ----
+    def enqueue(self, agent_id, event_type, payload=None):
+        mid = new_id("msg")
+        t = now()
+        self._x("INSERT INTO messages(msg_id,event_type,agent_id,payload,status,"
+                "attempt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (mid, event_type, agent_id,
+                 json.dumps(payload or {}, ensure_ascii=False, default=str),
+                 "queued", 0, t, t))
+        return self.get_message(mid)
+
+    @staticmethod
+    def _msg_row(r):
+        if r is None:
+            return None
+        d = dict(r)
+        try:
+            d["payload"] = json.loads(d["payload"] or "{}")
+        except Exception:
+            pass
+        return d
+
+    def get_message(self, msg_id):
+        rows = self._q("SELECT * FROM messages WHERE msg_id=?", (msg_id,))
+        return self._msg_row(rows[0]) if rows else None
+
+    def list_messages(self, agent_id=None, status=None, limit=200):
+        sql, args = "SELECT * FROM messages WHERE 1=1", []
+        if agent_id:
+            sql += " AND agent_id=?"; args.append(agent_id)
+        if status:
+            sql += " AND status=?"; args.append(status)
+        sql += " ORDER BY created_at DESC LIMIT ?"; args.append(limit)
+        return [self._msg_row(r) for r in self._q(sql, args)]
+
+    def set_message_status(self, msg_id, status, bump_attempt=False):
+        if bump_attempt:
+            self._x("UPDATE messages SET status=?,attempt=attempt+1,updated_at=?"
+                    " WHERE msg_id=?", (status, now(), msg_id))
+        else:
+            self._x("UPDATE messages SET status=?,updated_at=? WHERE msg_id=?",
+                    (status, now(), msg_id))
+        return self.get_message(msg_id)
+
+    # ---- 俯瞰 ----
+    def overview(self):
+        agents = self.list_agents(limit=100000)
+        by_state = {}
+        for a in agents:
+            by_state[a["state"]] = by_state.get(a["state"], 0) + 1
+        subs = self.list_subscriptions()
+        msgs = self.list_messages(limit=100000)
+        by_msg = {}
+        for m in msgs:
+            by_msg[m["status"]] = by_msg.get(m["status"], 0) + 1
+        batches = {}
+        for a in agents:
+            if a["batch"]:
+                batches[a["batch"]] = batches.get(a["batch"], 0) + 1
+        return {
+            "agents": {"total": len(agents), "by_state": by_state,
+                       "by_batch": batches,
+                       "tenants": sorted({a["tenant"] for a in agents})},
+            "subscriptions": len(subs),
+            "messages": {"total": len(msgs), "by_status": by_msg},
+            "db": self.path,
+        }

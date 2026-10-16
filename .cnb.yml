@@ -1,9 +1,9 @@
 # ============================================================
 # piliangzijiedan-dong · 流水线
 # ------------------------------------------------------------
-# 本仓是「交付物仓」：报告 / patch / 复现脚本 + 管理台。
+# 本仓是「交付物仓 + 管理台 + Agent 网关」。
 # 本文件只挂能在**无上游 local-agent** 的前提下跑的东西——
-# 挂不上的不假装挂上（有源那半，得先有 GAPD_LOCAL_AGENT 指过去）。
+# 挂不上的不假装挂上（管理台有源那半，得先有 GAPD_LOCAL_AGENT 指过去）。
 # ============================================================
 
 main:
@@ -25,6 +25,23 @@ main:
             python3 -m admin | head -20
             python3 -m admin --render --out /tmp/admin.html
             test -s /tmp/admin.html && echo "  ✅ HTML 可渲染（$(wc -c </tmp/admin.html) 字节）"
+
+    - name: agent gateway signal lights
+      docker:
+        image: python:3.11
+      stages:
+        - name: agent gateway test
+          # 信号灯：注册/准入规则/生命周期/触发消息/路由中间件/批量接入。
+          # 完全自持（自己的 sqlite），**不依赖上游 local-agent**，纯标准库。
+          script: |
+            set -e
+            echo "==== Agent 网关信号灯 ===="
+            bash tests/test_agent_gateway.sh
+            echo ""
+            echo "==== CLI 可跑性 ===="
+            export GATEWAY_DB=/tmp/gw_ci.sqlite3
+            python3 -m admin.gateway --overview | head -20
+            python3 -m admin.gateway --endpoints | head -30
 
 $:
   issue.comment@npc:

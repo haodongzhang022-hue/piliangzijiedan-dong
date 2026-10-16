@@ -1,0 +1,273 @@
+# -*- coding: utf-8 -*-
+"""Agent 网关 · 业务处理层。
+
+把「一次调用」翻译成「存储 + 规则 + 审计」的具体动作。路由层只负责把 HTTP
+请求喂进来，业务语义全在这里。这样同一套业务既能走 HTTP，也能被管理台/CLI
+直接调用（测试就不必起端口）。
+"""
+from . import rules as _rules
+from .store import Store
+
+
+class GatewayError(Exception):
+    """带 HTTP 语义的业务错误。code 是建议的状态码。"""
+
+    def __init__(self, message, code=400, extra=None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.extra = extra or {}
+
+    def to_dict(self):
+        d = {"ok": False, "error": self.message}
+        d.update(self.extra)
+        return d
+
+
+class Gateway:
+    """网关业务门面。一个进程一个实例（持 Store）。"""
+
+    def __init__(self, store=None, ruleset=None):
+        self.store = store or Store()
+        self.ruleset = ruleset  # None = 用 rules.load_rules()
+
+    # ---------------- 注册 ----------------
+    def register(self, req, actor="external"):
+        """单个 agent 注册。
+
+        流程：完整性检查 → 规则裁决 → 落库 → 审计 → 返回凭据。
+        规则判 deny 直接拒（不落库）；判 pending 落库但**不激活**（等人工）。
+        """
+        req = dict(req or {})
+        # 硬 422：字段**根本没给**（None/缺失）——连规则都无从判起。
+        # 字段给了但是空串/空白，交给规则层（deny-empty）判——这样规则可解释、可测。
+        for f in ("name", "project", "endpoint"):
+            if f not in req or req.get(f) is None:
+                raise GatewayError(f"缺必填字段：{f}", code=422,
+                                   extra={"field": f})
+        existing = self.store.list_agents(limit=100000)
+        # 同名同项目重复注册 → 幂等返回既有（不制造重复身份）
+        dup = self.store.find_agent_by_name(req["name"], req["project"])
+        if dup:
+            a = dup[0]
+            return {"ok": True, "idempotent": True,
+                    "agent": a, "note": "同名同项目已注册，返回既有 agent"}
+
+        verdict = _rules.evaluate(req, self.ruleset, existing=existing)
+        if not verdict["admit"]:
+            self.store.audit(actor, "agent.reject", req.get("name", ""),
+                             {"rule": verdict["rule"], "reason": verdict["reason"]})
+            raise GatewayError(
+                f"准入被拒：{verdict['reason']}", code=403,
+                extra={"rule": verdict["rule"], "verdict": verdict})
+
+        agent = self.store.add_agent(
+            name=req["name"], project=req["project"],
+            endpoint=req["endpoint"], caps=req.get("caps") or [],
+            tenant=req.get("tenant") or "default",
+            state=verdict["state"], batch=req.get("batch") or "",
+            meta=req.get("meta") or {})
+        self.store.audit(actor, "agent.register", agent["agent_id"],
+                         {"rule": verdict["rule"], "state": verdict["state"],
+                          "project": agent["project"]})
+        # 注册时可一并声明订阅（一次调用即完成「接入 + 订阅」）
+        for sub in req.get("subscriptions") or []:
+            self.store.add_subscription(agent["agent_id"],
+                                        sub.get("event_type", "*"),
+                                        sub.get("match") or {})
+            self.store.audit(actor, "agent.subscribe", agent["agent_id"],
+                             {"event_type": sub.get("event_type", "*")})
+        return {"ok": True, "agent": agent, "verdict": verdict,
+                "credential": {"agent_id": agent["agent_id"],
+                               "secret": agent["secret"]}}
+
+    def register_batch(self, requests, actor="external", dry_run=False,
+                       batch=None):
+        """批量注册 —— 500 个 agent 的主入口。
+
+        先对全批做**一次联合裁决**（同批互相计入限流），再逐个落库。
+        `dry_run=True` 只出预演报告，不写库（先看再写）。
+        """
+        requests = list(requests or [])
+        if not requests:
+            raise GatewayError("空批次", code=422)
+        plan = _rules.batch_plan(requests, self.ruleset,
+                                 existing=self.store.list_agents(limit=100000))
+        if dry_run:
+            return {"ok": True, "dry_run": True, "plan": plan,
+                    "summary": plan["summary"]}
+        batch = batch or _auto_batch(requests)
+        created, rejected = [], []
+        for item in plan["results"]:
+            req = dict(item["request"])
+            v = item["verdict"]
+            if not v["admit"]:
+                rejected.append({"name": req.get("name"),
+                                 "project": req.get("project"),
+                                 "rule": v["rule"], "reason": v["reason"]})
+                self.store.audit(actor, "agent.reject", req.get("name", ""),
+                                 {"rule": v["rule"], "reason": v["reason"],
+                                  "batch": batch})
+                continue
+            req["batch"] = batch
+            try:
+                out = self.register(req, actor=actor)
+            except GatewayError as e:
+                rejected.append({"name": req.get("name"),
+                                 "project": req.get("project"),
+                                 "reason": e.message})
+                continue
+            if not out.get("idempotent"):
+                self.store.set_batch(out["agent"]["agent_id"], batch)
+            created.append(out["agent"])
+        self.store.audit(actor, "agent.register.batch", batch,
+                         {"created": len(created), "rejected": len(rejected),
+                          "summary": plan["summary"]})
+        return {"ok": True, "batch": batch, "created": created,
+                "rejected": rejected,
+                "summary": {"created": len(created), "rejected": len(rejected),
+                            **{f"plan_{k}": v for k, v in plan["summary"].items()}}}
+
+    # ---------------- 生命周期 ----------------
+    def activate(self, agent_id, actor="external", secret=None):
+        self._auth(agent_id, secret)
+        a, err = self.store.transition(agent_id, "active", actor, "激活")
+        if err:
+            raise GatewayError(err, code=409)
+        return {"ok": True, "agent": a}
+
+    def suspend(self, agent_id, reason="", actor="external", secret=None):
+        self._auth(agent_id, secret)
+        a, err = self.store.transition(agent_id, "suspended", actor, reason)
+        if err:
+            raise GatewayError(err, code=409)
+        return {"ok": True, "agent": a}
+
+    def retire(self, agent_id, reason="", actor="external", secret=None):
+        self._auth(agent_id, secret)
+        a, err = self.store.transition(agent_id, "retired", actor, reason)
+        if err:
+            raise GatewayError(err, code=409)
+        # 退役即清理订阅，避免退役 agent 继续收消息
+        n = self.store.remove_subscription(agent_id)
+        self.store.audit(actor, "agent.retire.cleanup", agent_id,
+                         {"subscriptions_removed": n})
+        return {"ok": True, "agent": a, "subscriptions_removed": n}
+
+    def get_agent(self, agent_id):
+        a = self.store.get_agent(agent_id)
+        if not a:
+            raise GatewayError("agent 不存在", code=404)
+        a["subscriptions"] = self.store.list_subscriptions(agent_id)
+        return {"ok": True, "agent": a}
+
+    def list_agents(self, **kw):
+        return {"ok": True, "agents": self.store.list_agents(**kw),
+                "overview": self.store.overview()}
+
+    # ---------------- 订阅 ----------------
+    def subscribe(self, agent_id, event_type, match=None, secret=None):
+        self._auth(agent_id, secret)
+        a = self.store.get_agent(agent_id)
+        if a["state"] == "retired":
+            raise GatewayError("已退役 agent 不能再订阅", code=409)
+        sub = self.store.add_subscription(agent_id, event_type, match)
+        self.store.audit("external", "agent.subscribe", agent_id,
+                         {"event_type": event_type})
+        return {"ok": True, "subscription": sub}
+
+    def unsubscribe(self, agent_id, event_type=None, secret=None):
+        self._auth(agent_id, secret)
+        n = self.store.remove_subscription(agent_id, event_type)
+        return {"ok": True, "removed": n}
+
+    def list_subscriptions(self, agent_id=None):
+        return {"ok": True, "subscriptions": self.store.list_subscriptions(agent_id)}
+
+    # ---------------- 触发 + 消息 ----------------
+    def trigger(self, event_type, payload=None, actor="external"):
+        """触发一个事件。
+
+        网关按订阅把事件**扇出**给所有匹配的 active agent，每人一条消息入队。
+        这就是「触发机制 + 消息机制」的合流点：
+            event_type → 订阅匹配 → 消息入队 → （投递/确认）
+        """
+        payload = payload or {}
+        subs = self.store.list_subscriptions()
+        targets = []
+        for s in subs:
+            if s["event_type"] != "*" and s["event_type"] != event_type:
+                continue
+            if not _match_payload(s.get("match") or {}, payload):
+                continue
+            a = self.store.get_agent(s["agent_id"])
+            if not a or a["state"] != "active":
+                continue  # 只投给激活态；pending/suspended 收不到（不假投）
+            targets.append(a)
+        msgs = []
+        for a in targets:
+            m = self.store.enqueue(a["agent_id"], event_type, payload)
+            msgs.append(m)
+        self.store.audit(actor, "event.trigger", event_type,
+                         {"payload": payload, "matched": len(msgs),
+                          "agents": [m["agent_id"] for m in msgs]})
+        return {"ok": True, "event_type": event_type, "dispatched": len(msgs),
+                "messages": msgs, "skipped_inactive": len(subs) - len(targets)}
+
+    def pull(self, agent_id, limit=50, secret=None):
+        """agent 主动拉自己的待投消息（pull 模式，长轮询的简化版）。"""
+        self._auth(agent_id, secret)
+        queued = [m for m in self.store.list_messages(agent_id, status="queued",
+                                                       limit=limit)]
+        for m in queued:
+            self.store.set_message_status(m["msg_id"], "delivered", bump_attempt=True)
+        return {"ok": True, "messages": queued, "count": len(queued)}
+
+    def ack(self, agent_id, msg_id, ok=True, note="", secret=None):
+        self._auth(agent_id, secret)
+        m = self.store.get_message(msg_id)
+        if not m or m["agent_id"] != agent_id:
+            raise GatewayError("消息不存在或不属于该 agent", code=404)
+        st = "acked" if ok else "failed"
+        m = self.store.set_message_status(msg_id, st)
+        self.store.audit("external", "message.ack", msg_id,
+                         {"ok": ok, "note": note, "agent_id": agent_id})
+        return {"ok": True, "message": m}
+
+    def messages(self, agent_id=None, status=None, limit=100):
+        return {"ok": True, "messages": self.store.list_messages(agent_id, status, limit)}
+
+    # ---------------- 审计 ----------------
+    def audit_tail(self, limit=50, action=None):
+        return {"ok": True, "audit": self.store.audit_tail(limit, action)}
+
+    def overview(self):
+        return {"ok": True, "overview": self.store.overview(),
+                "rules": [r.get("id") for r in _rules.load_rules(self.ruleset)]}
+
+    # ---------------- 内部 ----------------
+    def _auth(self, agent_id, secret):
+        """凭据校验。secret 为 None 时（管理面/CLI 调用）跳过——
+        但 HTTP 外部入口会强制带上，见 router。"""
+        if secret is None:
+            return
+        a = self.store.get_agent(agent_id, with_secret=True)
+        if not a:
+            raise GatewayError("agent 不存在", code=404)
+        if a["secret"] != secret:
+            raise GatewayError("凭据不符", code=401)
+
+
+def _match_payload(match, payload):
+    """订阅的 payload 匹配：match 是 payload 的字段子集（浅比较）。"""
+    for k, v in (match or {}).items():
+        if payload.get(k) != v:
+            return False
+    return True
+
+
+def _auto_batch(requests):
+    import time
+    projects = sorted({r.get("project", "?") for r in requests})
+    tag = projects[0] if len(projects) == 1 else f"multi{len(projects)}"
+    return f"batch-{tag}-{int(time.time())}"
