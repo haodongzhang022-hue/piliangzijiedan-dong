@@ -1,0 +1,37 @@
+# ============================================================
+# piliangzijiedan-dong · 流水线
+# ------------------------------------------------------------
+# 本仓是「交付物仓」：报告 / patch / 复现脚本 + 管理台。
+# 本文件只挂能在**无上游 local-agent** 的前提下跑的东西——
+# 挂不上的不假装挂上（有源那半，得先有 GAPD_LOCAL_AGENT 指过去）。
+# ============================================================
+
+main:
+  push:
+    - name: admin console signal lights
+      docker:
+        image: python:3.11
+      stages:
+        - name: admin console test
+          # 信号灯：管理台结构 / 无源降级 / 渲染 / JSON 接口。
+          # 第 3 组（有源真跑）在无上游时 **SKIP 并照常放行**，但会显式打印 SKIP——
+          # 没跑就说没跑，不静默绿。
+          script: |
+            set -e
+            echo "==== 管理台信号灯（无源组） ===="
+            bash tests/test_admin_console.sh
+            echo ""
+            echo "==== 静态可跑性 ===="
+            python3 -m admin | head -20
+            python3 -m admin --render --out /tmp/admin.html
+            test -s /tmp/admin.html && echo "  ✅ HTML 可渲染（$(wc -c </tmp/admin.html) 字节）"
+
+$:
+  issue.comment@npc:
+    - name: architect npc
+      stages:
+        - name: npc go
+          type: npc:go
+          options:
+            role: "架构·秘书"
+            model: deepseek-v4-flash

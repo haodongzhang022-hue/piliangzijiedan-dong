@@ -1,0 +1,186 @@
+# 管理台（admin console）· 一个页面，下面是子页面
+
+> 触发：Issue #32「继续开发完善，后面我是希望他能当一个页面，
+> 放入管理页面下当一个子页面，方便跨平台管理信息」。
+> 交付物：`admin/`（外壳 + 子页面注册表 + 数据源探测）+ `tests/test_admin_console.sh`。
+> 本文只讲**代码机制**：谁在跑、数据从哪来、坏了怎么看出来。
+
+---
+
+## 1. 它是什么，不是什么
+
+**是**：一个能起 HTTP、能出 HTML、能出 JSON 的**管理壳**。
+侧边栏挂子页面；子页面**新增一个文件就出现**，不用改外壳。
+
+**不是**：不是 `dongjiagoushi/local-agent/` 的替代品。
+`dispatcher`、`collab`、`entries` 这些零件在上游，本仓没有也不需要它们。
+管理台**只探测 + 转述**：连上就出真数据，连不上就写清楚缺什么。
+
+这条边界是硬的，理由有三：
+
+1. 本仓是**交付物仓**（报告 / patch / 复现脚本），重建一套 local-agent 等于制造第二个事实源；
+2. 上游 M1–M6 的修法形态就是 **patch**（交上游 apply），本仓复制一份会让 patch 失去落点；
+3. 「管理台能不能显示」与「能力有没有」是两件事，混在一起就再也说不清谁坏了。
+
+---
+
+## 2. 分层与运行
+
+```
+admin/
+├── __init__.py        包入口（导出 console/source/subpages）
+├── __main__.py        python3 -m admin
+├── console.py         外壳：HTML 渲染 + hash 路由 + 动作白名单 + HTTP 服务
+├── source.py          数据源：探测上游模块 + 把它的自报状态取出来
+├── render.py          渲染原语：block/table/section/note/kv/toolbar
+└── subpages/          子页面：**一个文件一个页**
+    ├── __init__.py    SubPage 声明 + 注册表（收集各文件的 PAGE）
+    ├── overview.py    总览：连上什么、连不上什么
+    ├── dispatch.py    调度中枢：队列 / 驳回 / 人工闸门
+    ├── collab.py      协作引擎：loc:// 实体 / 空间 / 版本
+    ├── roles.py       团队名册（读 team.yaml）
+    ├── capabilities.py 能力索引（读上游 CAPABILITY_INDEX.md）
+    ├── pipelines.py   流水线（读上游 .cnb.yml 的 job/anchor）
+    └── deliverables.py 交付物（读本仓 docs/research + scripts，**不依赖上游**）
+```
+
+依赖是单向的：`console → subpages → source`。子页面之间不互相 import。
+
+跑起来：
+
+```bash
+python3 -m admin                              # 看一眼：连上没、有哪几页
+python3 -m admin --serve --port 8090          # 起管理台
+python3 -m admin --render --out /tmp/a.html   # 出静态单文件（可丢给任何平台）
+python3 -m admin --json                       # 全量状态 JSON（跨平台管理用这个）
+python3 -m admin --act refresh                # 跑一个控制动作
+python3 -m admin --registry                   # 子页面注册表
+```
+
+上游在哪由 `GAPD_LOCAL_AGENT` 指定：
+
+```bash
+GAPD_LOCAL_AGENT=/path/to/dongjiagoushi/local-agent python3 -m admin --serve
+```
+
+### 2.1 接口（跨平台管理要的是接口，不只是网页）
+
+| 路由 | 方法 | 说明 |
+|---|---|---|
+| `/` | GET | 管理台 HTML（单文件，hash 路由切子页面） |
+| `/api/state` | GET | 全量状态 JSON：`nav` + `pages[].blocks` + `capabilities` + `actions` |
+| `/api/act` | POST | 控制动作，body `{"action": "..."}` |
+
+页面数据是**结构化区块**（`table` / `note` / `kv` / `section` / `toolbar`），不是拼好的 HTML。
+所以同一份数据能出 HTML、能出 JSON、能被测试断言——不用为每种消费方改一遍渲染。
+
+### 2.2 动作白名单
+
+动作**只能**是 `console.ACTIONS` 里的四个：
+
+| action | 作用 |
+|---|---|
+| `dispatch.scan` | 让上游 `Dispatcher.scan_once()` 扫一轮事件源 |
+| `dispatch.drain` | 放行上游 Action 队列里的 auto 意图 |
+| `open.webui` | 给出上游实时面板地址（本台不重复实现 webui） |
+| `refresh` | 重采运行态（本台无缓存） |
+
+页面只**声明**想做什么，能不能做由外壳判。副作用点集中在一处，
+不散进子页面——否则「加个子页面」就成了「加个能写库的入口」。
+
+---
+
+## 3. 三类「空」必须分清
+
+这是这套东西最容易做错、也最费事的地方。三种情况**看起来都是空表**，
+但修法完全不同，混在一起就会误报：
+
+| 现象 | 真相 | 页面怎么写 | 怎么修 |
+|---|---|---|---|
+| `source.present == false` | **无源**：上游不在 | 「无源：上游 X 不可用」+ 指路上游 | 设 `GAPD_LOCAL_AGENT` |
+| `db_uninit == true` | **没上电**：模块在，库没建表 | 「模块在但库未初始化」 | 跑一次 `schema.init_schema()` |
+| 表有、行为空 | **真没数据** | 「表存在但无数据——不是无源」 | 等事件进来 |
+
+判据落在 `source.py`：`no such table` / `does not exist` → 归第二类，
+其余取数异常归第一类。测试 3.5 专门锁这条：
+
+> **有源（`available=True`）时，页面里不得出现「无源：上游…」的措辞。**
+
+这条断言是变异测出来的——最早版本把「没建表」写成「无源」，
+页面看着没崩，但把「去配环境」误导成了「去接线上游」。
+
+---
+
+## 4. 边界与缺口（写在这里，不留给下一个人猜）
+
+管理台**没有**做的事，以及该去哪儿做：
+
+| 缺口 | 该去哪儿 |
+|---|---|
+| 无鉴权、无 TLS | 要对外就得前面套反向代理；本台定位为**本机/内网**俯瞰面 |
+| 无落盘、无历史 | 历史在上游数据层（`data/`）。本台是**实时视图**，不做第二个存储 |
+| 事件流明细 | 上游 `dispatcher.webui` 已经有实时面板，用 `open.webui` 跳过去 |
+| 协作写动作（登记实体/提交） | 上游 `collab.engine` 的写路径有 ACL，不该绕过它从页面直写 |
+| 图形 / 拓扑图 | 当前只出表。上游 `docs/DASHBOARD.md` 的 Mermaid 是另一条线 |
+
+**为什么不直接把页面嵌进上游？**
+因为本仓与上游是两个仓库、两条发布节奏。管理台做成**独立可移植的一层**，
+上游愿收就整个搬过去（`admin/` 目录自包含），不愿收也能在本仓当观测面用。
+
+---
+
+## 5. 信号灯
+
+```bash
+bash tests/test_admin_console.sh                            # 无源组
+GAPD_LOCAL_AGENT=/path/to/.../local-agent \
+  bash tests/test_admin_console.sh                          # 全绿（含「有源真跑」组）
+```
+
+四组 24 条：
+
+| 组 | 测什么 | 无上游时 |
+|---|---|---|
+| 1 静态结构 | 包/入口/注册表/白名单/排序/能力矩阵判据 | 跑 |
+| 2 无源降级 | 显式 env 优先、不崩、明说无源、写动作被拒 | 跑 |
+| 3 有源真跑 | 能力矩阵、名册、能力索引、流水线、空态不混淆 | **SKIP**（显式打印） |
+| 4 渲染与动作 | HTML 结构、JSON 接口、交付物页自证 | 跑 |
+
+**第 3 组是 SKIP 不是 PASS。** 没上游就说没跑，不静默绿——
+静默绿是本套东西最想避免的东西。
+
+### 5.1 变异结果（每条断言都得有牙齿）
+
+写了但锁不住的断言 = 假绿。所以逐条拆过：
+
+| 变异 | 拆掉什么 | 结果 |
+|---|---|---|
+| MUT-1 | `local_agent_dir()` 的「显式 env 优先」 | **RED** 2.0 |
+| MUT-2 | `console.ACTIONS` 白名单校验 | **RED** 1.6 |
+| MUT-3 | 子页面按 `order` 排序 | **RED** 1.7 |
+| MUT-4 | 能力矩阵的签名函数冒烟（模块在、接口没有） | **RED** 3.1b |
+
+**MUT-1 踩过的坑（记下来）**：最早 2.0 只是「`GAPD_LOCAL_AGENT` 指空目录 → 应为无源」。
+拆掉「显式优先」后它**照样通过**——因为本机本来也没有可被兜底发现的 local-agent，
+两种实现给出同一个结果。**断言正确 ≠ 断言有鉴别力。**
+修法是人为构造分歧：临时目录里真放一份 local-agent，同时 env 指空目录；
+实现正确时空目录赢（`present=False`），实现退化时临时目录被找到（`present=True`）→ 转红。
+
+**MUT-4 同理**：`available` 原本只看 `module is not None`，
+而空壳模块也「不是 None」。改成「import 成功 **且** 带签名函数」后，
+空壳会掉到 `0/10`，被 3.1b 抓住。
+
+---
+
+## 6. 索引
+
+| 产物 | 位置 |
+|---|---|
+| 管理台外壳 | `admin/console.py` |
+| 数据源探测 | `admin/source.py` |
+| 子页面注册表 | `admin/subpages/__init__.py` |
+| 信号灯 | `tests/test_admin_console.sh` |
+| 上游调度中枢 | `dongjiagoushi:local-agent/dispatcher/` |
+| 上游协作引擎 | `dongjiagoushi:local-agent/collab/` |
+| 上游聚合控制页 | `dongjiagoushi:local-agent/entries/dashboard.py` |
+| 上游实时面板 | `dongjiagoushi:local-agent/dispatcher/webui.py` |
