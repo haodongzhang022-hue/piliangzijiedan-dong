@@ -737,6 +737,52 @@ print("OK")
 PY
 [ $? -eq 0 ] && ok "7.2 真端口：5 类响应都有形状（含 401 未鉴权 / 400 / 403 / 404）" || bad "7.2 HTTP 响应形状不对"
 
+echo "== 第 8 组：签名口径的「文档承诺 ↔ 代码实现」一致性 =="
+# 手册 §6.6 承诺了三件事，凡是承诺就都要能被验，否则下一位会照着错的写客户端。
+
+"$PY" - > "$OUT" 2>&1 <<'PY2'
+import os, sys
+sys.path.insert(0, os.getcwd())
+from admin.gateway import signing as sg, auth
+
+# 8.1 agent 自签：手册说「HMAC 密钥 = salt$sha256(salt|gk_)」，代码必须是同一个
+gk = "gk_" + "ab" * 16
+salt = "0011223344556677"
+mat = sg.key_digest(gk, salt)
+assert mat == auth.hash_secret(gk, salt), "key_digest 与库里的哈希算法不一致"
+hdr = sg.sign(gk, "GET", "/x", None, key_id=f"agent:agt_1@{salt}")
+v = auth._verify_by_hash(auth.hash_secret(gk, salt), hdr, "GET", "/x", None)
+assert v["ok"], f"agent 自签验不过：{v['reason']}"
+print("OK 8.1")
+
+# 8.2 query 进签名：两种写法（带参 / 排序打乱）必须签出同一串；缺 query 必须不同
+a = sg.string_to_sign("GET", "/x?b=2&a=1", None, 1, "n" * 8)
+b = sg.string_to_sign("GET", "/x?a=1&b=2", None, 1, "n" * 8)
+c = sg.string_to_sign("GET", "/x", None, 1, "n" * 8)
+assert a == b, "query 顺序不同签出不同串（客户端与服务端会分叉）"
+assert a != c, "带 query 与不带 query 签出同一串（参数没被保护）"
+print("OK 8.2")
+
+# 8.3 `ak_` 不能当签名密钥：必须明确返回「这条路走不通」，而不是硬签出坏头
+kid, key = sg.signing_material("ak_" + "cd" * 16, "agt_1", salt)
+assert kid is None and key is None, f"ak_ 被当成签名密钥了：{kid}"
+print("OK 8.3")
+
+# 8.4 key_id 的整串形状（手册让对接方「原样照抄」）
+assert sg.parse_agent_key_id(f"agent:agt_1@{salt}") == "agt_1"
+assert sg.parse_agent_salt(f"agent:agt_1@{salt}") == salt
+assert sg.parse_agent_key_id("operator") is None
+print("OK 8.4")
+PY2
+if grep -q "^OK 8\.1" "$OUT" && grep -q "^OK 8\.4" "$OUT"; then
+  ok "8.1 agent 自签口径与手册一致（key_digest == 库里的 salt\$sha256）"
+  ok "8.2 query 进签名（顺序无关、缺参不同）"
+  ok "8.3 ak_ 不被当作签名密钥（提前说清，而非签出坏头）"
+  ok "8.4 key_id 整串可解析（agent:<id>@<salt>）"
+else
+  bad "8 签名口径与手册不一致"; cat "$OUT"
+fi
+
 echo
 echo "==== 结果：✅ $pass / ❌ $fail ===="
 [ "$fail" -eq 0 ] || { echo "❌ 信号灯 RED"; exit 1; }

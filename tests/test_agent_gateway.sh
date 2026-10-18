@@ -433,6 +433,40 @@ try:
 finally:
     _srv.shutdown()
 
+# ---------- 组 10c：队列语义与参数校验（对端要靠这两条对齐） ----------
+# 这一组是「本地中控接上去之后能不能按预期工作」的判据：
+# 订单来了要**按到达顺序**被处理，参数写错要说是参数错（422），不是服务端 500。
+
+s, b = call("POST", "/api/v1/agents", {"name": "fifo-1", "project": "piliangzijiedan-dong",
+                                        "endpoint": "http://h/f1",
+                                        "subscriptions": [{"event_type": "order.created"}]})
+_fid = b["agent"]["agent_id"]
+_fsec = ((b or {}).get("credential") or {}).get("secret", "")
+for i in range(3):
+    call("POST", "/api/v1/events", {"event_type": "order.created",
+                                    "payload": {"order_id": f"o-{i}"}})
+s, b = call("GET", f"/api/v1/agents/{_fid}/messages", query={"limit": "10"},
+            headers={"X-Agent-Id": _fid, "X-Agent-Secret": _fsec})
+_ids = [m["payload"]["order_id"] for m in (b or {}).get("messages", [])]
+check(_ids == ["o-0", "o-1", "o-2"],
+      "10c.1 队列先入先出（先触发的订单先被拉走，不是最新优先）",
+      str(_ids))
+
+s, b = call("GET", "/api/v1/messages", query={"limit": "abc"})
+check(s == 422 and "整数" in (b or {}).get("error", ""),
+      "10c.2 limit 写错 → 422（说清是参数错；不是 500「服务端故障」）",
+      f"{s} {(b or {}).get('error', '')[:60]}")
+
+s, b = call("GET", "/api/v1/audit", query={"limit": "-1"})
+check(s == 422,
+      "10c.3 负数 limit → 422（sqlite 的 LIMIT -1 是「不限」，等于绕过上限）",
+      f"{s} {(b or {}).get('error', '')[:60]}")
+
+s, b = call("GET", "/api/v1/agents", query={"limit": "999999"})
+check(s == 422,
+      "10c.4 超上限 limit → 422（一次拉全库会把内存打满）",
+      f"{s} {(b or {}).get('error', '')[:60]}")
+
 # ---------- 组 11：审计留痕 ----------
 s, b = call("GET", "/api/v1/audit", query={"limit": "300"})
 acts = [x["action"] for x in b["audit"]]

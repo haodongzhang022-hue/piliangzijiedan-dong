@@ -10,6 +10,33 @@ from . import rules as _rules  # noqa: E402
 from .store import Store
 
 
+def _credential_payload(agent):
+    """注册 / 轮换响应里的凭据包。**明文只此一次**，所以这里必须一次给全：
+
+    - `secret`      -> `X-Agent-Secret`（调自己那些接口的钥匙）
+    - `signing_key` -> `gk_`，签请求用
+    - `key_id`      -> 签名头里**原样填**的串：`agent:<agent_id>@<salt>`
+
+    `key_id` 里带盐不是画蛇添足：库里那行是 `salt$sha256(salt|gk_)`，
+    盐只在服务端，客户端要算出同一串 HMAC 密钥就得知道它。
+    把整串给出去，对接方就不必自己拼、也不会因为少拼盐而永远 `bad_sig`。
+    """
+    aid = agent.get("agent_id", "")
+    fp = _auth.fingerprint(agent.get("signing_key", ""))
+    # 盐只能取 `_signing_key_salt`（落库时那一行的盐）。
+    # 别在这里 `hash_secret(signing_key)` 现算——盐是随机的，现算出来的是**另一把**，
+    # 客户端按它算 HMAC，服务端用库里那行复算，永远 bad_sig（实跑踩过一次）。
+    salt = agent.get("_signing_key_salt", "")
+    return {"agent_id": aid,
+            "secret": agent.get("secret", ""),
+            "secret_fp": agent.get("secret_fp", ""),
+            "signing_key": agent.get("signing_key", ""),
+            "signing_key_fp": fp,
+            "key_id": f"agent:{aid}@{salt}" if salt else f"agent:{aid}",
+            "note": ("明文只此一次；库里存的是哈希。secret 用于 X-Agent-Secret，"
+                     "signing_key(gk_) + key_id 用于请求签名（两把分开）")}
+
+
 class GatewayError(Exception):
     """带 HTTP 语义的业务错误。code 是建议的状态码。"""
 
@@ -99,15 +126,7 @@ class Gateway:
             self.store.audit(actor, "agent.subscribe", agent["agent_id"],
                              {"event_type": sub.get("event_type", "*")})
         return {"ok": True, "agent": agent, "verdict": verdict,
-                "credential": {"agent_id": agent["agent_id"],
-                               "secret": agent["secret"],
-                               "secret_fp": agent.get("secret_fp", ""),
-                               "signing_key": agent.get("signing_key", ""),
-                               "signing_key_fp": _auth.fingerprint(
-                                   agent.get("signing_key", "")),
-                               "note": "明文只此一次；库里存的是哈希。"
-                                       "secret 用于 X-Agent-Secret，"
-                                       "signing_key 用于请求签名（两把分开）"}}
+                "credential": _credential_payload(agent)}
 
     def register_batch(self, requests, actor="operator", dry_run=False,
                        batch=None):
@@ -208,8 +227,11 @@ class Gateway:
                                "signing_key": plain["signing_key"],
                                "signing_key_fp": _auth.fingerprint(
                                    plain["signing_key"]),
+                               # key_id 里带新盐：只换密钥不换盐 = 照样 bad_sig
+                               "key_id": plain.get("key_id", ""),
                                "note": "两把都已失效并重签（凭据 + 签名密钥）；"
-                                       "明文只此一次"}}
+                                       "明文只此一次。旧的一把还能用一小段"
+                                       "（历史摘要，见 docs/AGENT-ONBOARDING.md）"}}
 
     def revoke_secret(self, agent_id, reason="", actor="operator"):
         """吊销凭据（不删身份）。失窃后的第一动作——比退役轻，比不管重。"""

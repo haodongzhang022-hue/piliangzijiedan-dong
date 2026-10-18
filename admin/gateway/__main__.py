@@ -47,9 +47,11 @@ def main(argv=None):
     ap.add_argument("--path", default="/api/v1/meta", help="配合 --sign：请求路径")
     ap.add_argument("--body", default=None, help="配合 --sign：请求体（JSON 串）")
     ap.add_argument("--sign-key-id", default="operator",
-                    help="配合 --sign：key_id（默认 operator）")
+                    help="配合 --sign：key_id（默认 operator；"
+                         "agent 自己签用 agent:<agent_id>，密钥给 gk_）")
     ap.add_argument("--signing-key", default=None,
-                    help="签名密钥明文（默认取 GATEWAY_OPERATOR_SIGNING_KEY）")
+                    help="签名密钥明文（默认取 GATEWAY_OPERATOR_SIGNING_KEY；"
+                         "agent 自签时给自己的 gk_）")
     ap.add_argument("--verify-sign", default=None,
                     help="验一条签名头（要 --signing-key 或 env）")
     args = ap.parse_args(argv)
@@ -75,6 +77,9 @@ def main(argv=None):
                                "GATEWAY_OPERATOR_SIGNING_KEY"})
                 return 1
             body = json.loads(args.body) if args.body else None
+            # key_id 可以是 `agent:<agent_id>`：那时用**该 agent 自己那把 gk_**签名，
+            # 网关按库里的哈希验（不需要明文）。这条是「终端 / 本地中控」的路子：
+            # 中控手里只有自己的 gk_，不该也不该拿到 operator 的部署密钥。
             header = _signing.sign(key, args.sign, args.path, body,
                                    key_id=args.sign_key_id)
             _out({"ok": True, "header": header,

@@ -55,14 +55,50 @@ def body_digest(body):
     return _sha256_hex(raw)
 
 
+def signed_path(path):
+    """**路径 + 排序后的 query** 一起签。
+
+    只签路径有三个后果，实跑都遇到过：改 `?limit=` 等于改一条被认可的请求；
+    客户端签裸路径而服务端按带参路径验 → 所有带参数的 GET 一律 `bad_sig`；
+    「看起来能通、其实参数没被保护」是最难发现的一种。
+    """
+    import urllib.parse as _up
+    parts = _up.urlsplit(str(path or "/"))
+    if not parts.query:
+        return parts.path or "/"
+    pairs = sorted((k, v[0]) for k, v in
+                   _up.parse_qs(parts.query, keep_blank_values=True).items())
+    return (parts.path or "/") + "?" + _up.urlencode(pairs)
+
+
 def string_to_sign(method, path, body, ts, nonce):
-    return "\n".join([SIGN_SCHEME_V1, method.upper(), path,
+    return "\n".join([SIGN_SCHEME_V1, method.upper(), signed_path(path),
                        body_digest(body), str(int(ts)), nonce])
+
+
+def key_digest(signing_key, salt):
+    """`salt$sha256(salt|gk_)` —— 网关库里存的就是这一行。
+
+    **agent 自签必须用摘要，不是 `gk_` 明文**：服务端只存哈希（不落明文是纪律），
+    它拿哈希复算 HMAC；客户端若拿明文算，两边永远不是同一串（= `bad_sig`）。
+    盐在注册响应的 `credential.key_id` 里（`agent:<id>@<salt>`）。
+    """
+    return f"{salt}$" + hashlib.sha256(
+        (salt + "|" + signing_key).encode("utf-8")).hexdigest()
 
 
 def sign_header(secret, method, path, body=None, key_id="operator", ts=None,
                 nonce=None):
-    """算一条签名头。**每次请求都要重算**（nonce 一次性）——不要复用。"""
+    """算一条签名头。**每次请求都要重算**（nonce 一次性）——不要复用。
+
+    `secret` 有两种合法形态：
+
+      - operator 的部署密钥（明文，与网关 env 里同一把）
+      - **agent 的签名材料**：`key_digest(gk_, salt)`，`key_id=agent:<id>@<salt>`
+        （注册响应里 `credential.key_id` 直接给整串，别自己拼）
+
+    **`ak_`（agent 凭据）不能拿来签名**：网关只认它做 `X-Agent-Secret`。
+    """
     ts = int(ts if ts is not None else time.time())
     nonce = nonce or secrets.token_hex(8)
     sts = string_to_sign(method, path, body, ts, nonce)
@@ -77,7 +113,7 @@ class AgentClient:
 
     def __init__(self, base, agent_id=None, secret=None, timeout=10,
                  operator_token=None, signing_key=None, sign_requests=False,
-                 key_id="operator"):
+                 key_id="operator", signing_salt=""):
         self.base = base.rstrip("/")
         self.agent_id = agent_id
         self.secret = secret
@@ -90,6 +126,13 @@ class AgentClient:
         self.signing_key = signing_key
         self.sign_requests = bool(sign_requests and signing_key)
         self.key_id = key_id
+        # agent 自签：`gk_` + 盐 → 签名材料（`key_id` 里已含盐时从这里也能取）
+        if signing_key and signing_key.startswith("gk_") and agent_id:
+            salt = signing_salt or (key_id.split("@", 1)[1]
+                                    if "@" in key_id else "")
+            if salt:
+                self.signing_key = key_digest(signing_key, salt)
+                self.key_id = f"agent:{agent_id}@{salt}"
 
     # ---- 底层 ----
     def _call(self, method, path, body=None, auth=True):
@@ -184,6 +227,7 @@ def main():
     ap.add_argument("--operator-token", default=os.environ.get("GATEWAY_OPERATOR_TOKEN", ""),
                     help="治理面令牌（注册/轮换要；也可用环境变量）")
     ap.add_argument("--agent-id", default="", help="已有凭据时直接给")
+    ap.add_argument("--signing-key", default="", help="agent 自签用的 gk_（与 ak_ 两把）")
     ap.add_argument("--secret", default="", help="已有凭据时直接给")
     ap.add_argument("--no-register", action="store_true",
                     help="跳过注册（已持有凭据时用）")
@@ -197,16 +241,25 @@ def main():
     ap.add_argument("--operator-signing-key", default=os.environ.get(
         "GATEWAY_OPERATOR_SIGNING_KEY", ""),
         help="请求签名用的密钥（与 operator 令牌分开两把）")
+    ap.add_argument("--signing-salt", default="",
+                    help="agent 自签用的盐（在 credential.key_id 的 @ 后面）")
+    ap.add_argument("--agency-key-id", default="",
+                    help="agent 自签时把注册响应里的 credential.key_id 整串填进来")
     ap.add_argument("--sign", action="store_true",
-                    help="开启请求签名（配 --operator-signing-key；网关开 "
-                         "GATEWAY_REQUIRE_SIGNING=1 时必须）")
+                    help="开启请求签名（配 --operator-signing-key 或 agent 自己的 "
+                         "gk_ + key_id；网关开 GATEWAY_REQUIRE_SIGNING=1 时必须）")
     args = ap.parse_args()
 
+    # 签名密钥可以给两种：operator 的部署密钥（治理面），或 agent 自己的 gk_。
+    # agent 自签时把 `credential.key_id` 整串塞进 --agency-key-id（含盐）。
+    kid = args.agency_key_id or "operator"
+    skey = args.operator_signing_key or args.signing_key
     cli = AgentClient(args.base, agent_id=args.agent_id or None,
                       secret=args.secret or None,
                       operator_token=args.operator_token or None,
-                      signing_key=args.operator_signing_key or None,
-                      sign_requests=args.sign)
+                      signing_key=skey or None,
+                      sign_requests=args.sign,
+                      key_id=kid, signing_salt=args.signing_salt)
     meta = cli.meta()
     print("接口自描述：", meta.get("gateway"), meta.get("version"))
     if meta.get("ok"):
@@ -224,8 +277,12 @@ def main():
             return 1
         state = out["agent"]["state"]
         print(f"注册成功：{cli.agent_id} 状态={state} 命中规则={out['verdict']['rule']}")
-        fp = (out.get("credential") or {}).get("secret_fp")
-        print(f"  凭据指纹 {fp}（明文只此一次，请立刻存进密钥管理）")
+        cr = out.get("credential") or {}
+        print(f"  凭据指纹 {cr.get('secret_fp')}（明文只此一次，请立刻存进密钥管理）")
+        if cr.get("key_id"):
+            # 把这行抄下来：下次不注册也能自签（--agency-key-id + --signing-key gk_）
+            print(f"  签名用的 key_id：{cr.get('key_id')}")
+            print(f"  签名密钥 gk_ 指纹：{cr.get('signing_key_fp')}")
 
         if state == "pending":
             print("当前为待验态，尝试自激活（若部署方有闸门则需等待审批）…")

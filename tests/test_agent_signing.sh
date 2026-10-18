@@ -79,7 +79,13 @@ OP = {"X-Operator-Token": os.environ.get("GATEWAY_OPERATOR_TOKEN", "op_local_dev
 FW = []
 
 def call(method, path, body=None, headers=None):
-    r = gwhttp.route_request(router, method, path, query={}, body=body,
+    # query 必须从 path 里解出来再交给路由 —— 直调 router 时没有 http.py 那层，
+    # 早先这里硬给 `query={}`，于是「签名串里的 query」与「路由看到的 query」
+    # 在测试里天然不一致（1.5.6 因此假绿：签的是裸路径却通了）。
+    import urllib.parse as _up
+    parts = _up.urlsplit(path)
+    q = {k: v[0] for k, v in _up.parse_qs(parts.query).items()}
+    r = gwhttp.route_request(router, method, parts.path, query=q, body=body,
                              headers=headers or {})
     return r.status, r.body
 
@@ -102,6 +108,90 @@ def tamper(header, **kw):
     d = sg.parse_auth(header)
     d.update(kw)
     return sg.build_auth(d["key_id"], d["nonce"], d["ts"], d["sig"])
+
+# ---------- 组 1.5：agent 自签（本地中控的手里只有 gk_） ----------
+# 这一组是「本地中控能不能接上」的直接判据：中控**没有** operator 的部署密钥，
+# 手里只有注册时发的那把 gk_。它必须能凭这把签出网关认得的请求。
+_reg = {"name": "selfsign-1", "project": "piliangzijiedan-dong",
+        "endpoint": "http://h/1"}
+st, _rb = call("POST", "/api/v1/agents", _reg,
+               {"Authorization": sg.sign(K, "POST", "/api/v1/agents", _reg,
+                                         key_id="operator"), **OP})
+_cr = (_rb or {}).get("credential") or {}
+_aid = _cr.get("agent_id", "")
+check(bool(_cr.get("key_id", "").startswith("agent:")) and "@" in _cr.get("key_id", ""),
+      "1.5.1 注册响应直接给整串 key_id（agent:<id>@<salt>），对接方不用自己拼盐",
+      str(_cr.get("key_id"))[:60])
+check(_cr.get("signing_key", "").startswith("gk_")
+      and _cr.get("signing_key") != _cr.get("secret"),
+      "1.5.2 签名密钥与 agent 凭据是两把（gk_ ≠ ak_）",
+      str(_cr.get("signing_key"))[:12])
+
+_ev = {"event_type": "order.created", "payload": {"order_id": "o-1"}}
+call("POST", "/api/v1/events", _ev,
+     {"Authorization": sg.sign(K, "POST", "/api/v1/events", _ev,
+                               key_id="operator"), **OP})
+_p = f"/api/v1/agents/{_aid}/messages?limit=5"
+st, bd = call("GET", _p, None,
+              {"Authorization": sg.sign(_cr.get("signing_key", ""), "GET", _p,
+                                        None, key_id=_cr.get("key_id", ""))})
+_h_self = sg.sign(_cr.get("signing_key", ""), "GET", _p, None,
+                  key_id=_cr.get("key_id", ""))
+st, bd = call("GET", _p, None, {"Authorization": _h_self})
+check(st == 200 and isinstance((bd or {}).get("messages"), list),
+      "1.5.3 agent 只凭 gk_ 自签就能拉自己的消息（不带 ak_ 明文头）",
+      f"{st} {resp_sig(bd) or str(bd)[:80]}"[:120])
+
+st, bd = call("GET", _p, None, {"Authorization": _h_self})
+check(st == 401 and resp_sig(bd).get("reason") == "replay",
+      "1.5.4 agent 自签同样防重放（同一条头用第二次就拒）",
+      f"{st} {resp_sig(bd)}")
+
+st, bd = call("GET", f"/api/v1/agents/{_aid}/messages?limit=1", None,
+              {"Authorization": sg.sign(_cr.get("signing_key", ""), "GET", _p,
+                                        None, key_id=_cr.get("key_id", ""))})
+check(is_badsig(st, bd),
+      "1.5.5 query 进了签名串（改了 limit 就拒；只签路径等于没保护参数）",
+      f"{st} {resp_sig(bd).get('reason')}")
+
+_h_noq = sg.sign(_cr.get("signing_key", ""), "GET", f"/api/v1/agents/{_aid}/messages",
+                 None, key_id=_cr.get("key_id", ""))
+st, bd = call("GET", f"/api/v1/agents/{_aid}/messages?limit=5", None,
+              {"Authorization": _h_noq})
+check(is_badsig(st, bd),
+      "1.5.6 不带 query 签、却用带 query 的请求 → 拒（口径是「路径+query 一起签」）",
+      f"{st} {resp_sig(bd).get('reason')}")
+
+st, bd = call("GET", "/api/v1/agents/agt_other/messages", None,
+              {"Authorization": sg.sign(_cr.get("signing_key", ""), "GET",
+                                        "/api/v1/agents/agt_other/messages",
+                                        None, key_id=_cr.get("key_id", ""))})
+check(st == 403,
+      "1.5.7 自签不等于越权：拿自己的 gk_ 动别人 → 403",
+      f"{st} {(bd or {}).get('error', '')[:60]}")
+
+_salt = _cr.get("key_id", "").split("@")[-1]
+_h_wrongsalt = sg.sign(_cr.get("signing_key", ""), "GET", _p, None,
+                       key_id=f"agent:{_aid}@deadbeefdeadbeef")
+st, bd = call("GET", _p, None, {"Authorization": _h_wrongsalt})
+check(is_badsig(st, bd),
+      "1.5.8 盐不对就拒（旧密钥/旧盐的判据；这句顺手拦掉「轮换后没换 key_id」）",
+      f"{st} {resp_sig(bd).get('reason')}")
+
+# 轮换：新 key_id 立即可用，旧 gk_ 走历史摘要仍在过渡期内可用
+st, _rot = call("POST", f"/api/v1/agents/{_aid}/rotate", {}, OP)
+_ncr = (_rot or {}).get("credential") or {}
+st, bd = call("GET", _p, None,
+              {"Authorization": sg.sign(_ncr.get("signing_key", ""), "GET", _p,
+                                        None, key_id=_ncr.get("key_id", ""))})
+check(st == 200, "1.5.9 轮换后新 gk_ 立刻能签（不是「一 rotate 全端掉线」）",
+      f"{st} {resp_sig(bd) or (bd or {}).get('error', '')}"[:100])
+st, bd = call("GET", _p, None,
+              {"Authorization": sg.sign(_cr.get("signing_key", ""), "GET", _p,
+                                        None, key_id=_cr.get("key_id", ""))})
+check(st == 200 and not (bd or {}).get("count") is None,
+      "1.5.10 旧 gk_ 在过渡期仍可验（历史摘要；否则轮换 = 全网 401）",
+      f"{st} {resp_sig(bd)}")
 
 # ---------- 组 2：签名正确性 ----------
 st, bd = call("GET", "/api/v1/meta")

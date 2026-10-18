@@ -104,6 +104,29 @@ def _actor(req):
     return getattr(p, "actor", "anonymous")
 
 
+def _int_q(q, key, default, lo=1, hi=100000):
+    """取整数 query 参数。**不做静默兜底**：
+
+    `int(q.get("limit") or 100)` 遇到 `?limit=abc` 会抛 ValueError，
+    被 router 兜成 500 ——「客户端写错参数」被报成「服务端出故障」，
+    对接方会去查网关日志，而真正要改的是它自己的 URL。
+    所以这里给 422 + 说清取值范围；负数同理（`LIMIT -1` 在 sqlite 里是「不限」，
+    那等于绕过 limit，必须挡）。
+    """
+    raw = q.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise GatewayError(f"参数 {key} 必须是整数，收到 {raw!r}", code=422,
+                           extra={"field": key, "limit_range": [lo, hi]})
+    if v < lo or v > hi:
+        raise GatewayError(f"参数 {key} 超出范围 [{lo},{hi}]，收到 {v}", code=422,
+                           extra={"field": key, "limit_range": [lo, hi]})
+    return v
+
+
 def build_router(gateway=None):
     gw = gateway or Gateway()
     r = Router()
@@ -166,8 +189,12 @@ def build_router(gateway=None):
         网关只持有 operator 那把明文的部署密钥，agent 的签名密钥库里只有哈希
         （不落明文是纪律）。这条边界写在 docs/SECURITY.md §6，不假装支持。
         """
+        # 签名覆盖 **path + query**：只签路径的话，「改 query」等于改了一条
+        # 已被认可的请求；而两边口径不一致时带参数的 GET 会一律 bad_sig。
         st = _auth.signing_status(req["headers"], gw.store, req["method"],
-                                  req["path"], req["body"])
+                                  _signing.signed_path(req["path"],
+                                                       req["query"]),
+                                  req["body"])
         p = req["ctx"]["principal"]
         if st["present"]:
             if not st["ok"]:
@@ -199,6 +226,17 @@ def build_router(gateway=None):
                                st["detail"]["ts"])
             p.signed, p.key_id = True, st["key_id"]
             req["ctx"]["signed"] = True
+            # 「持有 gk_」本身就是身份：这条请求只有该 agent 签得出来。
+            # 不升级的话，agent 即使签过了仍必须再带 `ak_` 明文头 ——
+            # 签名的意义（密钥不上链路）当场作废一半。所以这里补上：
+            # 匿名 + `agent:<id>` 的有效签名 → 认成该 agent 的 agent 平面身份。
+            if p.cred_kind == "none":
+                aid_signed = _auth.parse_agent_key_id(st["key_id"])
+                if aid_signed:
+                    p.cred_kind, p.level = "agent", _auth.LEVELS["agent"]
+                    p.actor, p.agent_id = f"agent:{aid_signed}", aid_signed
+                    p.via = "agent_signature"
+                    req["ctx"]["agent_id"] = aid_signed
         elif _auth.signing_required():
             gw.store.audit(p.actor, "auth.deny.signature", req["path"],
                            {"reason": "required_but_absent"})
@@ -360,7 +398,7 @@ def build_router(gateway=None):
         q = req["query"]
         return gw.list_agents(state=q.get("state"), tenant=q.get("tenant"),
                               batch=q.get("batch"), project=q.get("project"),
-                              limit=int(q.get("limit") or 1000))
+                              limit=_int_q(q, "limit", 1000))
 
     def h_get_agent(req):
         return gw.get_agent(req["params"]["agent_id"])
@@ -414,7 +452,7 @@ def build_router(gateway=None):
     def h_pull(req):
         q = req["query"]
         return gw.pull(req["params"]["agent_id"],
-                       limit=int(q.get("limit") or 50),
+                       limit=_int_q(q, "limit", 50),
                        secret=req["ctx"].get("secret"))
 
     def h_ack(req):
@@ -426,11 +464,11 @@ def build_router(gateway=None):
     def h_messages(req):
         q = req["query"]
         return gw.messages(q.get("agent_id"), q.get("status"),
-                           int(q.get("limit") or 100))
+                           _int_q(q, "limit", 100))
 
     def h_audit(req):
         q = req["query"]
-        return gw.audit_tail(int(q.get("limit") or 50), q.get("action"))
+        return gw.audit_tail(_int_q(q, "limit", 50), q.get("action"))
 
     # ---------------- 挂路由 ----------------
     # `level` = 要谁的钥匙：

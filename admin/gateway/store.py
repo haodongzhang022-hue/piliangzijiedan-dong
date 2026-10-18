@@ -98,6 +98,15 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action);
 
+-- 旧签名密钥的摘要：轮换时把上一条挪进来，让「正在用旧 gk_ 的客户端」不掉线。
+-- 只留摘要（本来也只有摘要），且**有界**（每个 agent 最多留 2 条）。
+CREATE TABLE IF NOT EXISTS agent_signing_history (
+    agent_id     TEXT NOT NULL,
+    signing_key  TEXT NOT NULL,          -- 旧摘要（salt$sha256）
+    retired_at   REAL NOT NULL,
+    PRIMARY KEY (agent_id, signing_key)
+);
+
 CREATE TABLE IF NOT EXISTS used_nonces (
     key_id       TEXT NOT NULL,          -- 签名密钥标识（agent_id 或 operator）
     nonce        TEXT NOT NULL,          -- 用过一次就废
@@ -262,6 +271,9 @@ class Store:
              _auth.hash_secret(sign_plain),
              t, json.dumps(meta or {}, ensure_ascii=False), t, t))
         a = self.get_agent(aid) or {}
+        # 盐要**先**从库里那行取（`salt$sha256` 的 `$` 之前），再覆盖成明文 ——
+        # 顺序反了就取到明文，`key_id` 里带出去的会是 `gk_` 本身（实跑踩过）。
+        a["_signing_key_salt"] = str(a.get("signing_key") or "").split("$", 1)[0]
         a["secret"] = plain            # 只在这一条返回路径上带明文
         a["signing_key"] = sign_plain  # 同上：签名密钥也只此一次
         return a
@@ -315,11 +327,38 @@ class Store:
         from . import signing as _signing
         plain = secret or _auth.new_secret()
         sign_plain = _signing.new_signing_key()
+        # 轮换前把旧摘要挪进历史表：客户端拿到新 `gk_` 之前，旧的那把
+        # 还应该能验通（否则「按一下 rotate」= 全网 401）。
+        old_hash = (self.get_agent(agent_id) or {}).get("signing_key") or ""
+        if old_hash:
+            self._x("INSERT OR REPLACE INTO agent_signing_history"
+                    "(agent_id,signing_key,retired_at) VALUES(?,?,?)",
+                    (agent_id, old_hash, now()))
+            # 只留最近 2 条：历史是为了过渡，不是为了攒。
+            self._x("DELETE FROM agent_signing_history WHERE agent_id=? AND "
+                    "signing_key NOT IN (SELECT signing_key FROM "
+                    "agent_signing_history WHERE agent_id=? ORDER BY retired_at "
+                    "DESC LIMIT 2)", (agent_id, agent_id))
+        new_hash = _auth.hash_secret(sign_plain)
         self._x("UPDATE agents SET secret=?,secret_fp=?,signing_key=?,"
                 "rotated_at=?,updated_at=? WHERE agent_id=?",
                 (_auth.hash_secret(plain), _auth.fingerprint(plain),
-                 _auth.hash_secret(sign_plain), now(), now(), agent_id))
-        return {"secret": plain, "signing_key": sign_plain}
+                 new_hash, now(), now(), agent_id))
+        # `key_id` 一并回：轮换后客户端要换的是**整串**（密钥 + 盐），
+        # 只换密钥不换盐，下一跳照样 bad_sig。
+        salt = new_hash.split("$", 1)[0] if "$" in new_hash else ""
+        return {"secret": plain, "signing_key": sign_plain,
+                "key_id": f"agent:{agent_id}@{salt}" if salt else f"agent:{agent_id}"}
+
+    def previous_signing_keys(self, agent_id):
+        """校验用的**历史摘要**（轮换前的旧 `gk_`）。取不到就是空列表。"""
+        try:
+            return [r["signing_key"] for r in
+                    self._q("SELECT signing_key FROM agent_signing_history"
+                            " WHERE agent_id=? ORDER BY retired_at DESC",
+                            (agent_id,)) if r["signing_key"]]
+        except Exception:      # 老库没这张表：当作没有历史，不阻塞验签
+            return []
 
     def get_signing_hash(self, agent_id):
         """取签名密钥哈希（验签用）。**不返回明文**——库里本来也没有明文。"""
@@ -422,7 +461,11 @@ class Store:
             sql += " AND agent_id=?"; args.append(agent_id)
         if status:
             sql += " AND status=?"; args.append(status)
-        sql += " ORDER BY created_at DESC LIMIT ?"; args.append(limit)
+        # 队列语义是**先入先出**：先触发的事先处理。
+        # 早先是 `DESC`（最新优先），等于「订单越早越靠后」——排障时极难看出来，
+        # 因为每条消息本身都对，只是顺序错了。`msg_id` 作二级键：
+        # 同一次扇出的消息 `created_at` 可能完全相同，没有二级键顺序就是随机的。
+        sql += " ORDER BY created_at ASC, msg_id ASC LIMIT ?"; args.append(limit)
         return [self._msg_row(r) for r in self._q(sql, args)]
 
     def set_message_status(self, msg_id, status, bump_attempt=False):

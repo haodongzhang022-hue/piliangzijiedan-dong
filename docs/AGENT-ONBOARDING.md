@@ -378,7 +378,7 @@ GW-HMAC-v1
 
 <METHOD>   
 
-<path>     
+<path + query>       ← 路径后面跟上**排序过的** query（没有 query 就是裸路径）
 
 sha256(<body 的规范 JSON；无体时是空字节的 sha256>) 
 
@@ -386,6 +386,11 @@ sha256(<body 的规范 JSON；无体时是空字节的 sha256>)
 
 <nonce>
 ```
+
+**query 必须进签名**（这一版修的）：只签路径的话，「改 `?limit=`」等于改一条被认可的
+请求；而客户端与服务端口径不一致时，**所有带参数的 GET 一律 `bad_sig`**
+（实跑踩过：`GET /api/v1/agents/<id>/messages?limit=5` 永远 401，去掉参数就通）。
+规范化规则：按 key 排序，然后 `urlencode`，`/x?b=2&a=1` 与 `/x?a=1&b=2` 签出同一串。
 
 `body` 的规范 JSON：`ensure_ascii=False, sort_keys=True, separators=(",", ":")`
 （**排序 + 无空格**，不然同一份数据两种写法会算出两个签名）。无体与空 `{}` 的
@@ -437,6 +442,47 @@ export GATEWAY_OPERATOR_SIGNING_KEY="$(python3 -c 'import secrets;print(secrets.
 export GATEWAY_REQUIRE_SIGNING=1     # 没签名一律 401
 ```
 
+### agent 自己是签名主体（`agent:<agent_id>@<salt>`）
+
+上面那条路的签名主体是 `operator`（部署方持有明文）。但**接入方自己**也必须能签——
+否则一开强制签名，agent 就只剩「把 `ak_` 明文塞进头里」这一条路，签名白加。
+
+agent 自签的规则只有一条，但必须严格遵守：
+
+```
+key_id  = agent:<agent_id>@<salt>          ← 注册响应里 credential.key_id，整串照抄
+HMAC 密钥 = salt$sha256(salt|gk_)           ← 即 key_digest(gk_, salt)
+```
+
+**为什么不是直接拿 `gk_` 当密钥**：网关库里对 `gk_` 只存 `salt$sha256(salt|gk_)`
+（不落明文是纪律）。服务端拿这行复算 HMAC；客户端若拿 `gk_` 明文算，两串永远不同
+（= `bad_sig`，而且提示会把人指去 `GATEWAY_OPERATOR_SIGNING_KEY`，方向完全错）。
+所以口径统一成「**HMAC 的密钥 = 密钥的摘要**」，`salt` 由 `key_id` 带出去。
+
+```python
+# 存下这三个值就够（注册 / 轮换响应里都有）
+AID, GK, KID = cred["agent_id"], cred["signing_key"], cred["key_id"]
+salt = KID.split("@", 1)[1]
+material = f"{salt}$" + hashlib.sha256((salt + "|" + GK).encode()).hexdigest()
+# 之后按 §6.6 的待签串算 HMAC，key_id 填 KID
+```
+
+用示例客户端就是一行：
+
+```bash
+python3 docs/examples/agent_client.py --base http://localhost:8091 \
+  --agent-id "$AID" --signing-key "$GK" --agency-key-id "$KID" \
+  --sign --no-register
+```
+
+几条硬边界：
+
+- `ak_`（agent 凭据）**不能**用来签名 —— 网关只认它做 `X-Agent-Secret`；
+- 有效签名本身就是身份：`key_id=agent:<id>@<salt>` 验过后，可以不带头里的 `ak_`
+  （密钥不上链路的意义就在这里）；但**只能动自己**，越权照样 `403`；
+- **轮换后旧 `gk_` 还能用一小段**（历史摘要，服务端留最近 2 条）：
+  否则「按一下 rotate」= 该 agent 全部终端当场 401。新 `key_id` 立刻生效。
+
 **签名默认不强制**（既有接入方不用一夜之间全改），但它是**二值开关**：
 开了就只有签名能过，**不会「签名和裸密钥两种都收」** —— 两种都收等于没开。
 开关状态可自证：`GET /api/v1/security` 的 `security.signing.required`。
@@ -486,13 +532,17 @@ python3 docs/examples/agent_client.py --base http://localhost:8091 \
 | 鉴权 | ✅ 已做：两平面（operator / agent）+ 自限 + 拒绝留痕（Issue #34） | — |
 | 密钥治理 | ✅ 已做：只存哈希、明文只发一次、轮换 + 吊销 | 硬件密钥/KMS 归部署方 |
 | 限流 | ✅ 已做：按主体分档，`429` + `Retry-After` | — |
-| 请求签名/防重放 | ❌ **仍是共享 secret，无签名、无时间戳、无 nonce** | 生产前加 HMAC 签名 + nonce 窗口 |
+| 请求签名/防重放 | ✅ 已做：operator 与 agent 两条签名主体 + nonce 窗口（Issue #34 续） | — |
 | TLS | ❌ 无 | 前置反向代理 |
 | 多租户隔离 | ❌ `tenant` 字段已留，**未强制跨租户不可见**：有 operator 钥匙就能看全部 | 加 scoped query（对齐上游 Governed Shared Memory 的坑） |
 | 限流是**进程内**的 | ❌ 单实例够用；多副本各算各的 | 换共享存储（Redis 等） |
 | 审计导出 | ❌ 只在库/接口 | 需要落盘归档时加 exporter |
-| 拨号投递 | ❌ `endpoint` 已登记，默认走拉取模式 | 需要主动投递时加投递 worker + 重试退避 |
+| 拨号投递 | ❌ `endpoint` 只是登记，**网关不拨号**（下一条） | 加投递 worker + 重试退避 |
 | 事件契约 | ❌ 事件类型未做 schema 校验（上游 M5 有） | 引入 `EVENT_CONTRACT` 式校验 |
+
+**本地中控怎么接**（拉取拓扑、身份怎么分、接不通怎么查）单独一篇：
+[`LOCAL-CONSOLE-BRIDGE.md`](LOCAL-CONSOLE-BRIDGE.md)。一句话：现在是**
+中控主动拉**，网关**不主动推**——这是两种拓扑，不是配置问题。
 
 这些缺口是**已知欠债**，写在手册里而不是藏起来——对接方按现状用，
 用到哪条撞墙了，就来这里找到对应的补法。

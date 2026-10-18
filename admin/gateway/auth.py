@@ -43,8 +43,9 @@ import re
 import secrets
 import time
 
-from .signing import (SCHEME, SCHEME_V1, SIGNING_KEY_RE, build_auth,  # noqa: F401
-                      new_signing_key, parse_auth, sign, signing_required,
+from .signing import (AGENT_KEY_PREFIX, SCHEME, SCHEME_V1,  # noqa: F401
+                      SIGNING_KEY_RE, build_auth, new_signing_key, parse_auth,
+                      parse_agent_key_id, sign, signing_required,
                       string_to_sign, verify, window, NonceStore)
 
 #: 明文 secret 的形状：`ak_` + 32 位十六进制。约束形状是为了：
@@ -136,17 +137,51 @@ def resolve_operator_signing_key():
 
 
 def resolve_signing_key(key_id, store=None):
-    """按 key_id 找签名密钥**明文**（约定：库里存哈希，密钥由客户端持有）。
+    """按 key_id 找签名密钥**明文**——只用于 operator / master（部署方持有明文）。
 
-    网关的对外验收口径是「能复算签名」而不是「拿着明文比」——所以：
-    - `operator`：env 里的部署密钥（没配就是没开这一路）；
-    - `agt_*`：库里只有哈希，**网关无法复算**该 agent 的签名 →
-      这条刻意留成已知边界（见 docs/SECURITY.md §6）：agent 侧签名要走
-      「部署方为每个 agent 配一个 keyring」或后续的密钥托管。
+    agent 自己那把（`gk_`）的验签**不走这里**，走 `signing_status()` 里的
+    哈希比对分支：库里只有 `salt$sha256`，网关复算不出明文签名，
+    但它能**按哈希验**（见 `_verify_by_hash`）。这条区分很要紧：
+
+        operator/master  部署方持有明文 → 网关复算 HMAC 后比对
+        agent:<id>       网关只有哈希   → 网关用库里哈希重算，常数时间比对
+
+    早先版本把 agent 一律判 `unknown_key_id`，结果「一开
+    GATEWAY_REQUIRE_SIGNING=1，所有 agent 全被 401 锁在门外」——
+    agent 手里明明有 `gk_`，却**没有任何一条路能用它签名**。这是本次修的第一处。
     """
     if key_id in ("operator", "master"):
         return resolve_operator_signing_key() or resolve_master_key()
     return None
+
+
+def _verify_by_hash(secret, header, method, path, body, at=None):
+    """用库里的 `salt$sha256` 验一条 agent 签名。
+
+    等价于「拿明文复算 HMAC」，但**不需要明文**：库里存的哈希本身就是密钥材料，
+    用同样盐再算一遍 HMAC 即可比对。所以这条不是「已知边界」，而是可用的路。
+    """
+    from . import signing as _signing
+    parsed = _signing.parse_auth(header)
+    if not parsed:
+        return {"present": True, "ok": False, "reason": "malformed",
+                "key_id": "", "detail": {}}
+    sts = _signing.string_to_sign(method, path, body, parsed["ts"],
+                                  parsed["nonce"])
+    expect = hmac.new(secret.encode("utf-8"), sts.encode("utf-8"),
+                      hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expect, parsed["sig"]):
+        return {"present": True, "ok": False, "reason": "bad_sig",
+                "key_id": parsed["key_id"], "detail": parsed}
+    t = int(at if at is not None else time.time())
+    skew = parsed["ts"] - t
+    if abs(skew) > _signing.window():
+        return {"present": True, "ok": False, "reason": "clock_skew",
+                "key_id": parsed["key_id"],
+                "detail": {"skew": skew, "window": _signing.window(),
+                           "hint": "客户端与服务端时钟差超出窗口；先校时再重试"}}
+    return {"present": True, "ok": True, "reason": "",
+            "key_id": parsed["key_id"], "detail": parsed}
 
 
 def signing_status(headers, store=None, method="GET", path="/", body=None,
@@ -165,11 +200,41 @@ def signing_status(headers, store=None, method="GET", path="/", body=None,
     if not parsed:
         return {"present": True, "ok": False, "reason": "malformed",
                 "key_id": "", "detail": {}}
+    # agent 自己签（`key_id=agent:<agent_id>`）：库里只有哈希，走哈希验签。
+    # 放在 operator 分支之前，因为 `agent:` 前缀不会和 `operator`/`master` 撞。
+    aid = parse_agent_key_id(parsed["key_id"])
+    if aid is not None:
+        if store is None:
+            return {"present": True, "ok": False, "reason": "unknown_key_id",
+                    "key_id": parsed["key_id"],
+                    "detail": {"hint": "没有库连接，无法验 agent 签名"}}
+        agent = store.get_agent(aid)
+        stored = (agent or {}).get("signing_key") or ""
+        if not agent or not stored:
+            return {"present": True, "ok": False, "reason": "unknown_key_id",
+                    "key_id": parsed["key_id"],
+                    "detail": {"hint": f"库里没有 {aid} 的签名密钥"
+                                       "（未签发或已 revoke）"}}
+        # 先按「当前这把」验；不过再按历史登记过的旧摘要验一次 ——
+        # 客户端手里的 `gk_` 只能算出**它自己那一次摘要**（盐是随机的），
+        # 轮换之后旧客户端算出的串与库里新行对不上。接受历史摘要，才能让
+        # 「轮换」变成平滑过渡，而不是「一按 rotate 全端立刻断线」。
+        ok = _verify_by_hash(stored, hdr, method, path, body, at=at)
+        if ok["ok"]:
+            return ok
+        for prev in store.previous_signing_keys(aid):
+            if _verify_by_hash(prev, hdr, method, path, body, at=at)["ok"]:
+                return {"present": True, "ok": True, "reason": "",
+                        "key_id": parsed["key_id"],
+                        "detail": dict(parsed, rotated_key=True)}
+        return ok
+
     key = resolve_signing_key(parsed["key_id"], store)
     if key is None:
         return {"present": True, "ok": False, "reason": "unknown_key_id",
                 "key_id": parsed["key_id"],
-                "detail": {"hint": f"网关不持有 key_id={parsed['key_id']} 的签名密钥"}}
+                "detail": {"hint": f"网关不持有 key_id={parsed['key_id']} 的签名密钥"
+                                   "（agent 自己签请用 key_id=agent:<agent_id>）"}}
     sts = string_to_sign(method, path, body, parsed["ts"], parsed["nonce"])
     expect = hmac.new(key.encode("utf-8"), sts.encode("utf-8"),
                       hashlib.sha256).hexdigest()
