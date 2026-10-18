@@ -18,6 +18,8 @@
    [docs/AGENT-CONTRACT.md](docs/AGENT-CONTRACT.md)（含全部正则与切分规则）。
 5. **鉴权与密钥**：`admin/gateway/auth.py` —— 两平面（operator / agent）、
    自限、限流、只存哈希、轮换与吊销。见 [docs/SECURITY.md](docs/SECURITY.md)。
+6. **三道闸门之后还有两道**：请求签名/防重放（`signing.py`）、
+   回调地址 SSRF 前置闸门（`safety.py`）、审计哈希链（`store.audit_verify()`）。
 
 ## Agent 网关（解耦方向）
 
@@ -29,7 +31,9 @@ python3 -m admin.gateway --serve --port 8091     # 起网关
 curl -s http://localhost:8091/api/v1/meta        # 接口自描述（对接方先看这个）
 python3 -m admin.gateway --overview              # 总览
 python3 -m admin.gateway --rules-templates       # 准入规则
-python3 -m admin.gateway --security              # 安全态势（凭据/令牌/限流）
+python3 -m admin.gateway --security              # 安全态势（凭据/令牌/限流/SSRF 开关/审计链）
+python3 -m admin.gateway --audit-verify          # 校验审计哈希链（改过行会指到断在哪）
+python3 -m admin.gateway --maintenance           # 清理过期 nonce
 python3 -m admin.gateway --rotate agt_xxx        # 轮换凭据（旧密钥当场失效）
 ```
 
@@ -47,6 +51,13 @@ python3 -m admin.gateway --rotate agt_xxx        # 轮换凭据（旧密钥当�
 - **生命周期硬状态机**：`pending → active ⇄ suspended → retired`，非法跃迁 `409`；
 - **两平面鉴权**（Issue #34）：治理面要 `X-Operator-Token`，接入面用自己凭据**且只能动自己**；
   密钥只存哈希、明文只发一次、可轮换可吊销；限流 `429` + `Retry-After`。
+- **请求签名 + 防重放**：`Authorization: Gateway-HMAC key_id=…, nonce=…, ts=…, sig=…`，
+  密钥不上链路、body 绑进签名、双向时钟窗、nonce 落库。`GATEWAY_REQUIRE_SIGNING=1` 时二值强制。
+- **回调地址闸门**：只收 `http`/`https`，拒回环/私有段/云元数据地址（`422` + 理由码，
+  如 `scheme` / `private_ip` / `metadata_host`）。默认不放行内网，
+  `GATEWAY_ALLOW_PRIVATE_ENDPOINT=1` 才放，开关在 `/api/v1/security` 自报。
+- **审计可验证**：每行带 `prev_hash`/`hash`，`GET /api/v1/audit/verify` 能指到断在第几行
+  （改内容 → `hash_mismatch`；老库未链上 → `unchained`，不假绿）。
 
 ### 先设钥匙（不设 = 没加固）
 
@@ -116,18 +127,19 @@ GAPD_LOCAL_AGENT="$PWD/../dongjiagoushi/local-agent" bash tests/test_all.sh
 也可以单跑某一套：
 
 ```bash
-bash tests/test_agent_gateway.sh      # 网关：6 组 39 条
-bash tests/test_admin_console.sh      # 管理台：4 组 24 条（无上游时第 3 组 SKIP）
-bash tests/test_agent_contract.sh     # 信息契约：7 组 38 条
+bash tests/test_agent_gateway.sh       # 网关：15 组 111 条（含 5 发变异验证）
+bash tests/test_admin_console.sh       # 管理台：4 组 21 条（无上游时第 3 组 SKIP）
+bash tests/test_agent_contract.sh      # 信息契约：8 组 42 条
+bash tests/test_agent_signing.sh       # 签名与防重放：7 组 67 条
 ```
 
 ### 三种环境，跑出来的东西不一样
 
 | 环境 | 管理台 | 契约 | 网关 | repro 脚本 | `test_all.sh` 退出码 |
 |---|---|---|---|---|---|
-| 没有上游 | 21/0 + 1 SKIP | 38/0 | 87/0 | 全部 SKIP | `0` |
-| 有上游（**未打批次**） | 27/0 | 38/0 | 87/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
-| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 27/0 | 38/0 | 87/0 | 14/14 PASS | `0` |
+| 没有上游 | 21/0 + 1 SKIP | 42/0 | 111/0 | 全部 SKIP | `0` |
+| 有上游（**未打批次**） | 27/0 | 42/0 | 111/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
+| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 27/0 | 42/0 | 111/0 | 14/14 PASS | `0` |
 
 **第二行会红，但红的意思和别人不一样。** repro 脚本打的是上游代码：
 上游没打那批 patch，脚本 FAIL 是在**证明缺陷还在**（它本来就是个复现器），
@@ -141,10 +153,14 @@ bash tests/test_agent_contract.sh     # 信息契约：7 组 38 条
 > 顺带说明：契约信号灯在**有源但库没建表**时也是绿的。它锁的是「四类失败可区分」，
 > 而不是「上游必须是建好表的」——有源未建表会走「未建表」那一类，照样通过。
 
-管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。三套断言都做过变异验证——
-拆掉即转红：网关 **15 发**、管理台 8 发、信息契约 **15 发**全 RED
+管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。四套断言都做过变异验证——
+拆掉即转红：网关 **11 + 12 + 5 发**、管理台 8 发、信息契约 **15 发**全 RED
 （见 `docs/SECURITY.md` §7 / `docs/ADMIN-CONSOLE.md` §5 /
 `docs/AGENT-CONTRACT.md` §7）。
+
+> 变异验证也会假绿。`docs/SECURITY.md` §7.3 记了本轮踩的 5 个坑
+> （共享库、`env -u` 折行、崩溃被判成绿、驱动脚本 import 原仓库、白名单硬编码）——
+> 那 5 条现在都是脚本里的注释，不是事后复盘。
 
 ## 与上游的关系
 

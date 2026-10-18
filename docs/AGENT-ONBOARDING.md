@@ -129,6 +129,23 @@ curl -s -X POST .../api/v1/agents/$AID/revoke -H "X-Operator-Token: $OP" \
 | `project` 以 `trusted-` 开头 | 直接 `active`（组织内批量） |
 | 其它 | `pending`（待验，等激活） |
 | 缺 name/project/endpoint | 拒（403），带 `rule: deny-empty` |
+| `endpoint` 是内网/回环/元数据地址 | 拒（**422**），带 `reason`（见下） |
+
+**`endpoint` 有闸门**：只收 `http`/`https`，且不得指向回环、私有段、链路本地、
+云元数据地址。拒的时候给的是**理由码**，不是散文 —— 照着改就行：
+
+| `reason` | 你要改什么 |
+|---|---|
+| `scheme` | 换成 `http` 或 `https`（`file://` `gopher://` 一律不收） |
+| `no_host` | 地址里没主机名，或写成了空串 |
+| `bad_port` | 端口不是数字 / 越界（1–65535） |
+| `metadata_host` | `metadata` 这类云元数据主机名 |
+| `loopback_host` | `localhost` 及其子域 |
+| `private_ip` | 字面量 IP 属内网 / 回环 / 保留段（`10.` `192.168.` `127.` `169.254.` `::1` …） |
+
+本机/内网调试确实要用内网地址时，**由部署方**开 `GATEWAY_ALLOW_PRIVATE_ENDPOINT=1`。
+开关状态在 `/api/v1/security` 的 `ssrf.allow_private` —— 别自己猜它开没开。
+批量接入时 `POST /rules/dry-run` 已经计入这道闸门，预演说 allow 的，真写就是 allow。
 
 ### 第 2 步 · 激活（若是 pending）
 
@@ -533,6 +550,9 @@ python3 docs/examples/agent_client.py --base http://localhost:8091 \
 | 密钥治理 | ✅ 已做：只存哈希、明文只发一次、轮换 + 吊销 | 硬件密钥/KMS 归部署方 |
 | 限流 | ✅ 已做：按主体分档，`429` + `Retry-After` | — |
 | 请求签名/防重放 | ✅ 已做：operator 与 agent 两条签名主体 + nonce 窗口（Issue #34 续） | — |
+| 回调地址 SSRF 闸门 | ✅ 已做：登记期拒非 http(s)/回环/私有段/元数据，`reason` 分类 | 域名解析级校验 + **投递时复验**归投递 worker（DNS rebinding 拦不住） |
+| 审计可验证 | ✅ 已做：哈希链 + `GET /api/v1/audit/verify` | 防截尾要外部锚点（定期抄 `head` 出去） |
+| nonce 定期清理 | ✅ 有入口（`POST /api/v1/maintenance`），**未挂定时器** | 用 cron / sidecar 驱动 |
 | TLS | ❌ 无 | 前置反向代理 |
 | 多租户隔离 | ❌ `tenant` 字段已留，**未强制跨租户不可见**：有 operator 钥匙就能看全部 | 加 scoped query（对齐上游 Governed Shared Memory 的坑） |
 | 限流是**进程内**的 | ❌ 单实例够用；多副本各算各的 | 换共享存储（Redis 等） |

@@ -39,6 +39,12 @@ def main(argv=None):
     ap.add_argument("--rotate", default=None, help="轮换某 agent 的凭据（agent_id）")
     ap.add_argument("--revoke", default=None, help="吊销某 agent 的凭据（agent_id）")
     ap.add_argument("--reason", default="", help="配合 --revoke：吊销原因")
+    ap.add_argument("--audit-verify", action="store_true",
+                    help="校验审计哈希链（改过行会指到断在第几行）")
+    ap.add_argument("--maintenance", action="store_true",
+                    help="清理过期 nonce（窗口外的 nonce 本来就过不了校验）")
+    ap.add_argument("--nonce-keep-sec", type=int, default=None,
+                    help="配合 --maintenance：保留多少秒内的 nonce（默认 2×窗口）")
     ap.add_argument("--sign-request", action="store_true",
                     help="给 CLI 的写动作带一条 requests 签名头（配合 --signing-key）")
     # ---- 第二道：请求签名（Issue #34 之后那轮） ----
@@ -123,6 +129,10 @@ def main(argv=None):
         elif args.trigger:
             spec = json.loads(args.trigger)
             _out(gw.trigger(spec.get("event_type"), spec.get("payload") or {}))
+        elif args.audit_verify:
+            _out({"ok": True, "audit_chain": gw.store.audit_verify()})
+        elif args.maintenance:
+            _out(gw.maintenance(nonce_keep_sec=args.nonce_keep_sec))
         elif args.security:
             _out({"ok": True, "security": gw.security_posture()})
         elif args.rotate:

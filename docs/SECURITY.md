@@ -126,6 +126,56 @@ Authorization: Gateway-HMAC key_id=operator, nonce=<hex>, ts=<epoch>, sig=<hex>
 访问日志 —— 钥匙挂门上）。现在浏览器走 `POST /api/session` 换 `HttpOnly` Cookie，
 脚本走请求头，终端走签名头。
 
+## 5.6 第三道：回调地址闸门（SSRF 前置，`admin/gateway/safety.py`）
+
+`endpoint` 是**唯一**由外部决定、将来会被网关主动连接的东西。现在网关只登记、
+不拨号，所以它不是当下的漏洞 —— 但只要哪天加上投递 worker，一个指向
+`http://169.254.169.254/` 或 `http://10.0.0.5:6379/` 的地址就是「把服务端当跳板」。
+
+**登记时拒，比拨号时拒更好**：登记是低频的，拦不住就要在每次投递上重复判，
+而且错误只会出现在别人的日志里。
+
+| 判据 | 拒的理由码 |
+|---|---|
+| 协议不是 `http`/`https` | `scheme` |
+| 主机名解析不出来 | `no_host` |
+| 端口非数字 / 越界 | `bad_port` |
+| 云元数据常用名（`metadata` …） | `metadata_host` |
+| `localhost` 及其子域 | `loopback_host` |
+| 字面量 IP 属内网 / 回环 / 链路本地 / 保留 | `private_ip` |
+
+三条刻意的选择：
+
+- **默认不放行内网**，`GATEWAY_ALLOW_PRIVATE_ENDPOINT=1` 才放（本机调试用）。
+  默认放行等于默认没有这道闸门；开关状态在 `/api/v1/security.ssrf.allow_private` 自报。
+- **先判空、再判地址**。空 `endpoint` 是完整性问题（`deny-empty` 规则管，403），
+  地址不合规是格式问题（422）。混在一起，调用方看不出该补哪个字段。
+- **地址校验在幂等判断之前**。「重名 + 坏地址」如果走幂等分支返回 200，
+  坏地址就永远不会被报出来 —— 这条是信号灯 12.9 构造出来的分歧点。
+
+**预演与真写必须同结论**。`POST /rules/dry-run` 原来不过地址闸门，于是它会说
+「这批 2 条都能进」，真写时 1 条 422。预演说行、真写被拒，比没有预演更坏。
+现在坏地址的条目在 `batch_plan` 之后被直接标成 `admit=False`（`deny-endpoint`），
+走的是与真写**同一份**汇总代码（`rules.summarize`）。
+
+### 5.7 审计链（append-only 变成**可验证**）
+
+「只 INSERT」是约定，拿到 sqlite 文件的人一样能改。所以每行带
+`prev_hash` / `hash`：`hash = sha256(prev_hash | actor | action | subject | detail)`。
+
+```
+GET /api/v1/audit/verify     →  {ok, checked, broken_at, reason, head}
+GET /api/v1/security         →  同一结论（audit_chain）
+python3 -m admin.gateway --audit-verify
+```
+
+`reason` 三种：`hash_mismatch`（内容被改）、`prev_mismatch`（行被删/换位）、
+`unchained`（老库补列后的历史行没有链哈希）。**第三种比前两种重要** ——
+升级上来的库必然有一段没链住的历史，这时报「ok」就是假绿。
+
+**它防不住的**：把最后 N 行整段删掉，剩下的链依然自洽（截尾）。要靠外部锚点
+（定期把最新 hash 抄到别的系统）。这条写在缺口表里，不当成已经解决。
+
 ## 6. 剩余缺口（不假装没有）
 
 | 缺口 | 现状 | 影响 |
@@ -136,7 +186,10 @@ Authorization: Gateway-HMAC key_id=operator, nonce=<hex>, ts=<epoch>, sig=<hex>
 | **无 TLS** | HTTP 明文 | 签名保住了「密钥不上链路、不可重放」，但**内容可被读**（签名 ≠ 加密） |
 | **多租户未强制** | `tenant` 只是字段 | 有 operator 钥匙就能看全部租户（治理面本来如此，但**租户级 operator** 不存在） |
 | **限流是进程内的** | 内存计数 | 多副本各算各的；重启即清零 |
-| **`endpoint` 未做 SSRF 防护** | 只登记，未拨号 | 将来加投递 worker 时必须先过内网地址黑名单 |
+| ~~`endpoint` 未做 SSRF 防护~~ | ✅ **登记期已补**（§5.6，协议/回环/私有段/元数据分类拒） | — |
+| **SSRF 判据是字面量级** | 不解析域名（DNS rebinding 会让登记期结论过期） | 域名指向内网的仍可登记；**投递 worker 必须在连接时复验一次**，这里只是前置闸门 |
+| **审计链不防截尾** | 删掉尾部 N 行，链仍自洽 | 要靠外部锚点（把最新 hash 定期抄出去）；本文不假装已解决 |
+| ~~nonce 表没挂清理~~ | ✅ `POST /api/v1/maintenance`（`--maintenance`）按 `2×窗口` 清理 | 仍需外部定时器驱动（网关不自带调度） |
 | **默认令牌仍会出现在未配置环境** | 设计如此 | 部署清单里必须有一条「设 GATEWAY_OPERATOR_TOKEN」 |
 
 前两条（签名 + TLS）是**生产前必修**，本文不假装它们已经做了。
@@ -144,7 +197,7 @@ Authorization: Gateway-HMAC key_id=operator, nonce=<hex>, ts=<epoch>, sig=<hex>
 ## 7. 怎么验
 
 ```bash
-bash tests/test_agent_gateway.sh     # 认证/授权：两个平面 / 限流 / 哈希与吊销 / 事件源 / 审计留痕
+bash tests/test_agent_gateway.sh     # 认证/授权 + 地址闸门 + 审计链：15 组（含变异验证）
 bash tests/test_agent_signing.sh     # 签名/防重放：双向绑定 / 重放 / 时钟 / 密钥治理 / 真端口
 bash tests/test_admin_console.sh     # /api/act 的 401/403/200 + 握手 Cookie + 页面不硬编码令牌
 bash tests/test_agent_contract.sh    # 401 也有形状（不是裸 500/HTML）
@@ -201,3 +254,34 @@ M10 一次转红 18 条，因为它把「认不出身份」当成「最高权限
 管理台的写路径由 `tests/test_admin_console.sh` 管（那里起真端口、验 401/200/Cookie）。
 一个实现被两套信号灯从各自的门进去抓，才叫覆盖；指望其中一套抓到另一扇门的错，
 就是「断言没在断言」的另一副面孔。
+
+### 7.3 地址闸门与审计链的变异验证（5 发，全 RED）
+
+脚本在 `tests/.gateway_mutations.sh`（由 `test_agent_gateway.sh` 第 15 组调用）。
+
+| 变异 | 拆掉什么 | 转红于 |
+|---|---|---|
+| G1 | 注册/批量路径的地址闸门全拆 | 11 条（12.1a–12.6、12.9、12.10、12.11 …） |
+| G2 | 协议白名单加进 `file://` | 12.1b |
+| G3 | 预演不过地址闸门（预演说 allow、真写被拒） | 12.10 |
+| G4 | 审计链不串 `prev_hash` | 13.1（`prev_mismatch`） |
+| G5 | 审计自检恒返回 ok | 13.1 / 13.3 / 13.4 |
+
+**这一轮踩的坑，比变异本身值得说 —— 全是「假红/假绿」：**
+
+1. **共享一个库 → 变异假绿。** 基线份和变异份共用一个 sqlite 时，`self-a` 已经注册过、
+   坏地址那条被前面的注册吃掉，5 发变异全部报「仍全 PASS」。改成**每次跑一份库**。
+2. **`env -u` 折行写错 → 变异没生效。** `if ! ( cd x && env -u A \` + 换行 +
+   `-u B python3 ... )`，第二行被当成独立命令，`-u` 自己成了一条命令 → 变异没执行，
+   报告里的「转红」全是别的原因。改成一行写完。
+3. **崩溃被判成绿。** 拆实现常让断言脚本中途抛异常，输出里既有 `PASS` 也有 `Traceback`。
+   先判 `PASS` 就会读成「仍全绿」。判据顺序改成**崩溃优先**。
+4. **驱动脚本 import 了原仓库。** `sys.path.insert(0, os.getcwd())` 之下，
+   从 `$ROOT` 抽出来的那份驱动脚本 import 的是**未变异**的代码 —— 变异变在空气里。
+   改成**每跑一份副本就重新抽一次**驱动脚本。
+5. **白名单判断被硬编码。** `if scheme not in ("http","https")` 让「改 `ALLOWED_SCHEMES`」
+   这一发变异根本不转红。改成只留一个判断点（`not in ALLOWED_SCHEMES`），
+   并给 `file://` 单独加一条断言 —— 它是最容易被「顺手加进白名单」的那个。
+
+一句话：**变异验证本身也会假绿**。它掉进过的每一个坑，都值得在脚本里留一条注释 ——
+否则下一个人会以为「全 RED」是在说被测代码，其实是在说测试装置。

@@ -19,6 +19,8 @@
   - **凭据只存哈希**（`auth.hash_secret`），明文只在签发时回一次；
     轮换写新哈希、吊销写空串——「空」表示不可认证，不等于「密钥是空串」。
 """
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -94,7 +96,11 @@ CREATE TABLE IF NOT EXISTS audit (
     actor        TEXT NOT NULL,
     action       TEXT NOT NULL,
     subject      TEXT NOT NULL DEFAULT '',
-    detail       TEXT NOT NULL DEFAULT '{}'
+    detail       TEXT NOT NULL DEFAULT '{}',
+    -- append-only 的**可验证**形态：本行哈希 = H(上一行哈希 | 本行规范化内容)。
+    -- 光有「只 INSERT」的约定不算 append-only —— 拿到库文件的人一样能改。
+    prev_hash    TEXT NOT NULL DEFAULT '',
+    hash         TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action);
 
@@ -121,6 +127,15 @@ CREATE TABLE IF NOT EXISTS meta (
     updated_at   REAL NOT NULL
 );
 """
+
+
+def _audit_hash(prev, actor, action, subject, payload):
+    """审计链单行哈希。用 `\x00` 分隔，避免「字段内容里带分隔符」造成同串不同义。"""
+    m = hmac.new((prev or "").encode("utf-8"), digestmod=hashlib.sha256)
+    for part in (actor, action, subject, payload):
+        m.update(b"\x00")
+        m.update(str(part if part is not None else "").encode("utf-8"))
+    return m.hexdigest()
 
 
 def now():
@@ -175,6 +190,17 @@ class Store:
                 raise ValueError(f"不认识的列类型：{ddl}")
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE agents ADD COLUMN {name} {ddl}")
+        # 审计链的两列（老库补列）。补完的行 hash 为空 —— 历史流水**没有被链住**，
+        # 所以 `audit_verify()` 会从「第一条空 hash」处把 verified 标成 False，
+        # 而不是假装全链完好（那才是假绿）。
+        acols = {r["name"] for r in
+                 self._conn.execute("PRAGMA table_info(audit)").fetchall()}
+        for name in ("prev_hash", "hash"):
+            if not re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+                raise ValueError(f"非法列名：{name}")
+            if name not in acols:
+                self._conn.execute(
+                    f"ALTER TABLE audit ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
 
     def close(self):
         with self._lock:
@@ -192,10 +218,55 @@ class Store:
             return cur
 
     def audit(self, actor, action, subject="", detail=None):
-        """审计流水：只追加。没有 update/delete 入口——这是刻意的。"""
-        self._x("INSERT INTO audit(at,actor,action,subject,detail) VALUES(?,?,?,?,?)",
-                (now(), actor, action, subject,
-                 json.dumps(detail or {}, ensure_ascii=False, default=str)))
+        """审计流水：只追加。没有 update/delete 入口——这是刻意的。
+
+        每一行都带 `prev_hash` / `hash`，构成一条哈希链：本行哈希 =
+        `sha256(上一行哈希 | 本行规范化内容)`。这样「改一行」会让它自己与
+        它之后每一行都对不上，`audit_verify()` 能指到**断在第几行**。
+
+        链只防「改内容」，不防「整段截尾」——把最后 N 行删掉，链依然自洽。
+        截尾要靠外部锚点（定期把最新 hash 抄到别处）。这条写进 SECURITY.md §6，
+        不当成已经解决。
+        """
+        payload = json.dumps(detail or {}, ensure_ascii=False, default=str,
+                             sort_keys=True)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+            prev = (row["hash"] if row and row["hash"] else "")
+            h = _audit_hash(prev, actor, action, subject, payload)
+            self._conn.execute(
+                "INSERT INTO audit(at,actor,action,subject,detail,prev_hash,hash)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (now(), actor, action, subject, payload, prev, h))
+            self._conn.commit()
+
+    def audit_verify(self, limit=100000):
+        """校验审计链。返回 `{ok, checked, broken_at, reason}`。
+
+        `ok=False` 有两种：内容被改（`hash_mismatch`）、历史行没链上
+        （`unchained`，即老库补列后的空 hash 行）。两者都**不静默放过**。
+        """
+        rows = self._q("SELECT * FROM audit ORDER BY seq LIMIT ?", (limit,))
+        prev = ""
+        for r in rows:
+            h = r["hash"] or ""
+            if not h:
+                return {"ok": False, "checked": len(rows), "broken_at": r["seq"],
+                        "reason": "unchained", "detail": "该行没有链哈希（历史行未链接）"}
+            if (r["prev_hash"] or "") != prev:
+                return {"ok": False, "checked": len(rows), "broken_at": r["seq"],
+                        "reason": "prev_mismatch",
+                        "detail": f"期望 prev={prev[:12]}…，库中 {str(r['prev_hash'])[:12]}…"}
+            want = _audit_hash(prev, r["actor"], r["action"], r["subject"],
+                               r["detail"] or "{}")
+            if not hmac.compare_digest(h, want):
+                return {"ok": False, "checked": len(rows), "broken_at": r["seq"],
+                        "reason": "hash_mismatch",
+                        "detail": "内容与哈希不符（该行被改过）"}
+            prev = h
+        return {"ok": True, "checked": len(rows), "broken_at": None, "reason": "",
+                "head": prev}
 
     def audit_tail(self, limit=50, action=None):
         if action:

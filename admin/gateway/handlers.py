@@ -5,8 +5,11 @@
 请求喂进来，业务语义全在这里。这样同一套业务既能走 HTTP，也能被管理台/CLI
 直接调用（测试就不必起端口）。
 """
+import time
+
 from . import auth as _auth  # noqa: E402
 from . import rules as _rules  # noqa: E402
+from . import safety as _safety  # noqa: E402
 from .store import Store
 
 
@@ -80,6 +83,15 @@ class Gateway:
             if f not in req or req.get(f) is None:
                 raise GatewayError(f"缺必填字段：{f}", code=422,
                                    extra={"field": f})
+        # 回调地址校验（SSRF 前置闸门）：`endpoint` 是唯一由外部决定、
+        # 将来会被网关主动连接的东西。
+        #
+        # **先判空，再判地址**：空 endpoint 属于「完整性」问题（deny-empty 规则管），
+        # 不归地址闸门；两处都拒的话，403 会变成 422，调用方看不出该补哪个字段。
+        # 也别把地址校验挪到幂等判断之后 —— 「重名 + 坏地址」会走幂等分支直接 200，
+        # 坏地址一条不落地、也没人知道它该被拒。
+        if str(req.get("endpoint") or "").strip():
+            req["endpoint"] = self._check_endpoint(req["endpoint"])
         existing = self.store.list_agents(limit=100000)
         # 重名 → 幂等返回既有（不制造重复身份）。
         #
@@ -128,6 +140,14 @@ class Gateway:
         return {"ok": True, "agent": agent, "verdict": verdict,
                 "credential": _credential_payload(agent)}
 
+    def batch_plan(self, requests, dry_run=True, actor="operator"):
+        """批量预演的**唯一入口**：/rules/dry-run 与 register_batch 都走这里。
+
+        两处各写一份预演逻辑的后果是「预演说 allow、真写被拒」——
+        这种不一致比没有预演更坏。
+        """
+        return self.register_batch(requests, actor=actor, dry_run=dry_run)
+
     def register_batch(self, requests, actor="operator", dry_run=False,
                        batch=None):
         """批量注册 —— 500 个 agent 的主入口。
@@ -135,11 +155,33 @@ class Gateway:
         先对全批做**一次联合裁决**（同批互相计入限流），再逐个落库。
         `dry_run=True` 只出预演报告，不写库（先看再写）。
         """
-        requests = list(requests or [])
+        requests = [dict(r or {}) for r in (requests or [])]
         if not requests:
             raise GatewayError("空批次", code=422)
+        # 地址校验放在**裁决之前**：预演阶段就把「这个 endpoint 根本不该被登记」
+        # 报出来，而不是让它以 pending 出现在报告里、等真写时逐个 422。
+        #
+        # 坏地址的条目直接标成 `admit=False`（deny + 分类码），**不交给规则表** ——
+        # 规则表不认识地址，交给它就会得出「allow」：那就成了「预演说行、真写被拒」，
+        # 比没有预演更坏。这是组 12.10 锁着的东西。
+        for req in requests:
+            if not str(req.get("endpoint") or "").strip():
+                continue  # 空地址归 deny-empty 规则判（完整性，不是地址问题）
+            try:
+                req["endpoint"] = self._check_endpoint(req.get("endpoint"),
+                                                       actor=actor)
+            except GatewayError as e:
+                req["_endpoint_error"] = e.extra
         plan = _rules.batch_plan(requests, self.ruleset,
                                  existing=self.store.list_agents(limit=100000))
+        for item in plan["results"]:
+            err = (item["request"] or {}).get("_endpoint_error")
+            if err:
+                item["verdict"].update({
+                    "admit": False, "state": "retired", "rule": "deny-endpoint",
+                    "reason": f"回调地址不合规（{err.get('reason')}）",
+                    "endpoint_error": err})
+        plan["summary"] = _rules.summarize(plan["results"])
         if dry_run:
             return {"ok": True, "dry_run": True, "plan": plan,
                     "summary": plan["summary"]}
@@ -368,6 +410,17 @@ class Gateway:
                                          for k in (r.get("limits") or {})}),
             # 第二道（签名/防重放）的**开关状态**：部署方要能一眼看出
             # 「这次上线到底开没开签名」，而不是去翻 env。
+            # 第三道：回调地址（SSRF 前置闸门）。开关状态必须自报 ——
+            # 「开了闸门」和「没装闸门」不能长得一样。
+            "ssrf": {
+                "allow_private": _safety.allow_private(),
+                "schemes": list(_safety.ALLOWED_SCHEMES),
+                "denied_hosts": sorted(_safety._METADATA_HOSTS)[:4],
+                "note": ("回调地址在注册时校验：只收 http/https、拒内网/回环/元数据地址。"
+                         "字面量级判据，拦不住精心构造的域名——真正拨号时必须再验一次。"),
+            },
+            # 审计 append-only 是不是**真的**可验证，而不只是「没有 delete 入口」。
+            "audit_chain": self.store.audit_verify(),
             "signing": {
                 "required": _auth.signing_required(),
                 "scheme": _auth.SCHEME,
@@ -381,7 +434,33 @@ class Gateway:
             },
         }
 
+    def maintenance(self, nonce_keep_sec=None, actor="operator"):
+        """定期清理：过期 nonce。返回删掉的行数（可断言）。
+
+        nonce 表随流量线性增长，不清理迟早撑爆库；窗口只在这段时间内有意义
+        （窗口外的 nonce 本来就过不了时钟校验），所以按窗口保留就够。
+        """
+        keep = int(nonce_keep_sec if nonce_keep_sec is not None
+                   else _auth.window() * 2)
+        older = time.time() - keep
+        n = self.store.prune_nonces(older)
+        self.store.audit(actor, "maintenance.prune_nonces", "",
+                         {"removed": n, "keep_sec": keep})
+        return {"ok": True, "pruned_nonces": n, "keep_sec": keep}
+
     # ---------------- 内部 ----------------
+    def _check_endpoint(self, endpoint, actor="operator"):
+        """校验并规范化回调地址；不合规 → 422（不是 403：格式问题不是权限问题）。"""
+        try:
+            return _safety.check_endpoint(endpoint,
+                                          allow_private=_safety.allow_private())
+        except _safety.EndpointError as e:
+            self.store.audit(actor, "agent.endpoint.reject", str(endpoint)[:120],
+                             {"reason": e.reason, "detail": e.detail})
+            raise GatewayError(f"回调地址不合规：{e.detail or e.reason}",
+                               code=422, extra={"reason": e.reason,
+                                                "field": "endpoint"})
+
     def _auth(self, agent_id, secret):
         """凭据校验：**比对哈希**，不比对明文。
 

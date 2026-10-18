@@ -239,8 +239,18 @@ def batch_plan(requests, rules=None, existing=None):
             # 预演也要把「会被激活的人」计入，否则同批次互相挤上限算不准
             existing.append({"project": req.get("project"),
                              "name": req.get("name")})
+    return {"results": out, "summary": summarize(out),
+            "rules": [r.get("id") for r in rules]}
+
+
+def summarize(results):
+    """把逐条裁决汇总成 allow / review / deny / degraded。
+
+    单独抽出来，是因为「预演」和「批量真写」的汇总口径必须是**同一份代码**：
+    两边各写一遍，迟早一边把 degraded 算进 allow、另一边不算。
+    """
     summary = {"allow": 0, "review": 0, "deny": 0, "degraded": 0}
-    for i in out:
+    for i in results:
         v = i["verdict"]
         if not v["admit"]:
             summary["deny"] += 1
@@ -250,4 +260,4 @@ def batch_plan(requests, rules=None, existing=None):
             summary["review"] += 1
         if v.get("degraded"):
             summary["degraded"] += 1
-    return {"results": out, "summary": summary, "rules": [r.get("id") for r in rules]}
+    return summary

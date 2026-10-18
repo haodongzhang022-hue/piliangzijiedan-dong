@@ -373,9 +373,12 @@ def build_router(gateway=None):
         reqs = body.get("agents") or []
         if not reqs:
             raise GatewayError("缺 agents 数组", code=422)
-        plan = _rules.batch_plan(reqs, gw.ruleset,
-                                 existing=gw.store.list_agents(limit=100000))
-        return {"ok": True, "plan": plan, "summary": plan["summary"]}
+        # 预演也过一遍地址闸门：不然报告里看不出「这条地址真写会被 422」，
+        # 预演就成了一张假承诺（预演说 allow，真写被拒 —— 最难查的那种不一致）。
+        plan = gw.batch_plan(reqs, dry_run=True)
+        return {"ok": True, "plan": {"results": plan["plan"],
+                                     "summary": plan["summary"]},
+                "summary": plan["summary"]}
 
     # ---------------- 注册 ----------------
     def h_register(req):
@@ -470,6 +473,16 @@ def build_router(gateway=None):
         q = req["query"]
         return gw.audit_tail(_int_q(q, "limit", 50), q.get("action"))
 
+    def h_audit_verify(req):
+        # 审计链自检：**结果进响应**，不只是拒绝时用。
+        # 「append-only」如果是靠约定，那就等于没有；这里给可验证的形态。
+        return {"ok": True, "audit_chain": gw.store.audit_verify()}
+
+    def h_maintenance(req):
+        q = req["query"]
+        keep = _int_q(q, "nonce_keep_sec", _auth.window() * 2)
+        return gw.maintenance(nonce_keep_sec=keep, actor=_actor(req))
+
     # ---------------- 挂路由 ----------------
     # `level` = 要谁的钥匙：
     #   anonymous 谁都能调（**只剩自描述与健康探针**）
@@ -499,6 +512,12 @@ def build_router(gateway=None):
            "消息列表（他人消息体也在内 → 治理面）", "operator", method="get")
     _gated(f"{API_PREFIX}/audit", h_audit,
            "审计流水（append-only；含被拒记录）", "operator", method="get")
+    _gated(f"{API_PREFIX}/audit/verify", h_audit_verify,
+           "校验审计哈希链（返回断在第几行；老库未链上的行会如实报）",
+           "operator", method="get")
+    _gated(f"{API_PREFIX}/maintenance", h_maintenance,
+           "运维清理（过期 nonce；窗口外的 nonce 本来就过不了校验）",
+           "operator")
     _gated(f"{API_PREFIX}/security", h_security,
            "安全态势（凭据存储形态 / 令牌是否默认 / 限流额度）",
            "operator", method="get")

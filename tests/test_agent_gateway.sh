@@ -15,6 +15,9 @@
 #   9  哈希与吊销          库里不存明文 / 吊销后旧密钥作废 / 轮换后旧密钥作废
 #   10 事件源与自描述      触发要 operator、/meta 不带运行态、层级在自述里
 #   11 审计留痕            拒绝也进流水、actor 是已认证身份不是自报
+#   12 回调地址闸门        SSRF：协议/回环/私有段/元数据，预演与真写同结论
+#   13 审计链              改一行就断在那一行；安全态势与自检同结论
+#   14 运维清理            过期 nonce 可清；清理要 operator
 # 无需网络、无需上游 local-agent，直接用 router 直调（不起端口）。
 # ============================================================
 set -u
@@ -491,6 +494,100 @@ check(all(x["actor"] != "root" for x in call("GET", "/api/v1/audit",
                                             query={"limit": "50"})[1]["audit"]),
       "11.4 body 里的 actor 不生效（不能让调用方自称身份）", "")
 
+# ---------- 组 12：回调地址闸门（SSRF 前置） ----------
+# 只要哪天加投递 worker，`endpoint` 就是「服务端主动连接的目标」。
+# 登记时不拦，就等于把内网当跳板。判据是**分类码**，不是散文——
+# 对接方要知道该改协议、还是换主机、还是换地址。
+BAD_EPS = [
+    ("ftp://h/x", "scheme", "12.1a 非 http(s) 协议拒（ftp）"),
+    # file:// 单独列一条：它是最容易被「顺手加进白名单」的一个
+    # （本机调试时很想用），所以白名单本身也要被断言钉住。
+    ("file:///etc/passwd", "scheme", "12.1b 非 http(s) 协议拒（file）"),
+    ("http://localhost:9000/x", "loopback_host", "12.2 localhost 拒"),
+    ("http://127.0.0.1:8091/", "private_ip", "12.3 回环 IP 拒（别把自己登记成回调）"),
+    ("http://169.254.169.254/latest/meta-data/", "private_ip",
+     "12.4 云元数据地址拒（SSRF 的经典目标）"),
+    ("http://[::1]/x", "private_ip", "12.5 IPv6 回环拒"),
+    ("http://10.1.2.3:6379/", "private_ip", "12.6 私有段拒"),
+]
+for ep, reason, tag in BAD_EPS:
+    s, b = call("POST", "/api/v1/agents",
+                {"name": "bad-ep-" + reason, "project": "dongjiagoushi",
+                 "endpoint": ep})
+    check(s == 422 and (b or {}).get("reason") == reason,
+          tag + f" → 422/{reason}", f"{s} {(b or {}).get('reason')}")
+
+s, b = call("GET", "/api/v1/agents", query={"limit": "500"})
+check(all(a["endpoint"] != "http://169.254.169.254/latest/meta-data/"
+          for a in b["agents"]),
+      "12.7 被拒的地址没有落进注册表", "")
+s, b = call("GET", "/api/v1/audit", query={"limit": "300"})
+acts = [x["action"] for x in b["audit"]]
+check("agent.endpoint.reject" in acts,
+      "12.8 拒收地址进审计（不然「谁试过登记元数据地址」查不到）",
+      str([a for a in acts if "endpoint" in a][:3]))
+
+# 12.9 重名 + 坏地址 → **不许**走幂等静静 200。
+# 这是刻意构造的分歧点：幂等分支返回 200 看起来很「友好」，
+# 但那样坏地址就永远不会被报出来。
+s, b = call("POST", "/api/v1/agents",
+            {"name": "self-a", "project": "dongjiagoushi",
+             "endpoint": "http://169.254.169.254/"})
+check(s == 422 and not (b or {}).get("idempotent"),
+      "12.9 重名 + 坏地址不走幂等 200（坏地址必须被报出来）", f"{s}")
+
+# 12.10/12.11 预演与真写**同结论**：预演说 allow 的，真写不该 422。
+# 反过来更致命——预演说 allow、真写被拒，等于预演在骗人。
+dry_req = [{"name": "dry-ok-1", "project": "dongjiagoushi",
+            "endpoint": "https://ok.example/h1"},
+           {"name": "dry-bad-1", "project": "dongjiagoushi",
+            "endpoint": "ftp://nope/h"}]
+s, b = call("POST", "/api/v1/rules/dry-run", {"agents": dry_req})
+check(s == 200 and (b or {}).get("summary", {}).get("allow") == 1,
+      "12.10 预演计入地址闸门（坏地址不算 allow）", str((b or {}).get("summary")))
+s, b = call("POST", "/api/v1/agents/batch",
+            {"batch": "dry-gate", "agents": dry_req})
+check(s == 200 and len((b or {}).get("created") or []) == 1
+      and len((b or {}).get("rejected") or []) == 1,
+      "12.11 批量真写与预演同结论（1 建 1 拒，不是 2 建）",
+      f"created={len((b or {}).get('created') or [])} "
+      f"rejected={len((b or {}).get('rejected') or [])}")
+
+# ---------- 组 13：审计链可验证 ----------
+s, b = call("GET", "/api/v1/audit/verify")
+ch = (b or {}).get("audit_chain", {})
+check(s == 200 and ch.get("ok") is True, "13.1 审计链自洽（head 可对账）",
+      str(ch.get("reason")))
+check(ch.get("checked", 0) > 0, "13.2 链上确实有行（不是空链报绿）",
+      str(ch.get("checked")))
+
+# 13.3 改一行 → 必须断在那一行。**直接改库**，走接口是改不动的（没有更新入口）。
+import sqlite3
+_con = sqlite3.connect(os.environ["GATEWAY_DB"])
+_target = _con.execute("SELECT seq FROM audit ORDER BY seq LIMIT 1").fetchone()[0]
+_con.execute("UPDATE audit SET subject='forged' WHERE seq=?", (_target,))
+_con.commit(); _con.close()
+s, b = call("GET", "/api/v1/audit/verify")
+ch = (b or {}).get("audit_chain", {})
+check(ch.get("ok") is False and ch.get("broken_at") == _target
+      and ch.get("reason") == "hash_mismatch",
+      "13.3 改过的行被指出来（hash_mismatch + broken_at）",
+      f"{ch.get('ok')} {ch.get('broken_at')} {ch.get('reason')}")
+# 安全态势里也要自报同一结论 —— 不许「一个接口说破了、另一个说没事」
+s, b = call("GET", "/api/v1/security")
+check((b or {}).get("security", {}).get("audit_chain", {}).get("ok") is False,
+      "13.4 安全态势与自检接口同结论（不分裂）", "")
+
+# ---------- 组 14：运维清理 ----------
+s, b = call("POST", "/api/v1/maintenance")
+check(s == 200 and "pruned_nonces" in (b or {}),
+      "14.1 过期 nonce 可清理（表随流量长，不清理迟早撑爆）",
+      f"{s} {(b or {}).get('error')}")
+# `headers={}` 在 call() 里是「就是它说了算」，但 `op` 默认 True 时仍会叠钥匙 ——
+# 要验匿名必须显式 `op=False`（踩过：这条先假绿过一次）。
+s, b = call("POST", "/api/v1/maintenance", headers={}, op=False)
+check(s == 401, "14.2 清理要 operator 钥匙（匿名不能清库）", f"{s}")
+
 for cond, tag, detail in FW:
     print(("PASS" if cond else "FAIL") + "\t" + tag + ("\t" + detail if detail else ""))
 PY
@@ -502,6 +599,15 @@ else
     [ -z "$verdict" ] && continue
     if [ "$verdict" = "PASS" ]; then ok "$tag"; else bad "$tag${detail:+（$detail）}"; fi
   done < "$OUT"
+fi
+
+echo "== 第 15 组：变异验证（组 12–14 的断言有鉴别力吗） =="
+MUT_OUT="$(bash tests/.gateway_mutations.sh 2>&1)"
+echo "$MUT_OUT"
+if echo "$MUT_OUT" | grep -q "❌"; then
+  bad "15 变异验证有未转红的项（见上）"
+else
+  ok "15 变异验证：地址闸门/协议白名单/预演一致/审计链 全部拆掉即转红"
 fi
 
 echo
