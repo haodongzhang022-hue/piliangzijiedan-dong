@@ -1,7 +1,7 @@
 # CP1-b 语义验证：在 sqlalchemy+sqlite URL 上走 _SQLA_* 代码路径，
 # 验「真事务语义」——提交可见/回滚不可见/异常回滚/tx_depth 归零。
 import os, sys, tempfile
-sys.path.insert(0, "/workspace/scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from repro_common import bootstrap, check, report
 
 d = tempfile.mkdtemp()
