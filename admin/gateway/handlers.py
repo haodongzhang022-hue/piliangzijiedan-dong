@@ -420,7 +420,15 @@ class Gateway:
                          "字面量级判据，拦不住精心构造的域名——真正拨号时必须再验一次。"),
             },
             # 审计 append-only 是不是**真的**可验证，而不只是「没有 delete 入口」。
+            # `keyed=False` 会跟着一起报出来：没设 `GATEWAY_AUDIT_KEY` 时这条链
+            # 只能挡「不会重算」的改动，挡不住拿到库文件又愿意重算的人。
             "audit_chain": self.store.audit_verify(),
+            "audit_key": {
+                "env": "GATEWAY_AUDIT_KEY",
+                "keyed": self.store.audit_verify().get("keyed", False),
+                "note": ("未设密钥时链用公开常量算：能抓到无意/不会重算的改动，"
+                         "抓不到「改完把每行哈希重算一遍」的人。生产环境应当设置。"),
+            },
             "signing": {
                 "required": _auth.signing_required(),
                 "scheme": _auth.SCHEME,

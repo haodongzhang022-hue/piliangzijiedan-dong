@@ -129,13 +129,67 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 
-def _audit_hash(prev, actor, action, subject, payload):
-    """审计链单行哈希。用 `\x00` 分隔，避免「字段内容里带分隔符」造成同串不同义。"""
-    m = hmac.new((prev or "").encode("utf-8"), digestmod=hashlib.sha256)
-    for part in (actor, action, subject, payload):
+#: 审计链的**部署方密钥**。没设时用一把公开常量 —— 那是「能看出无意改动」的
+#: 级别，不是「防住拿到库文件的人」。两者的差别必须自己招认：`audit_verify()`
+#: 的 `keyed` 字段如实报，缺 table（SECURITY.md §6）里也写清。
+AUDIT_KEY_ENV = "GATEWAY_AUDIT_KEY"
+_AUDIT_KEY_UNSET = "piliang-gateway-audit-chain/unkeyed-v1"
+
+
+def audit_key():
+    """返回 `(key_bytes, keyed)`。`keyed=False` 表示用的是公开常量。"""
+    v = os.environ.get(AUDIT_KEY_ENV, "")
+    if v:
+        return hashlib.sha256(v.encode("utf-8")).digest(), True
+    return hashlib.sha256(_AUDIT_KEY_UNSET.encode("utf-8")).digest(), False
+
+
+def _audit_hash(prev, actor, action, subject, payload, key=None):
+    """审计链单行哈希 = HMAC(key, prev_hash | actor | action | subject | detail)。
+
+    为什么带密钥：`prev_hash` 就存在**同一张表**里。不带密钥的话，拿到 sqlite
+    文件的人改完一行、把后面每行的 hash 重算一遍填回去，`audit_verify()`
+    照样 `ok=True` —— 那它挡的只是「不会重算的改动」。
+
+    为什么用 HMAC 而不是 `sha256(prev | …)`：后者等价于
+    「允许任意长度扩展的 MAC」，拿到中间状态就能续算出后继行。
+    用 `\x00` 分隔，避免「字段内容里带分隔符」造成同串不同义。
+    """
+    k = key if key is not None else audit_key()[0]
+    m = hmac.new(k, digestmod=hashlib.sha256)
+    for part in (prev, actor, action, subject, payload):
         m.update(b"\x00")
         m.update(str(part if part is not None else "").encode("utf-8"))
     return m.hexdigest()
+
+
+def _detail_json(raw, anchor):
+    """把库里那行 detail 还原成「算哈希时用的串」。
+
+    链首那一行的 detail 里带着我们后来补进去的 `chain_anchor` —— 校验时必须
+    按同样的形态补回去，否则升级库上会出现「谁都没动却 hash_mismatch」的假红。
+    """
+    if anchor is None:
+        return raw
+    try:
+        d = json.loads(raw or "{}")
+    except Exception:
+        return raw
+    if not isinstance(d, dict) or "chain_anchor" in d:
+        return raw
+    d["chain_anchor"] = anchor
+    return json.dumps(d, ensure_ascii=False, default=str, sort_keys=True)
+
+
+def _anchor_of(row):
+    try:
+        return int(json.loads(row["detail"] or "{}").get("chain_anchor") or 0)
+    except Exception:
+        return 0
+
+
+def _row_exists(rows, seq):
+    return any(int(r["seq"]) == seq for r in rows)
 
 
 def now():
@@ -221,19 +275,41 @@ class Store:
         """审计流水：只追加。没有 update/delete 入口——这是刻意的。
 
         每一行都带 `prev_hash` / `hash`，构成一条哈希链：本行哈希 =
-        `sha256(上一行哈希 | 本行规范化内容)`。这样「改一行」会让它自己与
+        `HMAC(部署方密钥, 上一行哈希 | 本行规范化内容)`。这样「改一行」会让它自己与
         它之后每一行都对不上，`audit_verify()` 能指到**断在第几行**。
 
+        **链首带起点**：`prev` 为空时（链首，或链断在老库未链上的历史行之后），
+        本行 detail 里记 `chain_anchor = 最后一个没链上的历史行的 seq`（没有则 0）。
+        这样断点**前面**那一行也被锁住 —— 否则升级上来的库上，改老历史行永远
+        只报 `unchained`，指不到真正被动过的那一行。
+
         链只防「改内容」，不防「整段截尾」——把最后 N 行删掉，链依然自洽。
-        截尾要靠外部锚点（定期把最新 hash 抄到别处）。这条写进 SECURITY.md §6，
+        截尾要靠外部锚点（定期把最新 `head` 抄到别处）。这条写进 SECURITY.md §6，
         不当成已经解决。
         """
-        payload = json.dumps(detail or {}, ensure_ascii=False, default=str,
+        detail = dict(detail or {})
+        payload = json.dumps(detail, ensure_ascii=False, default=str,
                              sort_keys=True)
         with self._lock:
+            # 上一行：优先取**链上的**最后一行；链上一行都没有（新库 / 刚补列的
+            # 老库）则退到表里最后一行。后者只为拿「起点」—— 见下。
             row = self._conn.execute(
-                "SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
-            prev = (row["hash"] if row and row["hash"] else "")
+                "SELECT seq, hash FROM audit WHERE hash<>'' ORDER BY seq DESC"
+                " LIMIT 1").fetchone()
+            head = self._conn.execute(
+                "SELECT seq FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+            prev = (row["hash"] if row else "")
+            if not prev:
+                # 链首 / 断在老库历史行之后：把**起点**记进本行 detail。
+                # 起点 = 表里最后一行（还没链上）的 seq，没有行则 0 ——
+                # 这样那一行也被锁住：改它，则下一条链上的行 detail 对不上；
+                # 删它，则起点悬空。两种都能被指出来。
+                # 为什么不塞进 prev_hash：那一列要留空，否则 `unchained` 会变成
+                # `prev_mismatch`（升级上来的库，第一句话该是「历史段没链住」）。
+                detail = dict(detail or {})
+                detail["chain_anchor"] = int(head["seq"]) if head else 0
+                payload = json.dumps(detail, ensure_ascii=False, default=str,
+                                     sort_keys=True)
             h = _audit_hash(prev, actor, action, subject, payload)
             self._conn.execute(
                 "INSERT INTO audit(at,actor,action,subject,detail,prev_hash,hash)"
@@ -242,31 +318,79 @@ class Store:
             self._conn.commit()
 
     def audit_verify(self, limit=100000):
-        """校验审计链。返回 `{ok, checked, broken_at, reason}`。
+        """校验审计链。返回 `{ok, checked, broken_at, reason, head, keyed, unchained}`。
 
-        `ok=False` 有两种：内容被改（`hash_mismatch`）、历史行没链上
-        （`unchained`，即老库补列后的空 hash 行）。两者都**不静默放过**。
+        `ok=False` 有三种，都是**不静默放过**：
+
+          `hash_mismatch` 内容被改（该行对不上自己的哈希）
+          `prev_mismatch` 行没接上（被删 / 被换位 / 链首的起点被改）
+          `unchained`     老库补列后的历史行，从没被链过
+
+        换了 `GATEWAY_AUDIT_KEY` 也会表现为 `hash_mismatch`（第一行就对不上），
+        这是刻意不区分：区分它等于给「伪造者」一个提示。
+
+        **`unchained` 不挡后面**：老库那段历史没链上，但之后的新行照样被链住、
+        照样验过（`checked` 只算真验过的行，不拿「扫了多少」冒充「验了多少」）。
+        断言 13.5/13.6 锁的就是这件：升级库上新写的行被改，必须被指出来。
+
+        `keyed=False` 必须自己招认：没设 `GATEWAY_AUDIT_KEY` 时链用公开常量算，
+        能挡住「无意/不会重算」的改动，挡不住「拿到库文件且愿意重算」的人。
         """
+        key, keyed = audit_key()
         rows = self._q("SELECT * FROM audit ORDER BY seq LIMIT ?", (limit,))
         prev = ""
-        for r in rows:
+        unchained = []
+        last = 0
+        for idx, r in enumerate(rows):
             h = r["hash"] or ""
             if not h:
-                return {"ok": False, "checked": len(rows), "broken_at": r["seq"],
-                        "reason": "unchained", "detail": "该行没有链哈希（历史行未链接）"}
-            if (r["prev_hash"] or "") != prev:
-                return {"ok": False, "checked": len(rows), "broken_at": r["seq"],
+                unchained.append(idx)
+                # 不断链：`prev` 保持不变（不跳进语义，只如实记「这几行没链上」），
+                # 下一行链上的行会自己带 `chain_anchor` 起点。
+                continue
+            got_prev = str(r["prev_hash"] or "")
+            if got_prev != prev:
+                return {"ok": False, "checked": last + 1, "broken_at": r["seq"],
                         "reason": "prev_mismatch",
-                        "detail": f"期望 prev={prev[:12]}…，库中 {str(r['prev_hash'])[:12]}…"}
+                        "unchained": unchained, "keyed": keyed,
+                        "detail": f"期望 prev={prev or '（链首）'}…，"
+                                  f"库中 {got_prev or '（空）'}…"}
             want = _audit_hash(prev, r["actor"], r["action"], r["subject"],
-                               r["detail"] or "{}")
+                               _detail_json(r["detail"] or "{}",
+                                            _anchor_of(r) if not prev else None),
+                               key=key)
             if not hmac.compare_digest(h, want):
-                return {"ok": False, "checked": len(rows), "broken_at": r["seq"],
-                        "reason": "hash_mismatch",
-                        "detail": "内容与哈希不符（该行被改过）"}
+                return {"ok": False, "checked": last + 1, "broken_at": r["seq"],
+                        "reason": "hash_mismatch", "unchained": unchained,
+                        "keyed": keyed,
+                        "detail": "内容与哈希不符（该行被改过，或密钥被换过）"}
+            if not prev:
+                # 链首会自报起点：「我从第几行之后才开始链」。起点那一行必须还在，
+                # 否则就是被人删了 —— 删历史行不如「链首悬空」好抓，所以单列一条。
+                anchor = _anchor_of(r)
+                if anchor and not _row_exists(rows, anchor):
+                    return {"ok": False, "checked": last + 1,
+                            "broken_at": r["seq"],
+                            "reason": "prev_mismatch", "unchained": unchained,
+                            "keyed": keyed,
+                            "detail": f"链在 seq={anchor} 处接上，但该行不存在"
+                                      "（历史行被删）"}
             prev = h
+            last = idx
+        if unchained:
+            # 历史段没链上 ≠ 新行没被链。`checked` 只算**真验过**的行：
+            # 把没链上的历史行也算进去，就是在拿「扫了多少行」冒充「验了多少行」。
+            # `unchained` 报最早与最晚的行号（老库那一段可能很长，全列没意义）。
+            return {"ok": False, "checked": last - len(unchained) + 1,
+                    "broken_at": rows[unchained[0]]["seq"],
+                    "reason": "unchained",
+                    "unchained": [int(rows[unchained[0]]["seq"]),
+                                  int(rows[unchained[-1]]["seq"])],
+                    "unchained_count": len(unchained), "keyed": keyed,
+                    "detail": (f"{len(unchained)} 行历史流水没有链哈希（老库补列），"
+                               "从该行起不可验证；此后的新行已链上、且验过")}
         return {"ok": True, "checked": len(rows), "broken_at": None, "reason": "",
-                "head": prev}
+                "unchained": [], "keyed": keyed, "head": prev}
 
     def audit_tail(self, limit=50, action=None):
         if action:

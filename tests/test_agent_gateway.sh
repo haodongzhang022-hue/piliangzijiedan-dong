@@ -545,6 +545,29 @@ dry_req = [{"name": "dry-ok-1", "project": "dongjiagoushi",
 s, b = call("POST", "/api/v1/rules/dry-run", {"agents": dry_req})
 check(s == 200 and (b or {}).get("summary", {}).get("allow") == 1,
       "12.10 预演计入地址闸门（坏地址不算 allow）", str((b or {}).get("summary")))
+# 12.10b 预演报告要带**规则清单**：只说「会怎样」不说「按哪几条算的」，
+# 同一个请求换个规则集结论就变，报告也就复现不了。
+s, b = call("POST", "/api/v1/rules/dry-run", {"agents": dry_req})
+_rules_in_plan = (b or {}).get("plan", {}).get("rules")
+check(isinstance(_rules_in_plan, list) and len(_rules_in_plan) > 0,
+      "12.10b 预演带 `plan.rules`（复现得出用的是哪几条规则）",
+      str(_rules_in_plan)[:80])
+
+# 12.12 元数据主机名的**别名**也要拒。字面量判据下，名单就是唯一的墙；
+# 漏一个别名等于放行一个别名 —— `documentation(.help)` 是最不像元数据的那个。
+META_EPS = ["http://metadata./x", "http://www.metadata/x",
+            "http://documentation/x", "http://documentation.help/x",
+            "http://instance-data./x", "http://a.metadata.goog/x"]
+_bad_meta = []
+for ep in META_EPS:
+    s, b = call("POST", "/api/v1/agents",
+                {"name": "meta-" + str(len(_bad_meta)), "project": "dongjiagoushi",
+                 "endpoint": ep})
+    if not (s == 422 and (b or {}).get("reason") == "metadata_host"):
+        _bad_meta.append(f"{ep}→{s}/{(b or {}).get('reason')}")
+check(not _bad_meta, "12.12 元数据主机名的别名/尾点写法也拒（metadata_host）",
+      str(_bad_meta))
+
 s, b = call("POST", "/api/v1/agents/batch",
             {"batch": "dry-gate", "agents": dry_req})
 check(s == 200 and len((b or {}).get("created") or []) == 1
@@ -577,6 +600,54 @@ check(ch.get("ok") is False and ch.get("broken_at") == _target
 s, b = call("GET", "/api/v1/security")
 check((b or {}).get("security", {}).get("audit_chain", {}).get("ok") is False,
       "13.4 安全态势与自检接口同结论（不分裂）", "")
+
+# 13.5/13.6 升级上来的库（老库补列 → 一段历史行没链上）。
+# 这是**最该被覆盖**的场景：没有它，这条链只在「全新装的库」上有效，
+# 而全新装的库本来也丢不了东西。构造一份独立库，不污染主库。
+import subprocess as _sp
+_up = os.environ["GATEWAY_DB"] + ".upgrade.sqlite3"
+for _f in (_up, _up + "-wal", _up + "-shm"):
+    if os.path.exists(_f):
+        os.remove(_f)
+_drv = r"""
+import json, os, sqlite3, sys
+sys.path.insert(0, os.getcwd())
+os.environ["GATEWAY_DB"] = sys.argv[1]
+from admin.gateway.store import Store
+st = Store(sys.argv[1])
+for i in range(3):
+    st.audit("op", "legacy", "h%d" % i, {"i": i})
+c = sqlite3.connect(sys.argv[1])
+c.execute("UPDATE audit SET hash='', prev_hash=''")
+c.commit(); c.close()
+# 升级之后新写两行（这两行**必须**被链住）
+st.audit("op", "legacy", "new-1", {})
+st.audit("op", "legacy", "new-2", {})
+out = {"before": st.audit_verify()}
+c = sqlite3.connect(sys.argv[1])
+c.execute("UPDATE audit SET subject='forged' WHERE seq=(SELECT MAX(seq) FROM audit)")
+c.commit(); c.close()
+out["tampered"] = st.audit_verify()
+for f in (sys.argv[1] + "-wal", sys.argv[1] + "-shm"):
+    if os.path.exists(f):
+        os.remove(f)
+st.close()
+print(json.dumps(out))
+"""
+_r = _sp.run([sys.executable, "-c", _drv, _up], capture_output=True, text=True,
+             cwd=os.getcwd())
+try:
+    _d = json.loads(_r.stdout.strip().splitlines()[-1])
+except Exception:
+    _d = {}
+_before, _tam = _d.get("before", {}), _d.get("tampered", {})
+check(_before.get("reason") == "unchained",
+      "13.5 升级库如实报 `unchained`（历史段没链住，不假绿）",
+      f"{_before.get('reason')} {_before.get('detail', '')[:50]}")
+check(_tam.get("ok") is False and _tam.get("reason") == "hash_mismatch"
+      and _tam.get("broken_at") == 5,
+      "13.6 升级库上**新写的行**被改也能指出来（断点不再永远停在历史段）",
+      f"{_tam.get('reason')} broken_at={_tam.get('broken_at')}")
 
 # ---------- 组 14：运维清理 ----------
 s, b = call("POST", "/api/v1/maintenance")

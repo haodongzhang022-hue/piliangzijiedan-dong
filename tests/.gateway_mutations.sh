@@ -122,13 +122,37 @@ open(p, "w", encoding="utf-8").write(s.replace(old, '            if False:', 1))
 PYM
 
 # 15.4 审计链不串 prev_hash（每行都当链首）
+# 定位用正则而不是整行字符串：`audit()` 里取上一行 hash 的那句一被重排，
+# 字符串匹配就会「变异点没找到」，而报告看起来像环境坏了（G2 同一个坑）。
 mutate "4 审计链不串 prev" <<'PYM'
+import re
 p = "admin/gateway/store.py"
 s = open(p, encoding="utf-8").read()
-old = '            prev = (row["hash"] if row and row["hash"] else "")'
-if old not in s:
+s2, n = re.subn(r'prev = \(row\["hash"\][^\n]*\)', 'prev = ""', s, count=1)
+if not n:
     raise SystemExit("prev 取值没找到")
-open(p, "w", encoding="utf-8").write(s.replace(old, '            prev = ""', 1))
+open(p, "w", encoding="utf-8").write(s2)
+PYM
+
+# 15.6 链首不记起点（升级库上历史段整个脱锁）
+mutate "6 链首不记起点" <<'PYM'
+import re
+p = "admin/gateway/store.py"
+s = open(p, encoding="utf-8").read()
+s2, n = re.subn(r'detail\["chain_anchor"\] = [^\n]*\n', 'pass\n', s, count=1)
+if not n:
+    raise SystemExit("chain_anchor 没找到")
+open(p, "w", encoding="utf-8").write(s2)
+PYM
+
+# 15.7 预演不带规则清单（说「会怎样」不说「按哪几条算」）
+mutate "7 预演不带规则清单" <<'PYM'
+p = "admin/gateway/api.py"
+s = open(p, encoding="utf-8").read()
+old = '"rules": plan["plan"].get("rules") or []}'
+if old not in s:
+    raise SystemExit("预演 rules 没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, '"rules": []}', 1))
 PYM
 
 # 15.5 审计自检恒绿（最像加固的假加固）

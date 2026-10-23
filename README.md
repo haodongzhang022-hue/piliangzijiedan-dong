@@ -56,13 +56,39 @@ python3 -m admin.gateway --rotate agt_xxx        # 轮换凭据（旧密钥当�
 - **回调地址闸门**：只收 `http`/`https`，拒回环/私有段/云元数据地址（`422` + 理由码，
   如 `scheme` / `private_ip` / `metadata_host`）。默认不放行内网，
   `GATEWAY_ALLOW_PRIVATE_ENDPOINT=1` 才放，开关在 `/api/v1/security` 自报。
-- **审计可验证**：每行带 `prev_hash`/`hash`，`GET /api/v1/audit/verify` 能指到断在第几行
-  （改内容 → `hash_mismatch`；老库未链上 → `unchained`，不假绿）。
+- **审计可验证**：每行带 `prev_hash`/`hash`（HMAC，密钥 `GATEWAY_AUDIT_KEY`），
+  `GET /api/v1/audit/verify` 能指到断在第几行（改内容 → `hash_mismatch`；
+  老库未链上 → `unchained`，但**之后的新行照样验过**，不因历史段脏就整条作废）。
+
+### 审计链自检与清理（HTTP 口径）
+
+CLI 那两个（`--audit-verify` / `--maintenance`）是同一件事的本地入口；
+对外部署时用 HTTP 那两个，都要 operator 钥匙：
+
+```bash
+export OP="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"   # 与服务端一致
+
+# 审计链自检：断在第几行、为什么断（hash_mismatch / prev_mismatch / unchained）
+curl -s -H "X-Operator-Token: $OP" localhost:8091/api/v1/audit/verify
+# → {"ok":true,"audit_chain":{"ok":true,"checked":42,"broken_at":null,
+#     "reason":"","head":"…","keyed":false,"unchained":[]}}
+
+# 清理过期 nonce（保留 2× 签名窗口内的），返回删了几行
+curl -s -X POST -H "X-Operator-Token: $OP" \
+     "localhost:8091/api/v1/maintenance?nonce_keep_sec=600"
+# → {"ok":true,"pruned_nonces":0,"keep_sec":600}
+```
+
+`checked` 是**真验过的行数**，不是扫过的行数 —— 升级上来的库有一段历史行没链上，
+它们不计入 `checked`，只在 `unchained` 里如实报出来（不假绿）。
+`keyed=false` 表示没设 `GATEWAY_AUDIT_KEY`：链用公开常量算，挡得住无意改动、
+挡不住「改完把每行哈希重算一遍」的人。
 
 ### 先设钥匙（不设 = 没加固）
 
 ```bash
 export GATEWAY_OPERATOR_TOKEN="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
+export GATEWAY_AUDIT_KEY="$(python3 -c 'import secrets;print(secrets.token_hex(32))')"  # 审计链密钥
 ```
 
 不设会落到**可预测的内置默认值**，而网关会自己招认这件事：
@@ -127,7 +153,7 @@ GAPD_LOCAL_AGENT="$PWD/../dongjiagoushi/local-agent" bash tests/test_all.sh
 也可以单跑某一套：
 
 ```bash
-bash tests/test_agent_gateway.sh       # 网关：15 组 111 条（含 5 发变异验证）
+bash tests/test_agent_gateway.sh       # 网关：15 组 115 条（含 7 发变异验证）
 bash tests/test_admin_console.sh       # 管理台：4 组 21 条（无上游时第 3 组 SKIP）
 bash tests/test_agent_contract.sh      # 信息契约：8 组 42 条
 bash tests/test_agent_signing.sh       # 签名与防重放：7 组 67 条
@@ -137,9 +163,9 @@ bash tests/test_agent_signing.sh       # 签名与防重放：7 组 67 条
 
 | 环境 | 管理台 | 契约 | 网关 | repro 脚本 | `test_all.sh` 退出码 |
 |---|---|---|---|---|---|
-| 没有上游 | 21/0 + 1 SKIP | 42/0 | 111/0 | 全部 SKIP | `0` |
-| 有上游（**未打批次**） | 27/0 | 42/0 | 111/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
-| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 27/0 | 42/0 | 111/0 | 14/14 PASS | `0` |
+| 没有上游 | 21/0 + 1 SKIP | 42/0 | 115/0 | 全部 SKIP | `0` |
+| 有上游（**未打批次**） | 27/0 | 42/0 | 115/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
+| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 27/0 | 42/0 | 115/0 | 14/14 PASS | `0` |
 
 **第二行会红，但红的意思和别人不一样。** repro 脚本打的是上游代码：
 上游没打那批 patch，脚本 FAIL 是在**证明缺陷还在**（它本来就是个复现器），
@@ -154,7 +180,7 @@ bash tests/test_agent_signing.sh       # 签名与防重放：7 组 67 条
 > 而不是「上游必须是建好表的」——有源未建表会走「未建表」那一类，照样通过。
 
 管理台无上游时第 3 组显式 **SKIP**（不是静默绿）。四套断言都做过变异验证——
-拆掉即转红：网关 **11 + 12 + 5 发**、管理台 8 发、信息契约 **15 发**全 RED
+拆掉即转红：网关 **11 + 12 + 7 发**、管理台 8 发、信息契约 **15 发**全 RED
 （见 `docs/SECURITY.md` §7 / `docs/ADMIN-CONSOLE.md` §5 /
 `docs/AGENT-CONTRACT.md` §7）。
 

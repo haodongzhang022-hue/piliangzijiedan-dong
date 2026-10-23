@@ -376,8 +376,12 @@ def build_router(gateway=None):
         # 预演也过一遍地址闸门：不然报告里看不出「这条地址真写会被 422」，
         # 预演就成了一张假承诺（预演说 allow，真写被拒 —— 最难查的那种不一致）。
         plan = gw.batch_plan(reqs, dry_run=True)
-        return {"ok": True, "plan": {"results": plan["plan"],
-                                     "summary": plan["summary"]},
+        # `rules` 一起带出来：不给的话，预演报告只说「会怎样」，不说「按哪几条
+        # 规则算的」—— 同一个请求在别人的规则集下结论会变，没有这一点就复现不了。
+        return {"ok": True,
+                "plan": {"results": plan["plan"]["results"],
+                         "summary": plan["summary"],
+                         "rules": plan["plan"].get("rules") or []},
                 "summary": plan["summary"]}
 
     # ---------------- 注册 ----------------

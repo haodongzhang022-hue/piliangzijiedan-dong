@@ -139,7 +139,7 @@ curl -s -X POST .../api/v1/agents/$AID/revoke -H "X-Operator-Token: $OP" \
 | `scheme` | 换成 `http` 或 `https`（`file://` `gopher://` 一律不收） |
 | `no_host` | 地址里没主机名，或写成了空串 |
 | `bad_port` | 端口不是数字 / 越界（1–65535） |
-| `metadata_host` | `metadata` 这类云元数据主机名 |
+| `metadata_host` | 云元数据主机名及其别名 / 子域（`metadata` `www.metadata` `documentation` `documentation.help` `instance-data` …，含尾点写法 `metadata.`） |
 | `loopback_host` | `localhost` 及其子域 |
 | `private_ip` | 字面量 IP 属内网 / 回环 / 保留段（`10.` `192.168.` `127.` `169.254.` `::1` …） |
 
@@ -289,7 +289,11 @@ curl -s -X POST http://localhost:8091/api/v1/rules/dry-run \
         {"name": "a3", "project": "acme",        "endpoint": ""}
       ]}'
 # → summary: {"allow":1, "review":1, "deny":1, "degraded":0}
+# → plan.rules: ["allow-trusted-org", "review-new-project", "deny-empty"]   ← 按哪几条规则算的
 ```
+
+`plan.rules` 是这次预演实际套用的规则清单。同一个请求换个规则集结论就会变，
+没有这一项，报告就复现不了（也就没法跟 operator 对上「为什么我这条是 review」）。
 
 ```bash
 # 落库（同一批会互相计入限流，避免同批挤爆上限）

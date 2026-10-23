@@ -140,7 +140,7 @@ Authorization: Gateway-HMAC key_id=operator, nonce=<hex>, ts=<epoch>, sig=<hex>
 | 协议不是 `http`/`https` | `scheme` |
 | 主机名解析不出来 | `no_host` |
 | 端口非数字 / 越界 | `bad_port` |
-| 云元数据常用名（`metadata` …） | `metadata_host` |
+| 云元数据常用名 / 别名 / 子域（`metadata` `www.metadata` `documentation(.help)` `instance-data` …，含尾点写法） | `metadata_host` |
 | `localhost` 及其子域 | `loopback_host` |
 | 字面量 IP 属内网 / 回环 / 链路本地 / 保留 | `private_ip` |
 
@@ -161,20 +161,53 @@ Authorization: Gateway-HMAC key_id=operator, nonce=<hex>, ts=<epoch>, sig=<hex>
 ### 5.7 审计链（append-only 变成**可验证**）
 
 「只 INSERT」是约定，拿到 sqlite 文件的人一样能改。所以每行带
-`prev_hash` / `hash`：`hash = sha256(prev_hash | actor | action | subject | detail)`。
+`prev_hash` / `hash`：
 
 ```
-GET /api/v1/audit/verify     →  {ok, checked, broken_at, reason, head}
-GET /api/v1/security         →  同一结论（audit_chain）
+hash = HMAC(key, prev_hash ‖ \x00 ‖ actor ‖ \x00 ‖ action ‖ \x00 ‖ subject ‖ \x00 ‖ detail)
+```
+
+`detail` 是 `json.dumps(..., sort_keys=True)` 的规范化串；`key` 见下面的密钥一节。
+照这个式子用标准库复算，结果与库里那行逐字节一致 —— 文档与实现不同源过一次
+（上一轮写的是 `sha256(prev_hash | …)`，实跑按文档复算必得 `hash_mismatch`），
+所以这里连分隔符也写出来。
+
+```
+GET /api/v1/audit/verify     →  {ok, checked, broken_at, reason, head, keyed, unchained}
+GET /api/v1/security         →  同一结论（audit_chain / audit_key）
 python3 -m admin.gateway --audit-verify
 ```
 
-`reason` 三种：`hash_mismatch`（内容被改）、`prev_mismatch`（行被删/换位）、
-`unchained`（老库补列后的历史行没有链哈希）。**第三种比前两种重要** ——
-升级上来的库必然有一段没链住的历史，这时报「ok」就是假绿。
+`reason` 三种：`hash_mismatch`（内容被改）、`prev_mismatch`（行被删/换位/起点悬空）、
+`unchained`（老库补列后的历史行没有链哈希）。
+
+**`unchained` 不挡后面。** 升级上来的库必然有一段没链住的历史，这时报「ok」是假绿；
+但也**不能因为历史段脏就整条链作废** —— 那段之后的新行照样被链住、照样验过。
+`checked` 只算真验过的行（不拿「扫了多少行」冒充「验了多少行」）：
+升级库上改一行**新行**，报的是 `hash_mismatch` + 那一行，`broken_at` 不会永远
+停在历史段（断言 13.5/13.6 锁的就是这个）。
+
+**链首带起点。** `prev` 为空时（链首，或链断在历史行之后），新行的 `detail` 里记
+`chain_anchor = 表里最后一行（还没链上）的 seq`。这样断点**前面**那一行也被锁住：
+改它，下一条链上的行 detail 对不上；删它，链首的起点悬空 → `prev_mismatch`。
+不塞进 `prev_hash` 是因为那一列要留空，否则升级库的第一句话就从
+「历史段没链住」变成 `prev_mismatch`，等于把两件事混成一件。
+
+**密钥（`GATEWAY_AUDIT_KEY`）。** `prev_hash` 就存在**同一张表**里：不带密钥的链，
+拿到 sqlite 文件的人改完一行、把后面每行重算一遍填回去，`audit_verify()` 照样
+`ok=True` —— 那它挡的只是「不会重算的改动」。用 HMAC 是为了把这条边界说清：
+
+| 设了 `GATEWAY_AUDIT_KEY` | 没设（`keyed=false`） |
+|---|---|
+| 要重算整条链得先拿到密钥 | 用一把公开常量算，重算门槛为零 |
+| 挡得住「有库文件、会写脚本」的人 | 只挡得住「无意改动 / 不会重算」的人 |
+
+开关状态在 `/api/v1/security.audit_key.keyed` 与 `audit_verify().keyed` 自报 ——
+「链有密钥」和「链没密钥」不能长得一样。换密钥会让整条旧链变成 `hash_mismatch`，
+这是刻意不区分理由：区分它等于给伪造者一个提示。
 
 **它防不住的**：把最后 N 行整段删掉，剩下的链依然自洽（截尾）。要靠外部锚点
-（定期把最新 hash 抄到别的系统）。这条写在缺口表里，不当成已经解决。
+（定期把 `head` 抄到别的系统）。这条写在缺口表里，不当成已经解决。
 
 ## 6. 剩余缺口（不假装没有）
 
@@ -188,7 +221,9 @@ python3 -m admin.gateway --audit-verify
 | **限流是进程内的** | 内存计数 | 多副本各算各的；重启即清零 |
 | ~~`endpoint` 未做 SSRF 防护~~ | ✅ **登记期已补**（§5.6，协议/回环/私有段/元数据分类拒） | — |
 | **SSRF 判据是字面量级** | 不解析域名（DNS rebinding 会让登记期结论过期） | 域名指向内网的仍可登记；**投递 worker 必须在连接时复验一次**，这里只是前置闸门 |
-| **审计链不防截尾** | 删掉尾部 N 行，链仍自洽 | 要靠外部锚点（把最新 hash 定期抄出去）；本文不假装已解决 |
+| **审计链不防截尾** | 删掉尾部 N 行，链仍自洽 | 要靠外部锚点（把最新 `head` 定期抄出去）；本文不假装已解决 |
+| **审计链默认无密钥** | 未设 `GATEWAY_AUDIT_KEY` 时链用公开常量算 | 能挡无意改动，挡不住「改完把每行哈希重算一遍」的人；`keyed=false` 在 `/security` 自报 |
+| **升级库的历史段不可验证** | 补列前的老流水没有链哈希 | 如实报 `unchained`（不假绿），但那段确实查不出改动；此后的新行不受影响 |
 | ~~nonce 表没挂清理~~ | ✅ `POST /api/v1/maintenance`（`--maintenance`）按 `2×窗口` 清理 | 仍需外部定时器驱动（网关不自带调度） |
 | **默认令牌仍会出现在未配置环境** | 设计如此 | 部署清单里必须有一条「设 GATEWAY_OPERATOR_TOKEN」 |
 
@@ -197,7 +232,7 @@ python3 -m admin.gateway --audit-verify
 ## 7. 怎么验
 
 ```bash
-bash tests/test_agent_gateway.sh     # 认证/授权 + 地址闸门 + 审计链：15 组（含变异验证）
+bash tests/test_agent_gateway.sh     # 认证/授权 + 地址闸门 + 审计链：15 组 115 条（含 7 发变异验证）
 bash tests/test_agent_signing.sh     # 签名/防重放：双向绑定 / 重放 / 时钟 / 密钥治理 / 真端口
 bash tests/test_admin_console.sh     # /api/act 的 401/403/200 + 握手 Cookie + 页面不硬编码令牌
 bash tests/test_agent_contract.sh    # 401 也有形状（不是裸 500/HTML）
@@ -255,7 +290,7 @@ M10 一次转红 18 条，因为它把「认不出身份」当成「最高权限
 一个实现被两套信号灯从各自的门进去抓，才叫覆盖；指望其中一套抓到另一扇门的错，
 就是「断言没在断言」的另一副面孔。
 
-### 7.3 地址闸门与审计链的变异验证（5 发，全 RED）
+### 7.3 地址闸门与审计链的变异验证（7 发，全 RED）
 
 脚本在 `tests/.gateway_mutations.sh`（由 `test_agent_gateway.sh` 第 15 组调用）。
 
@@ -265,7 +300,9 @@ M10 一次转红 18 条，因为它把「认不出身份」当成「最高权限
 | G2 | 协议白名单加进 `file://` | 12.1b |
 | G3 | 预演不过地址闸门（预演说 allow、真写被拒） | 12.10 |
 | G4 | 审计链不串 `prev_hash` | 13.1（`prev_mismatch`） |
-| G5 | 审计自检恒返回 ok | 13.1 / 13.3 / 13.4 |
+| G5 | 审计自检恒返回 ok | 13.1 / 13.3 / 13.4 / 13.5 / 13.6 |
+| G6 | 链首不记起点（`chain_anchor`） | 3 条（升级库上「改历史行」「删历史行」都变成查不出） |
+| G7 | 预演响应丢掉 `plan.rules` | 12.10b |
 
 **这一轮踩的坑，比变异本身值得说 —— 全是「假红/假绿」：**
 
@@ -282,6 +319,11 @@ M10 一次转红 18 条，因为它把「认不出身份」当成「最高权限
 5. **白名单判断被硬编码。** `if scheme not in ("http","https")` 让「改 `ALLOWED_SCHEMES`」
    这一发变异根本不转红。改成只留一个判断点（`not in ALLOWED_SCHEMES`），
    并给 `file://` 单独加一条断言 —— 它是最容易被「顺手加进白名单」的那个。
+
+6. **变异点靠整行字符串定位 → 实现一重构就「变异点没找到」。** 重组 `audit()` 时
+   `prev = (row["hash"] if row and row["hash"] else "")` 变成 `prev = (row["hash"] if row else "")`，
+   15.4 当场报「变异点没找到」—— 报告看着像环境坏了，其实是定位太脆。改成**正则**匹配
+   那一行（G2 早就是这么修的，同一个坑踩了第二次）。
 
 一句话：**变异验证本身也会假绿**。它掉进过的每一个坑，都值得在脚本里留一条注释 ——
 否则下一个人会以为「全 RED」是在说被测代码，其实是在说测试装置。

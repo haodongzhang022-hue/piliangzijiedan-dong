@@ -32,8 +32,14 @@ import urllib.parse
 ALLOWED_SCHEMES = ("http", "https")
 
 #: 云元数据服务的常用主机名，一眼就知道不该被登记。
+#:
+#: 名单要**全**才叫墙：字面量判据下，漏一个别名就等于放行一个别名 ——
+#: GCP 那台 `169.254.169.254` 至少有 `metadata` / `metadata.google.internal` /
+#: `metadata.goog` / `www.metadata` / `documentation` / `documentation.help` 几个
+#: 能解析到它的名字（`documentation(.help)` 是最不像元数据的一个，所以最容易漏）。
 _METADATA_HOSTS = frozenset({
-    "metadata", "metadata.google.internal", "metadata.goog",
+    "metadata", "metadata.google.internal", "metadata.goog", "www.metadata",
+    "documentation", "documentation.help",
     "instance-data", "instance-data.ec2.internal",
 })
 
@@ -76,6 +82,9 @@ def check_endpoint(endpoint, allow_private=False):
     if scheme not in ALLOWED_SCHEMES:
         raise EndpointError("scheme", f"只允许 http/https，拿到 {scheme or '空'}")
     host = (p.hostname or "").strip().lower()
+    # 去尾点：`http://metadata./` 与 `http://metadata/` 是同一台主机，
+    # 但字面量比对会漏掉前者（FQDN 的根点写法）。
+    host = host.rstrip(".")
     if not host:
         raise EndpointError("no_host", f"没解析出主机名：{raw}")
     try:
@@ -87,6 +96,11 @@ def check_endpoint(endpoint, allow_private=False):
 
     if host in _METADATA_HOSTS:
         raise EndpointError("metadata_host", f"云元数据地址不可登记：{host}")
+    # 子域也拒：`metadata.google.internal` 已在名单里，但 `x.metadata.goog`
+    # 这类没列进去的还多的是 —— 名单是墙，后缀是墙外面的沟。
+    for meta in _METADATA_HOSTS:
+        if host.endswith("." + meta):
+            raise EndpointError("metadata_host", f"云元数据地址不可登记：{host}")
     for suf in _DENY_HOST_SUFFIXES:
         if host == suf or host.endswith("." + suf):
             raise EndpointError("loopback_host", f"本机地址不可登记：{host}")
