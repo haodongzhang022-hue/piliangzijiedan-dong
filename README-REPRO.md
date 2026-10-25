@@ -115,7 +115,7 @@ PYTHONPATH=. bash tests/test_data_layer.sh    # 含第 8 组迁移 / 第 9 组�
 
 ## 6. 协作规程（非复现内容）
 
-`docs/research/2026-10-23-npc-permission-fallback-order.md` 记录的是 **NPC 在平台上干活时的权限分级与处置顺序**，
+[`docs/research/2026-10-23-npc-permission-fallback-order.md`](docs/research/2026-10-23-npc-permission-fallback-order.md) 记录的是 **NPC 在平台上干活时的权限分级与处置顺序**，
 不是复现环境的一部分，不需要前置仓库、不需要跑脚本。它只回答一个问题：
 **拿到 403 之后该做什么、哪些事不能做。**
 
