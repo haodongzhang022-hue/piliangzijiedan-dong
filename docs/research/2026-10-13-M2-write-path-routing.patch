@@ -1,0 +1,739 @@
+diff -ruN /tmp/m2gen/local-agent/collab/engine.py /tmp/dongjiagoushi/local-agent/collab/engine.py
+--- a/local-agent/collab/engine.py	2026-10-13 11:51:37.780414740 +0800
++++ b/local-agent/collab/engine.py	2026-10-13 11:51:11.200824888 +0800
+@@ -169,16 +169,32 @@
+ 
+ # ---------- ④ 版本整合 ----------
+ 
++def _current_baseline(loc, branch):
++    """实体当前可写的基线版本号（主线版本）。
++
++    口径：**只认版本表的主线最大 vno**，新注册实体无版本行时基线为 **0**
++    （首次写入即 v1）。`checkout` 与 `update_entity_with_base` 共用本函数，
++    保证「取基线」与「验基线」同源——两处口径分歧会直接产生假冲突，
++    把改道写路径卡死（见 `checkout` docstring）。
++    """
++    return int(store.latest_version(loc, branch) or 0)
++
++
+ def checkout(loc, principal="data_admin", branch="main"):
+-    """修改前 checkout：返回当前版本快照 + 基线 vno（读需权限）。"""
++    """修改前 checkout：返回当前版本快照 + 基线 vno（读需权限）。
++
++    基线口径与 `update_entity_with_base` 的判据**同源**（都走 `_current_baseline`）：
++    新注册实体尚无版本行时 baseline=0，「首个写者」方能写进 v1；
++    若此处退回 `ent["version"]`（注册时为 1），首个写者的 base=1 会恒不等于
++    主线 0，落成假冲突——改道链路直接卡死。
++    """
+     if not check_access(principal, loc, "r"):
+         raise PermissionError(f"[collab] {principal} 无权读 {loc}")
+     ent = store.get_entity(loc)
+     if ent is None:
+         raise KeyError(f"[collab] 不存在 {loc}")
+-    latest = store.latest_version(loc, branch)
+-    vno = latest if latest > 0 else ent["version"]
+-    return {"loc": loc, "baseline": vno, "payload": ent["payload"]}
++    return {"loc": loc, "baseline": _current_baseline(loc, branch),
++            "payload": ent["payload"]}
+ 
+ 
+ def update_entity(loc, payload, principal="data_admin", branch="main"):
+@@ -202,9 +218,27 @@
+         return {"loc": loc, "vno": new_vno, "base": base}
+ 
+ 
++def _baseline_mismatch(latest, base_vno):
++    """冲突判据：提交基线是否等于实体当前基线。
++
++    **必须是 `!=` 而非 `>`**。用 `latest > base_vno` 会把
++    「base 落后于 latest」判成冲突，却把「base 领先于 latest」放过去——
++    而后者才是**静默覆盖**的来源：N 个写者各自 checkout 到同一个 base，
++    第 2..N 个写者的 base 都 ≥ latest，全部判 ok，依次推进主线，
++    前一个写者的提交被后一个静默覆盖（无冲突告警）。
++    M1 的并发回归只覆盖了 `ok=1 + conflict=其余` 这条路，未覆盖
++    「同 base 多写者」，故此前未被抓住。
++    """
++    return int(latest or 0) != int(base_vno or 0)
++
++
+ def update_entity_with_base(loc, payload, base_vno, principal="data_admin",
+                             branch="main"):
+-    """带基线版本号的写入（多 agent 并发修改的冲突检测核心）。"""
++    """带基线版本号的写入（多 agent 并发修改的冲突检测核心）。
++
++    冲突判据：**base_vno 必须等于实体当前基线**（见 `_baseline_mismatch`）。
++    相等 → 写新版本并推进主线；不等（无论落后还是领先）→ 冲突提案，主线不动。
++    """
+     if not check_access(principal, loc, "w"):
+         raise PermissionError(f"[collab] {principal} 无权写 {loc}")
+     ent = store.get_entity(loc)
+@@ -213,8 +247,8 @@
+     # 读 latest → 写新版本 必须在同一事务内（消除 TOCTOU 竞态）
+     with db.transaction():
+         latest = store.latest_version(loc, branch)
+-        if latest > base_vno:
+-            # 主干已前进：基于过期版本 → 冲突（独立编号，不推进主线）
++        if _baseline_mismatch(latest, base_vno):
++            # 基线不等于当前值（落后或领先）→ 冲突（独立编号，不推进主线）
+             cv = store.add_conflict_version(loc, payload, author=principal,
+                                             branch=branch, parent_vno=base_vno)
+             admin.record_event(principal, "version_conflict",
+@@ -234,6 +268,176 @@
+     return store.versions_of(loc)
+ 
+ 
++# ---------- ④' 写路径改道（DD-4：checkout → update → merge） ----------
++
++# 受理闸门动作：冲突提案【不得静默落盘】，必须由受理方显式裁决。
++GATE_ACCEPT = "accept"      # 采纳提案：合入主线（经 merge_commit 同款 base 校验）
++GATE_REPLAN = "replan"      # 打回重规划：提案关闭，主线不动
++GATE_ACTIONS = (GATE_ACCEPT, GATE_REPLAN)
++
++# 冲突提案关闭后的落点状态
++_STATUS_CLOSED = "closed"
++
++
++def submit_entity_write(loc, payload, principal="data_admin", branch="main"):
++    """把实体写入**改道**到状态中介三函数：checkout → update_entity_with_base → merge_commit。
++
++    DD-4 的落点。此前各调用方「直接写 payload」——绕过版本整合、ACL、
++    提交整合三道机制；改道后一次写入 = 一次真实的多 agent 提交：
++
++      1. checkout            取基线快照 + base_vno（读需权限）
++      2. update_entity_with_base  基于 base 写新版本；主线已前进则产出**冲突提案**
++      3. commit + merge_commit    声明最小模块粒度并整合进主线
++                                 （base 过期时 merge 同样判 conflict ⇒ 两道校验一致）
++
++    返回 dict：
++      - status="ok"       : 已写入并整合进主线，含 vno / commit_id
++      - status="conflict" : 写入被**闸门拦下**，主线未动，含 gate（待裁决记录）
++      - status="rejected" : 未获写权限（check_access 拒绝），不产生任何落盘
++    """
++    # ① checkout：读需权限（权限不足 → 拒绝，不落盘）
++    if not check_access(principal, loc, "r"):
++        return {"loc": loc, "status": "rejected", "reason": "no-read-access",
++                "principal": principal}
++    if not check_access(principal, loc, "w"):
++        return {"loc": loc, "status": "rejected", "reason": "no-write-access",
++                "principal": principal}
++    snap = checkout(loc, principal=principal, branch=branch)
++    base_vno = snap["baseline"]
++
++    # ② update：基于快照基线写新版本（冲突检测在此完成）
++    res = update_entity_with_base(loc, payload, base_vno, principal=principal,
++                                 branch=branch)
++
++    if res.get("status") == "conflict":
++        # ③ 冲突**不进主线**：开一张受理闸门记录，等受理方裁决
++        gate = _open_gate(loc, principal, branch, payload, base_vno, res)
++        admin.record_event(principal, "write_routed_conflict",
++                           {"loc": loc, "branch": branch, "gate_id": gate["gate_id"]})
++        return {"loc": loc, "status": "conflict", "gate": gate,
++                "vno": res["vno"], "base": base_vno, "latest": res["latest"],
++                "commit_id": ""}
++
++    # ③ 小组提交 → 整合进主线
++    #    提交声明的是**整合期望的父版本**：本写是「基于 base_vno 产出 res.vno」，
++    #    因此期望父版本 = base_vno，而 merge 校验的是「**整合后**主线是否为期望之子」。
++    #    写入已把主线推到 res["vno"]，故此处声明 parent=base_vno 会自判冲突；
++    #    声明 res["vno"] 才能表达「这条提交正是主线当前的头」。
++    scope = f"{loc.split('/')[-1]}@{branch}"
++    commit_id = commit(f"loc://space.{_space_of(loc)}", scope, [loc], [res["vno"]],
++                       submitter=principal)
++    mr = merge_commit(commit_id)
++    if mr["status"] != "merged":
++        detail = (mr.get("details") or [{}])[0]
++        gate = _open_gate(loc, principal, branch, payload, base_vno,
++                          {"vno": res["vno"], "latest": detail.get("latest", 0)})
++        admin.record_event(principal, "write_routed_conflict",
++                           {"loc": loc, "branch": branch, "gate_id": gate["gate_id"],
++                            "via": "merge_commit"})
++        return {"loc": loc, "status": "conflict", "gate": gate, "vno": res["vno"],
++                "base": base_vno, "latest": detail.get("latest", 0),
++                "commit_id": commit_id}
++
++    admin.record_event(principal, "write_routed_merged",
++                       {"loc": loc, "branch": branch, "vno": res["vno"],
++                        "commit_id": commit_id})
++    return {"loc": loc, "status": "ok", "vno": res["vno"], "base": base_vno,
++            "commit_id": commit_id, "gate": None}
++
++
++def _space_of(loc):
++    """从 loc://etype.namespace/id 取 namespace（提交归属空间）。"""
++    body = loc.split("://", 1)[-1]
++    return body.split(".", 1)[-1].split("/", 1)[0] or "root"
++
++
++def _open_gate(loc, principal, branch, payload, base_vno, res):
++    """开一张冲突受理闸门记录（冲突提案的裁决入口）。"""
++    gate_id = f"gate-{uuid.uuid4().hex[:12]}"
++    store.add_gate(gate_id, loc, principal, branch, base_vno,
++                   int(res.get("latest") or 0), int(res.get("vno") or 0), payload)
++    return store.get_gate(gate_id)
++
++
++def conflict_gate(action, loc=None, gate_id=None, principal="data_admin",
++                  branch="main", payload=None):
++    """受理闸门：裁决一条（或该实体全部）未决冲突提案。
++
++    DD-4 要求「冲突不静默落盘」：冲突提案进闸门后**主线不动**，
++    只有受理方显式裁决才收口：
++
++      - action=GATE_ACCEPT：采纳。经 merge_commit 同款 base 校验后合入主线
++        （主线已前进 → 该提案**不可采纳**，返回 status=stale，绝不覆盖他人提交）
++      - action=GATE_REPLAN：打回重规划。提案关闭，主线不动
++
++    参数二选一：gate_id 精确裁决 / loc 裁决该实体全部未决提案。
++    返回 {"action", "results": [...]}；无可裁决项时 results 为空列表（不静默成功）。
++    """
++    if action not in GATE_ACTIONS:
++        raise ValueError(f"[collab] 未知闸门动作 {action!r}，仅支持 {GATE_ACTIONS}")
++    pending = store.pending_gates(loc=loc, gate_id=gate_id)
++    if not pending:
++        return {"action": action, "results": [],
++                "note": "无未决冲突提案（闸门空闲）"}
++
++    results = []
++    for g in pending:
++        r = _apply_gate(g, action, principal, branch, payload)
++        results.append(r)
++    admin.record_event(principal, f"conflict_gate_{action}",
++                       {"gate_ids": [r["gate_id"] for r in results],
++                        "accepted": sum(1 for r in results if r["status"] == "accepted")})
++    return {"action": action, "results": results}
++
++
++def _apply_gate(g, action, principal, branch, payload):
++    """裁决单条闸门记录。"""
++    gid = g["gate_id"]
++    loc = g["loc"]
++    if g["status"] != "pending":
++        return {"gate_id": gid, "loc": loc, "status": "already-decided",
++                "gate_status": g["status"]}
++
++    if action == GATE_REPLAN:
++        store.set_gate_status(gid, "replanned")
++        return {"gate_id": gid, "loc": loc, "status": "replanned",
++                "reason": "打回重规划，主线未动"}
++
++    # accept：采纳提案入主线，但**必须**再走一次 merge_commit 的 base 校验
++    merge_payload = payload if payload is not None else g["payload"]
++    ent = store.get_entity(loc)
++    if ent is None:
++        store.set_gate_status(gid, "stale")
++        return {"gate_id": gid, "loc": loc, "status": "stale",
++                "reason": "实体已不存在"}
++    latest = store.latest_version(loc, branch)
++    # 与 update_entity_with_base 同源判据（`!=`）：base 必须**恰好**等于主线。
++    # 不能用 `latest > base`——那样「base 领先主线」（快照过期到未来）会被
++    # 误判为可采纳，带着 parent_vno=base 写进主线，**静默覆盖**他人提交。
++    # 与 `_baseline_mismatch` 共用一处口径，杜绝第三处判据各自漂移。
++    if _baseline_mismatch(latest, g["base_vno"]):
++        store.set_gate_status(gid, "stale")
++        return {"gate_id": gid, "loc": loc, "status": "stale",
++                "base": g["base_vno"], "latest": latest,
++                "reason": "提案基线不等于主线，提案过期；不可采纳（拒绝覆盖他人提交）"}
++
++    with db.transaction():
++        store.set_version_status(loc, g["proposal_vno"], "closed", branch)
++        store.add_version(loc, latest + 1, merge_payload, author=g["principal"],
++                          branch=branch, parent_vno=int(g["base_vno"]), status="open")
++        store.update_entity_payload(loc, merge_payload, latest + 1)
++        store.set_gate_status(gid, "accepted")
++        admin.record_event(principal, "conflict_accepted",
++                           {"loc": loc, "gate_id": gid, "vno": latest + 1})
++    return {"gate_id": gid, "loc": loc, "status": "accepted", "vno": latest + 1,
++            "base": g["base_vno"]}
++
++
++def pending_conflicts(loc=None):
++    """未决冲突提案（闸门队列）——受理方工作台的数据源。"""
++    return store.pending_gates(loc=loc)
++
++
+ # ---------- ⑤ 小组提交 ----------
+ 
+ def commit(group_loc, scope, entity_locs, base_versions, submitter="data_admin"):
+@@ -262,8 +466,8 @@
+             details.append({"loc": loc, "status": "missing"})
+             continue
+         latest = store.latest_version(loc, "main")
+-        if latest > int(base or 0):
+-            # 主线已前进：需要 rebase，标记冲突
++        if _baseline_mismatch(latest, base):
++            # 声明的 base 与主线不等（落后或领先）→ 需要 rebase，标记冲突
+             merged = False
+             details.append({"loc": loc, "status": "conflict",
+                             "base": base, "latest": latest})
+diff -ruN /tmp/m2gen/local-agent/collab/peer.py /tmp/dongjiagoushi/local-agent/collab/peer.py
+--- a/local-agent/collab/peer.py	2026-10-13 11:51:35.828444861 +0800
++++ b/local-agent/collab/peer.py	2026-10-13 11:50:42.191269141 +0800
+@@ -26,6 +26,7 @@
+ 与 data/admin（消息管线）、scale/broker（横向消息）、data 实体（共享上下文）配合。
+ """
+ import json
++import sys
+ import threading
+ import time
+ 
+@@ -41,6 +42,40 @@
+         collab_engine = None
+ 
+ _lock = threading.Lock()
++
++# 降级留痕表：{场景: [说明, ...]}，供测试断言「无静默降级」
++_DEGRADED = []
++
++
++def _degraded(where, subject, why):
++    """登记一次「降级」——把原先裸 `except: pass` 吞掉的失败暴露出来。
++
++    裸 `except: pass` 的害处不是「没兜住」，而是**兜住了却不说**：
++    上层拿到的是**貌似成功的返回值**（哈希 gid / 未登记 cohort / 未落库消息 /
++    占位会诊意见），故障在数据里查不到。改后：
++
++      - 打进 `_DEGRADED`（测试可见，见 test_collab 第 8 组）；
++      - 写 `stderr`（进程可见，不依赖数据层是否可用——降级本身常因数据层故障）；
++      - 经 `data_admin.record_event` 落库（数据层可用时，供审计）。
++
++    不抛异常：同岗协作属**尽力而为**，一次登记/投递失败不该让整条编队崩掉，
++    但**必须留下可追的痕迹**。
++    """
++    detail = f"[peer] 降级 {where}｜{subject}｜{why}"
++    _DEGRADED.append({"where": where, "subject": str(subject), "why": str(why)})
++    print(detail, file=sys.stderr)
++    if data_admin is not None:
++        try:
++            data_admin.record_event("data_admin", "peer_degraded",
++                                    {"where": where, "subject": str(subject),
++                                     "why": str(why)})
++        except Exception as e:  # noqa: BLE001 仅最末级兜底：数据层也挂了就到此为止
++            print(f"{detail}｜record_event 亦失败：{e}", file=sys.stderr)
++
++
++def degraded_events():
++    """已登记的降级事件（测试/哨兵可断言「本轮无静默降级」）。"""
++    return list(_DEGRADED)
+ # cohort 注册表: cohort_id -> { role, members:{agent_id:{specialty,status}}, mode, ... }
+ _COHORTS = {}
+ 
+@@ -63,13 +98,16 @@
+         try:
+             gid, _new = data_admin.register_gid(etype, biz_key)
+             return gid
+-        except Exception:
++        except Exception as first:  # noqa: BLE001
+             try:
+                 data_admin.init()  # 幂等建表（CREATE TABLE IF NOT EXISTS）
+                 gid, _new = data_admin.register_gid(etype, biz_key)
+                 return gid
+-            except Exception:
+-                pass
++            except Exception as second:  # noqa: BLE001
++                # 降级不静默：gid 落回内存哈希 = 同岗协作「弱寻址」，
++                # 二次触发可能取不回同一实体。必须带上下文留痕，不吞。
++                _degraded("_gid_for", biz_key,
++                          f"register_gid 失败({first}) → init 后重试仍失败({second})")
+     return f"{etype}-{abs(hash(biz_key)) % 999999}"
+ 
+ 
+@@ -125,8 +163,10 @@
+                 payload={"role": role, "mode": mode, "req": req},
+                 parent_loc=f"loc://space.{space}", owner="data_admin",
+             )
+-        except Exception:  # noqa: BLE001
+-            pass
++        except Exception as e:  # noqa: BLE001
++            # 编队已建但未登记到状态中介 → cohort 不可按 loc 寻址，必须留痕
++            _degraded("spawn_cohort", cohort_id,
++                      f"collab_engine.register_entity 失败：{e}")
+     return cohort_id
+ 
+ 
+@@ -249,8 +289,10 @@
+                 f"cohort:{cohort_id}:{topic}", {"from": from_agent, "body": body},
+                 from_agent=from_agent, to_agent=to_agent,
+             )
+-        except Exception:  # noqa: BLE001
+-            pass
++        except Exception as e:  # noqa: BLE001
++            # 消息未落库 = 同岗交互无痕（审计/复盘断链），不得静默
++            _degraded("peer_message", f"{from_agent}→{to_agent}",
++                      f"post_message 失败：{e}")
+     return {"cohort": cohort_id, "from": from_agent, "to": to_agent, "body": body}
+ 
+ 
+@@ -306,8 +348,10 @@
+                 f"问题：{problem}\n请给出 结论(可行/不可行/存疑) + 理由。",
+             )
+             return ("存疑", out) if "存疑" in out else ("可行", out)
+-        except Exception:  # noqa: BLE001
+-            pass
++        except Exception as e:  # noqa: BLE001
++            # LLM 故障降级为占位意见：会诊结论会失真，必须留痕（不吞）
++            _degraded("_agent_opinion", f"{agent_id}@{specialty}",
++                      f"llm.call 失败，降级占位意见：{e}")
+     # 无 LLM 占位：按 agent 序号错开意见，制造可判定的分歧/共识场景
+     h = abs(hash(f"{agent_id}:{problem}")) % 3
+     if h == 0:
+diff -ruN /tmp/m2gen/local-agent/collab/store.py /tmp/dongjiagoushi/local-agent/collab/store.py
+--- a/local-agent/collab/store.py	2026-10-13 11:51:37.780414740 +0800
++++ b/local-agent/collab/store.py	2026-10-13 11:50:42.191269141 +0800
+@@ -262,6 +262,75 @@
+     return out
+ 
+ 
++# ================= conflict_gates（冲突受理闸门 · DD-4） =================
++
++def add_gate(gate_id, loc, principal="", branch="main", base_vno=0,
++             latest_vno=0, proposal_vno=0, payload=None, status="pending"):
++    """登记一条冲突受理闸门记录（冲突提案的裁决入口，主线此时未动）。"""
++    now = db.now_iso()
++    db.execute(
++        """
++        INSERT INTO conflict_gates
++            (gate_id, loc, principal, branch, base_vno, latest_vno, proposal_vno,
++             payload, status, created_at, decided_at)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++        """,
++        (gate_id, loc, principal, branch, int(base_vno or 0), int(latest_vno or 0),
++         int(proposal_vno or 0), _dumps(payload or {}), status, now, ""),
++    )
++    return gate_id
++
++
++def get_gate(gate_id):
++    row = db.query_one("SELECT * FROM conflict_gates WHERE gate_id=?", (gate_id,))
++    if row:
++        row["payload"] = _loads(row.get("payload"))
++    return dict(row) if row else None
++
++
++def pending_gates(loc=None, gate_id=None, status="pending"):
++    """取未决闸门记录（可精确到 gate_id / 实体 loc）。"""
++    sql = "SELECT * FROM conflict_gates WHERE status=?"
++    params = [status]
++    if gate_id:
++        sql += " AND gate_id=?"
++        params.append(gate_id)
++    if loc:
++        sql += " AND loc=?"
++        params.append(loc)
++    sql += " ORDER BY id DESC"
++    out = []
++    for r in db.query(sql, tuple(params)):
++        d = dict(r)
++        d["payload"] = _loads(d.get("payload"))
++        out.append(d)
++    return out
++
++
++def list_gates(loc=None, status=None):
++    sql = "SELECT * FROM conflict_gates WHERE 1=1"
++    params = []
++    if loc:
++        sql += " AND loc=?"
++        params.append(loc)
++    if status:
++        sql += " AND status=?"
++        params.append(status)
++    sql += " ORDER BY id DESC"
++    out = []
++    for r in db.query(sql, tuple(params)):
++        d = dict(r)
++        d["payload"] = _loads(d.get("payload"))
++        out.append(d)
++    return out
++
++
++def set_gate_status(gate_id, status):
++    """改闸门记录状态（accepted/replanned/stale）。"""
++    db.execute("UPDATE conflict_gates SET status=?, decided_at=? WHERE gate_id=?",
++               (status, db.now_iso(), gate_id))
++
++
+ # ================= commits（小组提交） =================
+ 
+ def add_commit(commit_id, group_loc, scope, entity_locs, base_versions, submitter,
+diff -ruN /tmp/m2gen/local-agent/data/schema.py /tmp/dongjiagoushi/local-agent/data/schema.py
+--- a/local-agent/data/schema.py	2026-10-13 11:51:37.789414601 +0800
++++ b/local-agent/data/schema.py	2026-10-13 11:50:42.191269141 +0800
+@@ -197,6 +197,26 @@
+     """,
+     "CREATE INDEX IF NOT EXISTS idx_commits_group ON commits(group_loc)",
+     "CREATE INDEX IF NOT EXISTS idx_commits_status ON commits(status)",
++    # ---- 11b. 冲突受理闸门（DD-4：冲突不静默落盘，须受理方显式裁决）----
++    """
++    CREATE TABLE IF NOT EXISTS conflict_gates (
++        id            INTEGER PRIMARY KEY AUTOINCREMENT,
++        gate_id       TEXT NOT NULL,            -- gate-<uuid>
++        loc           TEXT NOT NULL,            -- 目标实体地址
++        principal     TEXT DEFAULT '',          -- 提案人
++        branch        TEXT DEFAULT 'main',
++        base_vno      INTEGER DEFAULT 0,        -- 提案所基于的基线版本
++        latest_vno    INTEGER DEFAULT 0,        -- 开闸时主线版本（冲突证据）
++        proposal_vno  INTEGER DEFAULT 0,        -- 冲突提案版本号（负数空间）
++        payload       TEXT DEFAULT '{}',        -- 提案内容（采纳时合入）
++        status        TEXT DEFAULT 'pending',   -- pending/accepted/replanned/stale
++        created_at    TEXT,
++        decided_at    TEXT,
++        UNIQUE(gate_id)
++    )
++    """,
++    "CREATE INDEX IF NOT EXISTS idx_gates_loc ON conflict_gates(loc)",
++    "CREATE INDEX IF NOT EXISTS idx_gates_status ON conflict_gates(status)",
+     # ---- 12. 需求（协作运作机制 · 一等实体，与任务/agent 解耦）----
+     """
+     CREATE TABLE IF NOT EXISTS requirements (
+diff -ruN /tmp/m2gen/local-agent/orchestrator.py /tmp/dongjiagoushi/local-agent/orchestrator.py
+--- a/local-agent/orchestrator.py	2026-10-13 11:51:35.839444691 +0800
++++ b/local-agent/orchestrator.py	2026-10-13 11:50:42.191269141 +0800
+@@ -70,6 +70,7 @@
+       - 支持按信号（专长缺口/卡点/高风险）触发差异化补位。
+     """
+     import fractal
++    from collab import engine as collab_engine
+     from collab import peer
+ 
+     plan_text = fractal.describe_plan(plan)
+@@ -78,6 +79,7 @@
+     dev_role = get_role("架构·开发")
+     lead_role = get_role("架构·小组长")
+     lines = [plan_text]
++    routed = []
+ 
+     # ★ Issue #74：为每个小组建同岗位 cohort（差异化编队），
+     #   开发实例数按 devs_per_team 恒定（"一套循环 N 个开发"），不按任务数膨胀——
+@@ -98,6 +100,12 @@
+     for t in plan["teams"]:
+         cid = cohorts[t["team_id"]]
+         sub_req = f"{req}\n（分形小组 {t['team_id']}，任务：{t['tasks']}）"
++        # 开发产出登记为协作实体（loc 可寻址），后续写入经状态中介改道
++        dev_loc = collab_engine.register_entity(
++            "task", f"team{t['team_id']}", f"{t['team_id']}-deliverable",
++            payload={"team": t["team_id"], "tasks": t["tasks"], "output": ""},
++            parent_loc=f"loc://space.team{t['team_id']}", owner="架构·开发",
++        )
+         # 小组内同岗位开发真并行 + 互发消息（不再是串行 for）
+         agents = peer.cohort_members(cid)
+         if len(agents) <= 1:
+@@ -112,13 +120,28 @@
+             team_out = peer.team_parallel_execute(cid, t["tasks"], _dev)
+             for aid, out in team_out.items():
+                 lines.append(f"--- {t['team_id']}·{aid} 开发输出 ---\n{out}")
++        # ★ DD-4 改道：小组交付**不直接写 payload**，走 checkout → update → merge
++        routed.append(collab_engine.submit_entity_write(
++            dev_loc, {"team": t["team_id"], "tasks": t["tasks"],
++                      "deliverable": "\n".join(lines[-2:])},
++            principal="架构·开发",
++        ))
+         # 小组长对单小组做整合（测试+整合摘要）
+         if lead_role:
+             integ = lead_role.run(
+                 llm, f"整合并测试小组 {t['team_id']} 的交付：{lines[-1]}"
+             )
+             lines.append(f"--- {t['team_id']} 整合 ---\n{integ}")
++    # 冲突闸门：改道写路径产出的冲突提案**不静默落盘**，必须报出待受理
++    blocked = [r for r in routed if r.get("status") == "conflict"]
++    if blocked:
++        lines.append(
++            "--- 受理闸门 ---\n"
++            f"⚠️ {len(blocked)} 条小组交付被判冲突，已进闸门未落主线（待受理裁决）："
++            + "；".join(f"{r['loc']}(gate={r['gate']['gate_id']})" for r in blocked)
++        )
+     card["output"] = "\n".join(lines)
++    card["collab_routed"] = routed
+     relay.log(card, "[分形] 多小组同岗并行开发+整合完成，统一向上交付")
+     return card["output"]
+ 
+diff -ruN /tmp/m2gen/local-agent/tests/test_collab.sh /tmp/dongjiagoushi/local-agent/tests/test_collab.sh
+--- a/local-agent/tests/test_collab.sh	2026-10-13 11:51:37.783414694 +0800
++++ b/local-agent/tests/test_collab.sh	2026-10-13 11:51:04.716924366 +0800
+@@ -161,4 +161,186 @@
+ print("  ✅ 事务底座 tx_depth 归零 + 回滚/嵌套提交 通过")
+ EOF
+ 
++echo "===== [collab] 8. 写路径接线 · 改道 + 冲突闸门 + 无静默降级（M2） ====="
++$PY - <<'EOF'
++from data import admin, db
++from collab import engine
++from collab import peer
++admin.init()
++engine.grant("intruder", "agent", "loc://task.m2/*", "r")   # 只读，不可写
++
++# ---- 8.1 改道：写入经 checkout → update → merge，留下真实调用痕迹 ----
++loc = engine.register_entity("task", "m2", "t_route", {"v": 0}, owner="agent_a")
++r1 = engine.submit_entity_write(loc, {"v": 1}, principal="agent_a")
++assert r1["status"] == "ok", r1
++assert r1["vno"] == 1 and r1["commit_id"], r1
++assert engine.store.get_entity(loc)["payload"]["v"] == 1
++# merge_commit 真的被用到（提交整合落库，不是死码）
++assert any(c["commit_id"] == r1["commit_id"]
++           for c in engine.commits(status="merged")), "commit 未整合进主线"
++print("  ✅ 改道 checkout→update→merge 有真实调用痕迹")
++
++# ---- 8.2 并发同一 base：只准 1 个 ok，其余全是 conflict（不静默覆盖）----
++loc2 = engine.register_entity("task", "m2", "t_race", {"v": 0}, owner="agent_a")
++base = engine.checkout(loc2)["baseline"]
++res = [engine.update_entity_with_base(loc2, {"v": i}, base, principal="agent_a")
++       for i in (1, 2, 3)]
++oks = [r for r in res if r["status"] == "ok"]
++confs = [r for r in res if r["status"] == "conflict"]
++assert len(oks) == 1 and len(confs) == 2, res
++assert engine.store.get_entity(loc2)["payload"]["v"] == oks[0]["vno"], \
++    "后写者静默覆盖了先写者"
++print("  ✅ 同 base 三写者：1 ok + 2 conflict，主线不被静默覆盖")
++
++# ---- 8.2b 基线领先（stale checkout）也必须判冲突 ----
++#        这是 `latest > base` 判据的漏网面：base 领先于主线时 `latest > base`
++#        为 False → 误判 ok → 高版本基线的写入**静默覆盖**低版本主线。
++#        判据必须是 `!=`（base 必须恰好等于主线）。
++loc2b = engine.register_entity("task", "m2", "t_ahead", {"v": 0}, owner="agent_a")
++r2b = engine.update_entity_with_base(loc2b, {"v": 99}, 5, principal="agent_a")
++assert r2b["status"] == "conflict", \
++    f"base(5) 领先主线(0) 被判 {r2b['status']} —— 静默覆盖（判据漏网）"
++assert engine.store.get_entity(loc2b)["payload"]["v"] == 0, "领先基线覆盖了主线"
++print("  ✅ 基线领先主线时判 conflict，不静默覆盖")
++
++# ---- 8.3 冲突落闸门：主线不动，且闸门可裁决 ----
++loc3 = engine.register_entity("task", "m2", "t_gate", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc3, {"v": 1}, principal="agent_a")
++before = engine.store.get_entity(loc3)["payload"]["v"]
++r3 = engine.update_entity_with_base(loc3, {"v": 99}, 0, principal="agent_a")
++assert r3["status"] == "conflict", r3
++gate = engine._open_gate(loc3, "agent_a", "main", {"v": 99}, 0, r3)
++assert gate["status"] == "pending"
++assert len(engine.pending_conflicts(loc3)) == 1
++assert engine.store.get_entity(loc3)["payload"]["v"] == before, "冲突污染了主线"
++# 打回重规划：提案关闭，主线仍不动
++d = engine.conflict_gate(engine.GATE_REPLAN, gate_id=gate["gate_id"],
++                         principal="agent_a")
++assert d["results"][0]["status"] == "replanned", d
++assert engine.pending_conflicts(loc3) == []
++assert engine.store.get_entity(loc3)["payload"]["v"] == before
++print("  ✅ 冲突进闸门不落主线；replan 后主线仍未动")
++
++# ---- 8.4 accept 必须过 base 校验：主线已前进 → stale，拒绝覆盖他人提交 ----
++#     实体仍有未采纳提案时，先让主线前进，再 accept → 必须 stale
++loc4 = engine.register_entity("task", "m2", "t_stale", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc4, {"v": 1}, principal="agent_a")
++r4 = engine.update_entity_with_base(loc4, {"v": 99}, 0, principal="agent_a")
++g4 = engine._open_gate(loc4, "agent_a", "main", {"v": 99}, 0, r4)
++engine.submit_entity_write(loc4, {"v": 2}, principal="agent_a")   # 主线前进
++d4 = engine.conflict_gate(engine.GATE_ACCEPT, gate_id=g4["gate_id"],
++                          principal="architect")
++assert d4["results"][0]["status"] == "stale", d4
++assert engine.store.get_entity(loc4)["payload"]["v"] == 2, "过期提案覆盖了主线"
++print("  ✅ accept 过 base 校验：主线已前进则 stale，不覆盖他人提交")
++
++# ---- 8.4b accept 的 base 校验必须与 update 同口径（!=）----
++#      8.4 只覆盖了「base 落后主线」（latest > base 也能抓住）；
++#      真正漏网的是「base **领先**主线」这一面 —— 闸门里出现这种记录是
++#      真实可达的（_open_gate 把 base_vno 原样落库），而 `latest > base`
++#      在此为 False → 误判可采纳 → 带 parent_vno=base 写进主线 → 静默覆盖。
++#      教训同 8.2b：只覆盖判据一面 = 假绿，两面都要钉。
++loc4b = engine.register_entity("task", "m2", "t_stale_ahead", {"v": 1}, owner="agent_a")
++r4b = engine.update_entity_with_base(loc4b, {"v": 7}, 5, principal="agent_a")
++assert r4b["status"] == "conflict", r4b          # base(5) 领先主线(1)
++g4b = engine._open_gate(loc4b, "agent_a", "main", {"v": 7}, 5, r4b)
++assert g4b["base_vno"] == 5 and engine.store.get_entity(loc4b)["payload"]["v"] == 1
++d4b = engine.conflict_gate(engine.GATE_ACCEPT, gate_id=g4b["gate_id"],
++                           principal="architect")
++assert d4b["results"][0]["status"] == "stale", \
++    f"base(5) 领先主线(1) 的提案被 {d4b['results'][0]['status']} —— 判据漏网，覆盖主线"
++assert engine.store.get_entity(loc4b)["payload"]["v"] == 1, "领先基线的过期提案覆盖了主线"
++assert engine.store.get_gate(g4b["gate_id"])["status"] == "stale", "闸门未置 stale"
++print("  ✅ accept 过 base 校验：base 领先主线也 stale，不覆盖主线")
++
++# ---- 8.5 accept 在 base 有效时合入主线（提案必须「已被 rebase 到主线」）----
++#      合法可采纳的提案 = 提案 base 等于当前主线。构造法：
++#      ① 主线 v1；② 以 base=0 提案 → 冲突，进闸门；
++#      ③ 把该提案 base 抬到主线 1（模拟受理方 rebase）→ 此时 accept 才应被接受。
++loc5 = engine.register_entity("task", "m2", "t_acc", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc5, {"v": 1}, principal="agent_a")   # 主线 v1
++r5 = engine.update_entity_with_base(loc5, {"v": 7}, 0, principal="agent_a")
++assert r5["status"] == "conflict", r5
++g5 = engine._open_gate(loc5, "agent_a", "main", {"v": 7}, 0, r5)
++# 未 rebase 的提案：base(0) ≠ 主线(1) → accept 必须 stale（拒绝）
++d5a = engine.conflict_gate(engine.GATE_ACCEPT, gate_id=g5["gate_id"],
++                           principal="architect")
++assert d5a["results"][0]["status"] == "stale", d5a
++assert engine.store.get_entity(loc5)["payload"]["v"] == 1, "过期提案被采纳了"
++# rebase 该提案到主线，再 accept → 合入
++db.execute("UPDATE conflict_gates SET base_vno=(SELECT MAX(vno) FROM versions "
++           "WHERE entity_loc=? AND branch='main' AND status!='conflict' AND vno>0), "
++           "status='pending' WHERE gate_id=?", (loc5, g5["gate_id"]))
++d5 = engine.conflict_gate(engine.GATE_ACCEPT, gate_id=g5["gate_id"],
++                          principal="architect")
++assert d5["results"][0]["status"] == "accepted", d5
++assert engine.store.get_entity(loc5)["payload"]["v"] == 7, "采纳未合入"
++assert engine.pending_conflicts(loc5) == []
++assert engine.store.get_version(loc5, r5["vno"])["status"] == "closed"
++print("  ✅ accept 过 base 校验：未 rebase → stale；rebase 后 → 合入并置 closed")
++
++# ---- 8.6 权限：无写权限 → rejected，不产生任何落盘 ----
++r6 = engine.submit_entity_write(loc, {"v": 999}, principal="intruder")
++assert r6["status"] == "rejected", r6
++assert engine.store.get_entity(loc)["payload"]["v"] == 1, "越权写进了库"
++print("  ✅ 无写权限写入被拒，未产生落盘")
++
++# ---- 8.6c merge_commit 的 base 校验口径与 update 一致（!=）----
++#         `latest > base` 同样漏掉「声明 base 领先主线」：声明 base=5、主线=1 时
++#         4>1 真但 5>1 也真……真正的漏网是 base 领先（5）而 latest 更大不重要，
++#         关键是 `>` 允许 base != latest 的「领先」组合被当作可合并。
++#         此处直接断言：声明 base 必须恰好等于主线，否则不得 merged。
++loc_m = engine.register_entity("task", "m2", "t_merge", {"v": 0}, owner="agent_a")
++engine.submit_entity_write(loc_m, {"v": 1}, principal="agent_a")   # 主线 = 1
++# 声明 base 落后主线：两种判据都判 conflict（无鉴别力，仅作基线）
++cid_lag = engine.commit("loc://space.m2", "merge-lag", [loc_m], [0], submitter="agent_a")
++assert engine.merge_commit(cid_lag)["status"] != "merged"
++# ★ 声明 base **领先**主线（2 > 1）：`latest > base` 会误判 merged，`!=` 才判 conflict。
++#   这是唯一能鉴别两种口径的用例，必须留着。
++cid_ahead = engine.commit("loc://space.m2", "merge-ahead", [loc_m], [2], submitter="agent_a")
++mr_ahead = engine.merge_commit(cid_ahead)
++assert mr_ahead["status"] != "merged", \
++    f"声明 base=2 领先主线=1 却 merged：{mr_ahead}（base 校验口径漏网）"
++assert mr_ahead["details"][0]["status"] == "conflict", mr_ahead
++# 声明 base 恰好等于主线 → 才允许 merged
++cid_ok = engine.commit("loc://space.m2", "merge-ok", [loc_m], [1], submitter="agent_a")
++mr_ok = engine.merge_commit(cid_ok)
++assert mr_ok["status"] == "merged", mr_ok
++print("  ✅ merge_commit 的 base 校验与 update 同口径（!=）：落后/领先都 conflict，相等才 merged")
++
++# ---- 8.7 无静默降级：peer.py 的裸 except: pass 已消除，且降级必留痕 ----
++import inspect
++from collab import peer as _peer
++src = inspect.getsource(_peer)
++assert "except:  # noqa" not in src
++assert "except Exception:\n            pass" not in src and \
++       "except Exception:\n                pass" not in src, "仍有裸 except: pass"
++
++# 正向：正常路径不得产生降级记录
++_peer._DEGRADED.clear()
++_peer._gid_for("cohort", "m2-probe")
++assert _peer.degraded_events() == [], \
++    f"正常路径出现降级：{_peer.degraded_events()}"
++
++# 反向（关键）：**制造一次真实失败**，降级必须被登记——这才是「不静默」的牙齿。
++# 把 data_admin.register_gid 打成必抛，走 _gid_for 的降级分支。
++_saved = (_peer.data_admin.register_gid, _peer.data_admin.init)
++def _boom(*a, **k):
++    raise RuntimeError("db down (mutant probe)")
++_peer.data_admin.register_gid = _boom
++_peer.data_admin.init = _boom
++try:
++    _peer._DEGRADED.clear()
++    gid = _peer._gid_for("cohort", "m2-degrade-probe")
++    evts = _peer.degraded_events()
++    assert isinstance(gid, str) and gid, "降级须返回兜底 gid"
++    assert len(evts) == 1 and evts[0]["where"] == "_gid_for", \
++        f"失败被静默吞掉，未登记降级：{evts}"
++    assert "db down" in evts[0]["why"], evts
++finally:
++    _peer.data_admin.register_gid, _peer.data_admin.init = _saved
++    _peer._DEGRADED.clear()
++print("  ✅ peer.py 无裸 except: pass；失败路径必留降级痕迹（不静默吞）")
++EOF
++
+ echo "===== [collab] 全部通过 ✅ ====="

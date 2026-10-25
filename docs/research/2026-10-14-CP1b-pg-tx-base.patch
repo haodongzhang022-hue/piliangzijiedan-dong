@@ -1,0 +1,396 @@
+diff --git a/local-agent/data/db.py b/local-agent/data/db.py
+index 9588c4d..7d04c9a 100644
+--- a/local-agent/data/db.py
++++ b/local-agent/data/db.py
+@@ -34,6 +34,7 @@
+   - DB_URL        兼容 sqlalchemy 的数据库连接串（postgresql://user:pass@host:5432/db）
+ """
+ import os
++import re
+ import sqlite3
+ import threading
+ from datetime import datetime
+@@ -100,15 +101,44 @@ def is_remote():
+     return DB_BACKEND in ("postgresql", "mysql")
+ 
+ 
++def _pg_bind(sql, params):
++    """把 sqlite 风格 `?` 位置占位 + tuple/list 参数，转成 sqlalchemy 具名绑定。
++
++    为什么在底座转、不改调用点：全仓 122 处 `db.execute/query` 调用点、35 处
++    `VALUES (?` 都吃位置参数——逐个改调用点是大爆炸半径，与 CP1-b「只修 pg 底座」
++    的划界不符。sqlalchemy 2.x 的 `text()` 只接受具名 dict，元组直接
++    `ArgumentError: List argument must consist only of dictionaries`，所以在这一层
++    归一。
++
++    字面量内的 `?`（如 `'a?b'`）不转：按单引号奇偶判断是否在字面量里。
++    """
++    if isinstance(params, dict):
++        return sql, params  # 已是具名风格，原样透传
++    params = list(params or ())
++    names, pieces, last = [], [], 0
++    for i, ch in enumerate(sql):
++        if ch != "?" or sql.count("'", 0, i) % 2 == 1:
++            continue
++        pieces.append(sql[last:i])
++        name = "p%d" % len(names)
++        names.append(name)
++        pieces.append(":" + name)
++        last = i + 1
++    pieces.append(sql[last:])
++    if not names:
++        if params:
++            raise ValueError("pg 分支：SQL 无 `?` 占位但传了 %d 个参数" % len(params))
++        return sql, None
++    if len(names) != len(params):
++        raise ValueError(
++            "pg 分支：SQL 占位 %d 个 / 参数 %d 个，不匹配" % (len(names), len(params)))
++    return "".join(pieces), dict(zip(names, params))
++
++
+ def execute(sql, params=()):
+     """执行一条写语句（insert/update/delete），返回受影响行数。"""
+     if DB_BACKEND in ("postgresql", "mysql"):
+-        from sqlalchemy import text
+-
+-        eng = connect()
+-        with eng.begin() as conn:
+-            res = conn.execute(text(sql), params)
+-            return res.rowcount if res.rowcount is not None else 0
++        return _execute_pg(sql, params)
+     conn = connect()
+     cur = conn.execute(sql, params)
+     if getattr(_thread_local, "tx_depth", 0) <= 0:
+@@ -116,20 +146,45 @@ def execute(sql, params=()):
+     return cur.rowcount
+ 
+ 
++def _execute_pg(sql, params=()):
++    """pg/sqlalchemy 写路径：参数风格适配 + 有事务时复用事务连接。"""
++    from sqlalchemy import text
++
++    bound_sql, bound = _pg_bind(sql, params)
++    tx = getattr(_thread_local, "tx", None)
++    if tx is not None:                     # 事务内：与 BEGIN 同一连接，不另起一次
++        res = tx.execute(bound_sql, bound)
++        return res.rowcount if res.rowcount is not None else 0
++    eng = connect()
++    with eng.begin() as conn:              # 事务外：自成一事务，与 sqlite 分支单条自动提交等价
++        res = conn.execute(text(bound_sql), bound or {})
++        return res.rowcount if res.rowcount is not None else 0
++
++
+ def query(sql, params=()):
+     """执行一条查询，返回 list[dict]。"""
+     if DB_BACKEND in ("postgresql", "mysql"):
+-        from sqlalchemy import text
+-
+-        eng = connect()
+-        with eng.connect() as conn:
+-            rows = conn.execute(text(sql), params)
+-            return [dict(r._mapping) for r in rows]
++        return _query_pg(sql, params)
+     conn = connect()
+     cur = conn.execute(sql, params)
+     return [dict(r) for r in cur.fetchall()]
+ 
+ 
++def _query_pg(sql, params=()):
++    """pg/sqlalchemy 读路径：同上，事务内复用连接以保证读到未提交写。"""
++    from sqlalchemy import text
++
++    bound_sql, bound = _pg_bind(sql, params)
++    tx = getattr(_thread_local, "tx", None)
++    if tx is not None:
++        rows = tx.execute(bound_sql, bound)
++        return [dict(r._mapping) for r in rows]
++    eng = connect()
++    with eng.connect() as conn:
++        rows = conn.execute(text(bound_sql), bound or {})
++        return [dict(r._mapping) for r in rows]
++
++
+ def query_one(sql, params=()):
+     """执行一条查询，返回单条 dict 或 None。"""
+     rows = query(sql, params)
+@@ -139,10 +194,7 @@ def query_one(sql, params=()):
+ def transaction():
+     """返回一个上下文管理器，包裹一批写操作（原子提交/回滚）。"""
+     if DB_BACKEND in ("postgresql", "mysql"):
+-        eng = connect()
+-        ctx = eng.begin()
+-        ctx.__enter__()
+-        return _SQLA_Tx(ctx)
++        return _sqlalchemy_transaction()
+     conn = connect()
+     depth = getattr(_thread_local, "tx_depth", 0)
+     if depth == 0:
+@@ -202,32 +254,111 @@ class _SQLite_Tx:
+         return False
+ 
+ 
++def _sqlalchemy_transaction():
++    """开一个 sqlalchemy 事务，并把**当前连接**登记到线程本地。
++
++    sqlalchemy 2.x 的 `engine.begin()` 返回 `_GeneratorContextManager`（给 `with`
++    用的），真正的 `Connection` 在 `__enter__()` 的返回值上——原实现把 ctx 本身
++    当连接用，`commit/rollback` 全 `AttributeError`（发现 I · A/B 段）。
++
++    这里自己托管生命周期（不用 `with eng.begin()`），只为在 commit/rollback 之外
++    也能干净收尾——语义与 sqlite 分支的 `_SQLite_Tx` **逐条对齐**：
++      - `tx_depth` 只在最外层归零，非 `with` 用法不漏计数；
++      - 最外层 commit/rollback/`__exit__` 共用一条收尾路径，幂等；
++      - 事务内 `db.execute/query` 复用同一连接（`_thread_local.tx`），
++        否则另起连接读不到未提交写、写还会各成一事务，原子性落空。
++    """
++    eng = connect()
++    ctx = eng.begin()
++    conn = ctx.__enter__()                # 真正的 Connection（在 __enter__ 返回值上）
++    depth = getattr(_thread_local, "tx_depth", 0)
++    _thread_local.tx_depth = depth + 1
++    if depth == 0:
++        _acquire_write_lock(conn)         # 最外层：先取写锁，读-改-写期间不被插队
++    # **每层一个独立 wrapper**（不是共用一个对象）：共用会让内层 `__exit__` 把
++    # 外层也标成 `_closed`，外层异常路径再也走不到 → 两层都提交（假原子性）。
++    # 各 wrapper 共享同一个 ctx/conn，`tx_depth` 才是真正的嵌套计数。
++    tx = _SQLA_Tx(ctx, conn)
++    if depth == 0:
++        _thread_local.tx = tx             # 最外层登记（供 db.execute/query 复用连接）
++    return tx
++
++
++def _acquire_write_lock(conn):
++    """最外层事务开始就**立即取写锁**，与 sqlite 分支的 `BEGIN IMMEDIATE` 对齐。
++
++    延迟取锁（sqlalchemy/sqlite 默认 deferred）：N 个线程全先读到同一个
++    `MAX(vno)`，再各自 INSERT 同一个 vno → 1 个成功、其余 IntegrityError。
++    CP1-b 验收要求「并发 ok=1 / 其余 conflict / err=0」，读-改-写必须串行。
++
++    sqlite 方言显式 `BEGIN IMMEDIATE`。真 pg 上 MVCC 靠行锁 + 唯一键重试，
++    这里不硬塞 sqlite 语法——非 sqlite 方言静默跳过（由 `_is_sqlite_dialect` 判定）。
++    """
++    if not _is_sqlite_dialect(conn):
++        return
++    try:
++        conn.exec_driver_sql("BEGIN IMMEDIATE")
++    except Exception as e:                # pragma: no cover - 方言不支持则退回延迟取锁
++        s = str(e).lower()
++        if "cannot start a transaction within a transaction" in s:
++            return
++        raise
++
++
++def _is_sqlite_dialect(conn):
++    """当前 sqlalchemy 连接是否 sqlite 方言（真 pg 上返回 False）。"""
++    try:
++        return conn.engine.dialect.name == "sqlite"
++    except Exception:
++        return False
++
++
+ class _SQLA_Tx:
+-    """sqlalchemy 事务适配（复用 sqlalchemy 的上下文连接）。"""
++    """sqlalchemy 事务适配（自托管生命周期，语义对齐 `_SQLite_Tx`）。"""
+ 
+-    def __init__(self, ctx):
+-        self._ctx = ctx
++    def __init__(self, ctx, conn):
++        self._ctx = ctx                   # engine.begin() 的上下文管理器
++        self._conn = conn                 # __enter__() 返回的真连接
++        self._closed = False
+ 
+     def commit(self):
+-        self._ctx.commit()
++        self._finish("commit")
+ 
+     def rollback(self):
+-        self._ctx.rollback()
++        self._finish("rollback")
++
++    def _finish(self, action):
++        """收尾：depth 递减；最外层才落 commit/rollback；幂等。"""
++        if self._closed:
++            return
++        self._closed = True
++        depth = max(0, getattr(_thread_local, "tx_depth", 1) - 1)
++        _thread_local.tx_depth = depth
++        if depth == 0:
++            _thread_local.tx = None
++            getattr(self._ctx, "__exit__")(
++                *((None, None, None) if action == "commit"
++                  else (RuntimeError, RuntimeError("rollback"), None)))
+ 
+     def execute(self, sql, params=()):
+         from sqlalchemy import text
+ 
+-        return self._ctx.connection.execute(text(sql), params)
++        bound_sql, bound = _pg_bind(sql, params)
++        return self._conn.execute(text(bound_sql), bound or {})
+ 
+     def __enter__(self):
+         return self
+ 
+     def __exit__(self, exc_type, exc, tb):
+-        if exc_type is None:
+-            self._ctx.commit()
+-        else:
+-            self._ctx.rollback()
+-        return False
++        if self._closed:
++            return False
++        depth = max(0, getattr(_thread_local, "tx_depth", 1) - 1)
++        _thread_local.tx_depth = depth
++        self._closed = True
++        if depth > 0:
++            return False                  # 内层不提交，交给最外层
++        _thread_local.tx = None
++        return self._ctx.__exit__(exc_type, exc, tb)
+ 
+ 
+ def now_iso():
+diff --git a/local-agent/data/schema.py b/local-agent/data/schema.py
+index 245a91e..6580dcc 100644
+--- a/local-agent/data/schema.py
++++ b/local-agent/data/schema.py
+@@ -653,6 +653,18 @@ def ddl_objects():
+     return out
+ 
+ 
++def _ddl_for(sql):
++    """按后端调参 `SCHEMA_DDL`。
++
++    `INTEGER PRIMARY KEY AUTOINCREMENT` 只认 sqlite：pg 上语法直接报错
++    （发现 I 收尾实测），故远程后端去掉 `AUTOINCREMENT`——`id INTEGER PRIMARY KEY`
++    在 pg 上走隐式序列，语义不变。
++    """
++    if not db.is_remote():
++        return sql
++    return sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "INTEGER PRIMARY KEY")
++
++
+ def ddl_pending():
+     """`SCHEMA_DDL` 里**尚未物化**的对象名（信号灯：新增 DDL 不得静默）。
+ 
+@@ -695,7 +707,7 @@ def init_schema():
+     # （`ddl_pending()` 报得出却没人修），重则下游 `no such table` 直接崩。
+     if _materialized_ddl_version() != fp or ddl_pending():
+         for ddl in SCHEMA_DDL:
+-            db.execute(ddl)
++            db.execute(_ddl_for(ddl))
+         _record_ddl_version(fp)
+     # 延迟导入：migrate 依赖 schema（建表/探测），模块级互相 import 会成环
+     from . import migrate
+@@ -704,13 +716,29 @@ def init_schema():
+ 
+ 
+ def list_tables():
+-    """列出当前库中已建的表。"""
++    """列出当前库中已建的表。
++
++    后端三态（发现 I 收尾实测）：
++      - sqlite：查 `sqlite_master`；
++      - 真 pg：查 `information_schema`；
++      - **远程驱动 + 非 pg catalog**（CI 用 `sqlalchemy+sqlite URL` 走 pg 代码路径时）
++        ：`information_schema` 不存在，不能直接把底层 `no such table` 抛出去——
++        退回 `sqlite_master` 探测。这张表只在 sqlite 方言下存在，真 pg 上走不到。
++    """
+     if db.is_remote():
+-        rows = db.query(
+-            "SELECT table_name FROM information_schema.tables "
+-            "WHERE table_schema='public'"
+-        )
+-        return [r["table_name"] for r in rows]
++        try:
++            rows = db.query(
++                "SELECT table_name FROM information_schema.tables "
++                "WHERE table_schema='public'"
++            )
++            return [r["table_name"] for r in rows]
++        except Exception:
++            # 非 pg catalog 的远程驱动：退回 sqlite_master（真 pg 上此路不通到）
++            rows = db.query(
++                "SELECT name FROM sqlite_master WHERE type='table' "
++                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
++            )
++            return [r["name"] for r in rows]
+     rows = db.query(
+         "SELECT name FROM sqlite_master WHERE type='table' "
+         "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+diff --git a/local-agent/tests/test_data_layer.sh b/local-agent/tests/test_data_layer.sh
+index c98ba1a..05a2360 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -491,4 +491,73 @@ assert repo.progress_count() == 3, "append-only 探针污染了事件流水"
+ print("  ✅ append-only 探针未污染事件流水")
+ EOF
+ 
++echo "===== [data] 13. pg 事务底座 · 位置参数适配 + 事务语义（CP1-b 信号灯） ====="
++# 依赖 sqlalchemy：未装则跳过（环境未就绪，不算通过也不算失败）
++if $PY -c "import sqlalchemy" 2>/dev/null; then
++$PY - <<'PYEOF'
++import os, tempfile
++from data import db as dbref
++
++# 走 _SQLA_* 代码路径（DB_BACKEND=postgresql + sqlite URL 只验「代码路径语义」）
++os.environ["DB_BACKEND"] = "postgresql"
++os.environ["DB_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "sa.db")
++import importlib
++sd = importlib.reload(dbref)
++
++# 1. 位置参数（`?` + tuple）必须可用——原实现直接 ArgumentError
++sd.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
++sd.execute("INSERT INTO t (v) VALUES (?)", ("a",))
++assert len(sd.query("SELECT v FROM t WHERE v=?", ("a",))) == 1, "位置参数写无效"
++print("  OK 位置参数（? + tuple）写读可用")
++
++# 2. transaction() 提交路径必须成立——原实现 AttributeError
++with sd.transaction():
++    sd.execute("INSERT INTO t (v) VALUES (?)", ("b",))
++    inside = sd.query("SELECT v FROM t WHERE v=?", ("b",))
++assert len(inside) == 1, "事务内读不到自己未提交的写（连接未复用）"
++assert len(sd.query("SELECT v FROM t WHERE v=?", ("b",))) == 1, "commit 后不可见"
++print("  OK transaction() 提交路径可用 + 事务内连接复用")
++
++# 3. 回滚路径必须成立——原实现 AttributeError
++try:
++    with sd.transaction():
++        sd.execute("INSERT INTO t (v) VALUES (?)", ("c",))
++        raise RuntimeError("boom")
++except RuntimeError:
++    pass
++assert len(sd.query("SELECT v FROM t WHERE v=?", ("c",))) == 0, "异常路径未回滚"
++print("  OK transaction() 回滚路径可用")
++
++# 4. tx_depth 归零：非 with 用法 commit 后不得漏计数（与 sqlite 分支同判据）
++tx = sd.transaction()
++sd.execute("INSERT INTO t (v) VALUES (?)", ("d",))
++tx.commit()
++assert getattr(sd._thread_local, "tx_depth", 0) == 0, "非 with 用法漏计数（tx_depth 未归零）"
++assert len(sd.query("SELECT v FROM t WHERE v=?", ("d",))) == 1, "非 with 用法 commit 后不可见"
++print("  OK 非 with 用法 tx_depth 归零 + 提交可见")
++
++# 5. 字面量里的 `?` 不得误判为占位符
++sd.execute("INSERT INTO t (v) VALUES (?)", ("q?mark",))
++assert len(sd.query("SELECT v FROM t WHERE v=?", ("q?mark",))) == 1, "字面量 ? 误判"
++print("  OK 字面量内 ? 不误判为占位符")
++
++# 6. 嵌套事务：内层不提交，外层异常必须两层全回滚（否则是「假原子性」）
++try:
++    with sd.transaction():
++        sd.execute("INSERT INTO t (v) VALUES (?)", ("n1",))
++        with sd.transaction():
++            sd.execute("INSERT INTO t (v) VALUES (?)", ("n2",))
++        raise RuntimeError("boom-outer")
++except RuntimeError:
++    pass
++assert len(sd.query("SELECT v FROM t WHERE v IN (?,?)", ("n1", "n2"))) == 0, (
++    "嵌套事务外层异常未两层回滚（内层把外层也标 closed = 假原子性）"
++)
++assert getattr(sd._thread_local, "tx_depth", 0) == 0, "嵌套回滚后 tx_depth 未归零"
++print("  OK 嵌套事务：外层异常两层全回滚 + tx_depth 归零")
++PYEOF
++else
++  echo "  SKIP 跳过：未装 sqlalchemy（pg 代码路径依赖）"
++fi
++
+ echo "===== 全部 data 层测试通过 ====="
