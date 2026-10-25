@@ -155,6 +155,35 @@ if old not in s:
 open(p, "w", encoding="utf-8").write(s.replace(old, '"rules": []}', 1))
 PYM
 
+# 15.8 地址闸门按「ipaddress 口径」认 IP（简写回环地址就被放过去了）。
+# 只把「字面量解析」退回 `ipaddress` 单一口径，白名单/元数据名单一律不动 ——
+# 简写回环地址（`127.1` / `0x7f000001` / `2130706433`）就靠这一个函数区分，
+# 所以这发变异就是 12.13 的鉴别力证明。
+mutate "8 闸门按 ipaddress 口径认 IP" <<'PYM'
+p = "admin/gateway/safety.py"
+s = open(p, encoding="utf-8").read()
+old = "    ip = _literal_ip(host)"
+new = ("    try:\n"
+       "        ip = ipaddress.ip_address(host)\n"
+       "    except ValueError:\n"
+       "        ip = None")
+if old not in s:
+    raise SystemExit("_literal_ip 调用点没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
+# 15.9 幂等命中被塞回 created（`created: 1` 无处对账）
+mutate "9 幂等命中算成新建" <<'PYM'
+# 把幂等分支整个关掉，让它掉回「追加进 created」——12.15/12.15b 就该转红。
+p = "admin/gateway/handlers.py"
+s = open(p, encoding="utf-8").read()
+old = '            if out.get("idempotent"):'
+new = '            if False:'
+if old not in s:
+    raise SystemExit("幂等分支没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
 # 15.5 审计自检恒绿（最像加固的假加固）
 mutate "5 审计自检恒绿" <<'PYM'
 p = "admin/gateway/store.py"

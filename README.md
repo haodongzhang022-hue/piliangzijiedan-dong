@@ -153,7 +153,7 @@ GAPD_LOCAL_AGENT="$PWD/../dongjiagoushi/local-agent" bash tests/test_all.sh
 也可以单跑某一套：
 
 ```bash
-bash tests/test_agent_gateway.sh       # 网关：15 组 115 条（含 7 发变异验证）
+bash tests/test_agent_gateway.sh       # 网关：15 组 119 条（含 9 发变异验证）
 bash tests/test_admin_console.sh       # 管理台：4 组 21 条（无上游时第 3 组 SKIP）
 bash tests/test_agent_contract.sh      # 信息契约：8 组 42 条
 bash tests/test_agent_signing.sh       # 签名与防重放：7 组 67 条
@@ -163,9 +163,9 @@ bash tests/test_agent_signing.sh       # 签名与防重放：7 组 67 条
 
 | 环境 | 管理台 | 契约 | 网关 | repro 脚本 | `test_all.sh` 退出码 |
 |---|---|---|---|---|---|
-| 没有上游 | 21/0 + 1 SKIP | 42/0 | 115/0 | 全部 SKIP | `0` |
-| 有上游（**未打批次**） | 27/0 | 42/0 | 115/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
-| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 27/0 | 42/0 | 115/0 | 14/14 PASS | `0` |
+| 没有上游 | 21/0 + 1 SKIP | 42/0 | 119/0 | 全部 SKIP | `0` |
+| 有上游（**未打批次**） | 27/0 | 42/0 | 119/0 | 12 FAIL / 1 PASS / 1 SKIP | **`1`** |
+| 有上游（**打过 P1..P7/M1..M6/CP1-b/M5-A**） | 27/0 | 42/0 | 119/0 | 14/14 PASS | `0` |
 
 **第二行会红，但红的意思和别人不一样。** repro 脚本打的是上游代码：
 上游没打那批 patch，脚本 FAIL 是在**证明缺陷还在**（它本来就是个复现器），

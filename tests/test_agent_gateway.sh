@@ -576,6 +576,47 @@ check(s == 200 and len((b or {}).get("created") or []) == 1
       f"created={len((b or {}).get('created') or [])} "
       f"rejected={len((b or {}).get('rejected') or [])}")
 
+# 12.13 「同一台回环机」的简写写法也要拒。`ipaddress` 拒掉的四个写法
+# socket 全认成 127.0.0.1 —— 闸门的解析口径必须和 connect() 一致，
+# 否则墙立着、门在旁边（实测过：这四条全 PASS 到 12.13 才补上）。
+LOOPBACK_EPS = ["http://2130706433/x", "http://0x7f000001/x",
+                "http://127.1/x", "http://0177.0.0.1/x", "http://0/x"]
+_bad_loop = []
+for ep in LOOPBACK_EPS:
+    s, b = call("POST", "/api/v1/agents",
+                {"name": "loop-" + str(len(_bad_loop)), "project": "dongjiagoushi",
+                 "endpoint": ep})
+    if not (s == 422 and (b or {}).get("reason") == "private_ip"):
+        _bad_loop.append(f"{ep}→{s}/{(b or {}).get('reason')}")
+check(not _bad_loop, "12.13 回环地址的简写/十六进制/整数写法也拒（private_ip）",
+      str(_bad_loop))
+
+# 12.14 CGNAT 段也拒：`is_private` 对它返回 False，但那一样是别人的内网
+s, b = call("POST", "/api/v1/agents",
+            {"name": "cgnat", "project": "dongjiagoushi",
+             "endpoint": "http://100.64.0.1/x"})
+check(s == 422 and (b or {}).get("reason") == "private_ip",
+      "12.14 运营商内网段（100.64/10）同样拒", f"{s}/{(b or {}).get('reason')}")
+
+# 12.15 幂等命中不能冒充「本批新建」。
+# 重放整批是文档明说的安全动作，但把既有身份塞进 `created` 会让
+# `created: 1` 无处对账（既不在本批次里、也没有新凭据）。
+_idem_req = [{"name": "idem-b", "project": "acme", "endpoint": "https://idem.example.com/cb"}]
+s, b1 = call("POST", "/api/v1/agents/batch", {"batch": "idem-1", "agents": _idem_req})
+s, b2 = call("POST", "/api/v1/agents/batch", {"batch": "idem-2", "agents": _idem_req})
+_created2 = (b2 or {}).get("created") or []
+_rej2 = (b2 or {}).get("rejected") or []
+check(s == 200 and len(_created2) == 0 and len(_rej2) == 1
+      and _rej2[0].get("rule") == "idempotent",
+      "12.15 重放整批：幂等命中进 rejected（rule=idempotent），不算本批新建",
+      f"created={len(_created2)} rejected={_rej2}")
+check((b2 or {}).get("summary", {}).get("created") == 0,
+      "12.15b 重放的 summary.created 归零（不把既有身份算成新建）",
+      f"{(b2 or {}).get('summary')}")
+# 顺手把它们清出注册表，免得后面几组的分母被这两条改掉
+for _a in (_created2 or []):
+    call("POST", f"/api/v1/agents/{_a['agent_id']}/retire", {"reason": "test cleanup"})
+
 # ---------- 组 13：审计链可验证 ----------
 s, b = call("GET", "/api/v1/audit/verify")
 ch = (b or {}).get("audit_chain", {})

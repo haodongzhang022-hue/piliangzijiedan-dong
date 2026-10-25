@@ -206,8 +206,19 @@ class Gateway:
                                  "project": req.get("project"),
                                  "reason": e.message})
                 continue
-            if not out.get("idempotent"):
-                self.store.set_batch(out["agent"]["agent_id"], batch)
+            if out.get("idempotent"):
+                # 幂等命中 ≠ 本期落库：把既有身份冒充成「本批新建」会让报告里
+                # `created: 1` 无处对账（既不在本批次里，也没有新凭据）。
+                # 也不能顺手改它的 batch —— 那等于让重放把已完成批次的人挖过来。
+                rejected.append({"name": req.get("name"),
+                                 "project": req.get("project"),
+                                 "rule": "idempotent",
+                                 "agent_id": out["agent"]["agent_id"],
+                                 "reason": (f"同名已注册（既有 batch="
+                                            f"{out['agent'].get('batch') or '（空）'}），"
+                                            "本批未新建；要新凭据走轮换")})
+                continue
+            self.store.set_batch(out["agent"]["agent_id"], batch)
             created.append(out["agent"])
         self.store.audit(actor, "agent.register.batch", batch,
                          {"created": len(created), "rejected": len(rejected),

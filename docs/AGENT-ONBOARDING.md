@@ -312,7 +312,10 @@ python3 -m admin.gateway --register-batch "$(cat agents.json)"
 **批量接入的工程建议：**
 
 1. **分批**：一次 50–100 条，便于定位失败项（单批不会原子回滚，是逐条落库）；
-2. **幂等**：同名同项目重复注册会**返回既有 agent**（`idempotent: true`），不会造重复身份——重跑安全；
+2. **幂等**：同名重复注册会**返回既有 agent**（`idempotent: true`），不会造重复身份——重跑安全。
+   批量里幂等命中的条目落在 **`rejected`**（`rule: idempotent`），**不进** `created`：
+   `created` 只数本批真新建的，否则「created: 1」既不在本批次里、也没有新凭据，对不上账；
+   也不会顺手改写既有人的 `batch` —— 重放不该把已完成批次的身份挖到新批；
 3. **自定义规则**：写 `rules.json`，用 `--rules` 挂上（见下节）。
 
 ---

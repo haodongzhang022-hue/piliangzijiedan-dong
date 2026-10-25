@@ -221,10 +221,16 @@ python3 -m admin.gateway --audit-verify
 | **限流是进程内的** | 内存计数 | 多副本各算各的；重启即清零 |
 | ~~`endpoint` 未做 SSRF 防护~~ | ✅ **登记期已补**（§5.6，协议/回环/私有段/元数据分类拒） | — |
 | **SSRF 判据是字面量级** | 不解析域名（DNS rebinding 会让登记期结论过期） | 域名指向内网的仍可登记；**投递 worker 必须在连接时复验一次**，这里只是前置闸门 |
+
+地址闸门的字面量判据按 **`inet_aton` 的口径**（与 `connect()` 一致）解析主机，不是按
+`ipaddress.ip_address` 的口径：`2130706433` / `0x7f000001` / `127.1` / `0177.0.0.1`
+在后者眼里是「域名」、在 socket 眼里是 `127.0.0.1`。判据口径与连接口径不一致时，
+墙立着但门开着 —— 这条曾经真的漏过（12.13 / 15.8 锁着）。
 | **审计链不防截尾** | 删掉尾部 N 行，链仍自洽 | 要靠外部锚点（把最新 `head` 定期抄出去）；本文不假装已解决 |
 | **审计链默认无密钥** | 未设 `GATEWAY_AUDIT_KEY` 时链用公开常量算 | 能挡无意改动，挡不住「改完把每行哈希重算一遍」的人；`keyed=false` 在 `/security` 自报 |
 | **升级库的历史段不可验证** | 补列前的老流水没有链哈希 | 如实报 `unchained`（不假绿），但那段确实查不出改动；此后的新行不受影响 |
 | ~~nonce 表没挂清理~~ | ✅ `POST /api/v1/maintenance`（`--maintenance`）按 `2×窗口` 清理 | 仍需外部定时器驱动（网关不自带调度） |
+| **批量注册重放时既有身份落在 rejected** | 幂等命中不再冒充「本批新建」（`rule=idempotent`） | 报告里 `created` 只数本批真新建的；重放同一批不会把已完成批次的人「挖」到新批 |
 | **默认令牌仍会出现在未配置环境** | 设计如此 | 部署清单里必须有一条「设 GATEWAY_OPERATOR_TOKEN」 |
 
 前两条（签名 + TLS）是**生产前必修**，本文不假装它们已经做了。
@@ -232,7 +238,7 @@ python3 -m admin.gateway --audit-verify
 ## 7. 怎么验
 
 ```bash
-bash tests/test_agent_gateway.sh     # 认证/授权 + 地址闸门 + 审计链：15 组 115 条（含 7 发变异验证）
+bash tests/test_agent_gateway.sh     # 认证/授权 + 地址闸门 + 审计链：15 组 119 条（含 9 发变异验证）
 bash tests/test_agent_signing.sh     # 签名/防重放：双向绑定 / 重放 / 时钟 / 密钥治理 / 真端口
 bash tests/test_admin_console.sh     # /api/act 的 401/403/200 + 握手 Cookie + 页面不硬编码令牌
 bash tests/test_agent_contract.sh    # 401 也有形状（不是裸 500/HTML）

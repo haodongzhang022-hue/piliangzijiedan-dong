@@ -26,6 +26,8 @@
 """
 import ipaddress
 import os
+import re
+import socket
 import urllib.parse
 
 #: 允许的协议。白名单，不是黑名单 —— 黑名单永远差一个。
@@ -56,10 +58,43 @@ class EndpointError(ValueError):
         super().__init__(f"{reason}: {detail}" if detail else reason)
 
 
+#: 字面量里「看着不像 IP、连接器却当 IP」的写法。
+#:
+#: `getaddrinfo("2130706433")` / `("0x7f000001")` / `("127.1")` / `("0177.0.0.1")`
+#: 都会被解析成 `127.0.0.1`，而 `ipaddress.ip_address()` 四个全拒 —— 于是闸门把它们
+#: 当成「域名」放过去了。**闸门自己的解析口径必须和 socket 一致**，否则墙就在旁边。
+_IP_LIKE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9.]+)$")
+
+#: CGNAT（`100.64.0.0/10`）。`ipaddress.is_private` 对它是 False，
+#: 但那段一样是运营商内网 —— 从服务端发起连接就是在打别人的内网。
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _ip_is_private(ip):
     """IP 是否属于「不该由服务端主动访问」的范围。"""
     return (ip.is_private or ip.is_loopback or ip.is_link_local
-            or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+            or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+            or ip in _CGNAT)
+
+
+def _literal_ip(host):
+    """把主机名当 IP 字面量解析，返回 `ipaddress` 对象或 `None`。
+
+    顺序刻意：先让 `ipaddress` 认（认得最准），认不出再按 `inet_aton` 认
+    （Unix 的 inet_aton 认 `127.1` / `0x7f000001` / `2130706433` 这类简写，
+    而这正是 `getaddrinfo` 用的解析）。两条都不认才是真域名。
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if not _IP_LIKE.match(host):
+        return None
+    try:
+        packed = socket.inet_aton(host)   # 4 字节，与 connect() 看到的一致
+    except OSError:
+        return None
+    return ipaddress.ip_address(packed)
 
 
 def check_endpoint(endpoint, allow_private=False):
@@ -105,12 +140,10 @@ def check_endpoint(endpoint, allow_private=False):
         if host == suf or host.endswith("." + suf):
             raise EndpointError("loopback_host", f"本机地址不可登记：{host}")
 
-    # 字面量 IP 才判范围（域名不解析：见模块 docstring 的 DNS rebinding 说明）
-    ip = None
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        ip = None
+    # 字面量 IP 才判范围（域名不解析：见模块 docstring 的 DNS rebinding 说明）。
+    # 「字面量」按 socket 的口径算，不是按 `ipaddress` 的口径算 —— 简写/八进制/整数
+    # 形式的回环地址在两边的判断不一样，差一点就是一条绕过。
+    ip = _literal_ip(host)
     if ip is not None and not allow_private and _ip_is_private(ip):
         raise EndpointError("private_ip", f"内网/保留地址不可登记：{host}")
 
