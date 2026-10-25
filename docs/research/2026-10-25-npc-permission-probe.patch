@@ -1,0 +1,74 @@
+diff --git a/.cnb.yml b/.cnb.yml
+--- a/.cnb.yml
++++ b/.cnb.yml
+@@ -85,12 +85,70 @@
+             export GATEWAY_OPERATOR_SIGNING_KEY=ci_signing_key_0123456789abcdef
+             python3 -m admin.gateway --sign GET --path /api/v1/meta | head -8
+ 
++# NPC 事件的两个入口都要挂：平台按「事件」独立合并配置，
++# 只配一个，另一个会保留系统默认（npc:go 直接跑），同一个 NPC 两副行为。
+ $:
+   issue.comment@npc:
+     - name: architect npc
+       stages:
++        # 1 = 权限探测。只问不写：不通就整条流水线停在这，
++        #     后面不会有任何写操作 —— 「L0 别重试」的机器版。
++        #     靶子用 CNB_BRANCH（合并类事件取目标分支名），别盲写 HEAD —— PR 事件下
++        #     HEAD 是目标分支，往那儿 dry-run 通了不代表能推源分支，等于没探。
++        - name: 权限探测
++          script: |
++            set -e
++            TARGET="${CNB_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
++            echo "HEAD=$(git rev-parse --abbrev-ref HEAD) / CNB_BRANCH=$CNB_BRANCH / 靶子=$TARGET"
++            git ls-remote origin >/dev/null
++            if git push --dry-run origin "HEAD:refs/heads/$TARGET"; then
++              echo "✅ 写权限探测通过（repo-code:rw 在位）"
++            else
++              echo "❌ 写权限探测失败 —— 先定级，不要换凭据重试："
++              echo "   L0 没勾「替我上班」  → 请在评论里勾选后重发，不要重试"
++              echo "   L1 触发者角色不足    → 请负责人改角色，或人手动执行"
++              echo "   L2 平台无此能力      → 做不了，改设计"
++              echo "   L3 分支/基底错位     → 换分支或改 PR 基底"
++              exit 1
++            fi
++        # 2 = 真正的活，只有探测过了才轮到它。
+         - name: npc go
+           type: npc:go
+           options:
+             role: "架构·秘书"
+             model: deepseek-v4-flash
++        # 3 = 收钥匙。内置任务，无参数；平台本来在流水线结束销毁，这一步把时机提前。
++        - name: 销毁令牌
++          type: cnb:destroy-token
++  pull_request.comment@npc:
++    - name: architect npc
++      stages:
++        # 1 = 权限探测。只问不写：不通就整条流水线停在这，
++        #     后面不会有任何写操作 —— 「L0 别重试」的机器版。
++        #     靶子用 CNB_BRANCH（合并类事件取目标分支名），别盲写 HEAD —— PR 事件下
++        #     HEAD 是目标分支，往那儿 dry-run 通了不代表能推源分支，等于没探。
++        - name: 权限探测
++          script: |
++            set -e
++            TARGET="${CNB_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
++            echo "HEAD=$(git rev-parse --abbrev-ref HEAD) / CNB_BRANCH=$CNB_BRANCH / 靶子=$TARGET"
++            git ls-remote origin >/dev/null
++            if git push --dry-run origin "HEAD:refs/heads/$TARGET"; then
++              echo "✅ 写权限探测通过（repo-code:rw 在位）"
++            else
++              echo "❌ 写权限探测失败 —— 先定级，不要换凭据重试："
++              echo "   L0 没勾「替我上班」  → 请在评论里勾选后重发，不要重试"
++              echo "   L1 触发者角色不足    → 请负责人改角色，或人手动执行"
++              echo "   L2 平台无此能力      → 做不了，改设计"
++              echo "   L3 分支/基底错位     → 换分支或改 PR 基底"
++              exit 1
++            fi
++        # 2 = 真正的活，只有探测过了才轮到它。
++        - name: npc go
++          type: npc:go
++          options:
++            role: "架构·秘书"
++            model: deepseek-v4-flash
++        # 3 = 收钥匙。内置任务，无参数；平台本来在流水线结束销毁，这一步把时机提前。
++        - name: 销毁令牌
++          type: cnb:destroy-token

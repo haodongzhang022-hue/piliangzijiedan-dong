@@ -131,4 +131,9 @@ PYTHONPATH=. bash tests/test_data_layer.sh    # 含第 8 组迁移 / 第 9 组�
 硬给它配一组断言只会造出**永远绿**的假锁。宁可明说没有，也不挂一盏假灯。
 
 能锁的那一半已经写进规程 §5.5：`stages` 串行 + 首段 dry-run，探测失败则后面一律不执行。
-等 `.cnb.yml` 真挂上，锁就有地方摆了。
+落地的 diff 是 [`docs/research/2026-10-25-npc-permission-probe.patch`](docs/research/2026-10-25-npc-permission-probe.patch)，
+**目前是提案，没合入、没在默认分支上跑过** —— 别把它当已完成状态读。
+
+顺便记一条同源的坑（本轮踩的）：这份 README 在 `main` 上已经更新到「13 段 patch / 14 个脚本」，
+本分支还是 `main` 合并前的旧版（7 段 / 12 个脚本）。**同一份文件在两条线上有两个版本**，
+对着分支读数字会读错。规矩还是那条：**口径唯一源看文件所在分支**，跨分支比较先 `git diff`。
