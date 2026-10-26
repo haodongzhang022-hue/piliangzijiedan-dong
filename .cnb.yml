@@ -52,6 +52,27 @@ main:
             python3 -m admin --facts  | head -8
             python3 -m admin --cmds   | head -20
 
+    - name: branch convergence signal lights
+      docker:
+        image: python:3.11
+      stages:
+        - name: branch convergence test
+          # 锁「活有没有丢」：默认分支落点 / 每个分支有无独有内容 / PR 的「合并」真相。
+          # 需要网络（读远端 refs）与 git 历史 —— 所以脚本自己 `git fetch --unshallow` 补齐，
+          # 不依赖平台检出深度（那层配置因仓库/节点而异，写死会变成假绿）。
+          # 红不代表代码坏了：要改的是分支（合 / 删 / 改默认分支），不是代码。
+          # 拿不到 PR 列表时第 5 组显式 SKIP，不静默绿。
+          script: |
+            set -e
+            echo "==== 分支收束信号灯 ===="
+            bash tests/test_branch_convergence.sh
+            echo ""
+            echo "==== 收束审计（同一口径的另一个入口） ===="
+            bash scripts/audit_branch_convergence.sh || case $? in
+              2) echo "  → 有分支带独有内容（与信号灯同结论）"; exit 1 ;;
+              *) echo "  → 环境问题，结论不可信"; exit 1 ;;
+            esac
+
     - name: agent gateway signal lights
       docker:
         image: python:3.11
