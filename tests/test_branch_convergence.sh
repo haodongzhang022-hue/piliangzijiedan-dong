@@ -35,6 +35,15 @@ bad() { echo "  ❌ $1"; fail=$((fail+1)); }
 trend_str() { git -C "${3:-.}" rev-list --count "$1..$2" 2>/dev/null || echo 0; }   # $3=仓库（默认当前）
 same_head() { [ "$(git -C "${3:-.}" rev-parse "$1" 2>/dev/null)" = "$(git -C "${3:-.}" rev-parse "$2" 2>/dev/null)" ]; }
 
+# 仓库标识：4.3（查开着的 PR）与第 5 组（查已关 PR 的落点）都要用
+SLUG="$(python3 -c '
+import re, sys
+u = sys.argv[1].rstrip("/")
+if u.endswith(".git"):
+    u = u[:-4]
+print("/".join(u.split("/")[-2:]))
+' "$(git remote get-url "$REMOTE")")"
+
 echo "== 第 0 组：远景（拿不到远端就 RED，不静默绿） =="
 # 浅克隆里 `git rev-list` 数出来的东西是残的（缺历史 = 谁都不是谁的祖先），
 # 那会让本脚本「全是绿的」——假绿。先补齐：能补就补，补不了就退成完整 clone。
@@ -160,33 +169,68 @@ same_head "$F_OLD" "$F_OLD" "$FIX/work" \
   && ok "4.2c 身份判据不假阳性（同一头判「相同」）" \
   || bad "4.2c 同一头被判「不同」—— 会把每条分支都报成落点丢失"
 
-# 4.3 每个分支：无独有内容 or 点名
-leaks=0; checked=0
+# 4.3 每个分支：无独有内容 or 点名。
+#     口径按「这批内容有没有着落」分三档，不分档会把 PR 里的分支报成丢件：
+#       已并入主干            → 没问题
+#       有开着的 PR 兜着       → 在途，不是丢件（口径与 audit 脚本的退出码一致）
+#       既没并入、也没有开 PR  → 真·丢件，这才是要人拍板的
+OPEN_HEADS="$(cnb pulls list-pulls --repo "$SLUG" --state open --page-size 100 2>/dev/null \
+  | "$PY" -c 'import sys,re
+for line in sys.stdin:
+    m = re.match(r"\s*ref:\s*refs/heads/(\S+)\s*$", line)
+    if m: print(m.group(1))'; true)"
+leaks=0; inflight=0; checked=0
 while read -r b; do
   [ -z "$b" ] && continue
   [ "$b" = "$TRUNK" ] && continue
   checked=$((checked + 1))
   if git merge-base --is-ancestor "$REMOTE/$b" "$TRUNK_SHA" 2>/dev/null; then continue; fi
   l="$(leak_of "$REMOTE/$b")"
-  if [ -n "$l" ]; then
-    leaks=$((leaks + 1))
-    echo "      ✗ $b: $(printf '%s' "$l" | cut -f1 | tr '\n' ' ')"
+  [ -z "$l" ] && continue
+  if printf '%s\n' "$OPEN_HEADS" | grep -qx -- "$b"; then
+    inflight=$((inflight + 1))
+    echo "      ⏳ $b: 有开着的 PR 兜着（在途，不算丢件）：$(printf '%s' "$l" | cut -f1 | tr '\n' ' ')"
+    continue
   fi
+  leaks=$((leaks + 1))
+  echo "      ✗ $b: $(printf '%s' "$l" | cut -f1 | tr '\n' ' ')"
 done < <(git ls-remote --heads "$REMOTE" 2>/dev/null | sed -n 's|^[0-9a-f]\{40,64\}[ \t]*refs/heads/||p')
-[ "$leaks" = "0" ] && ok "4.3 $checked 个分支，0 个带独有内容（活没丢）" \
-  || bad "4.3 $checked 个分支里 $leaks 个带主干没有的内容 —— 这些才是「真丢了」，要么合要么删"
+[ "$leaks" = "0" ] && ok "4.3 $checked 个分支，0 个带主干没有的内容${inflight:+（另有 $inflight 个在途分支由开着的 PR 兜着）}" \
+  || bad "4.3 $checked 个分支里 $leaks 个带主干没有的内容且没有开着的 PR —— 这些才是「真丢了」，要么合要么删"
+
+
+# 4.3b 「在途」判定的鉴别力：拿两个已知答案的分支去问分类器。
+#      不测这一条的话，把「在途」写成恒假（全算丢件）或恒真（全算在途）都能出绿 ——
+#      前者的代价是误报，后者更糟：**真丢件被当成在途，从此没人看红灯**。
+is_inflight() { printf '%s\n' "$OPEN_HEADS" | grep -qx -- "$1"; }
+if is_inflight chore/main-behind-lock; then
+  ok "4.3b 在途分类器认得出「有开着的 PR」的分支"
+else
+  echo "  ⏭  4.3b SKIP：本仓此刻没有开着的 PR（或 cnb 读不到），这条比不了"
+fi
+if is_inflight __no_such_branch__; then
+  bad "4.3b 在途分类器把不存在的分支判成在途（会把真丢件洗白）"
+else
+  ok "4.3b 在途分类器不假阳性（不存在的分支不算在途）"
+fi
 
 # 4.4 收束审计脚本与这里同结论（两条口径不许各说各的）。
 #     判定抽成 match_rc 函数，生产用它，下面 4.4a 拿已知答案的桩去验它 ——
 #     否则 4.4 只会在「两边恰好一致」时出绿，那等于没判。
 match_rc() { [ "$1" = "$2" ]; }   # $1=信号灯算出的缺口数(0 或 N) $2=脚本退出码
+
+
 # 4.4 收束审计脚本与这里同结论（两条口径不许各说各的）
 bash scripts/audit_branch_convergence.sh "$REMOTE" "$TRUNK" > /tmp/bc_audit.$$ 2>&1
 AUDIT_RC=$?
-[ "$leaks" = "0" ] && EXPECT=0 || EXPECT=2
+# audit 脚本没有「在途」这一档，它只知道「有没有分支带独有内容」。
+# 所以对账的口径是：audit 说「有」⇒ 信号灯这边（缺口 + 在途）也必须 ≥1；
+# audit 说「没有」⇒ 信号灯这边必须是 0。拿 leaks 单边对账会把在途算成缺口。
+AUDIT_SIDE=$((leaks + inflight))
+[ "$AUDIT_SIDE" = "0" ] && EXPECT=0 || EXPECT=2
 match_rc "$EXPECT" "$AUDIT_RC" \
-  && ok "4.4 收束审计脚本同结论（信号灯缺口=$leaks → 期望退出码 $EXPECT，实得 $AUDIT_RC）" \
-  || bad "4.4 收束脚本给 $AUDIT_RC，信号灯说 $leaks 个缺口 —— 两条口径打架"
+  && ok "4.4 收束审计脚本同结论（信号灯：缺口 $leaks + 在途 $inflight → 期望退出码 $EXPECT，实得 $AUDIT_RC）" \
+  || bad "4.4 收束脚本给 $AUDIT_RC，信号灯说缺口+在途=$AUDIT_SIDE —— 两条口径打架"
 # 4.4a 鉴别力自检：判据在「已知不一致」时必须给出「不一致」
 match_rc 2 0 && bad "4.4a 口径对账对已知不一致（信号灯 2 / 脚本 0）给了「一致」—— 判据没有鉴别力" \
   || ok "4.4a 口径对账有鉴别力（信号灯 2 / 脚本 0 → 判「打架」）"
@@ -195,13 +239,6 @@ match_rc 0 0 && ok "4.4a 口径对账不假阳性（信号灯 0 / 脚本 0 → �
 rm -f /tmp/bc_audit.$$
 
 echo "== 第 5 组：PR 的「合并」分三种，不能只认 merged =="
-SLUG="$(python3 -c '
-import re, sys
-u = sys.argv[1].rstrip("/")
-if u.endswith(".git"):
-    u = u[:-4]
-print("/".join(u.split("/")[-2:]))
-' "$(git remote get-url "$REMOTE")")"
 if ! command -v cnb >/dev/null 2>&1 || ! cnb pulls list-pulls --repo "$SLUG" --state all --page-size 1 2>/dev/null | grep -q '^status: 200'; then
   echo "  ⏭  拿不到 PR 列表（cnb CLI 未登录 / 无权限），第 5 组 SKIP —— 没跑就说没跑"
   N_BAD=skip
