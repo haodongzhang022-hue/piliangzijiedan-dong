@@ -1,0 +1,297 @@
+diff --git a/local-agent/data/admin.py b/local-agent/data/admin.py
+index db12c37..7225910 100644
+--- a/local-agent/data/admin.py
++++ b/local-agent/data/admin.py
+@@ -70,9 +70,13 @@ def archive_agents_snapshot(label="snapshot"):
+ 
+ 
+ # ---------- 进度统计 ----------
+-def record_event(agent_id, event, detail="", task_id=""):
+-    """记录一条进度事件。"""
+-    repo.record_progress(agent_id, event, detail, task_id)
++def record_event(agent_id, event, detail="", task_id="", strict=False):
++    """记录一条进度事件（过事件契约，见 `data/events.py`）。
++
++    `strict=True` 时未登记事件类型硬拒——数据管理员自己的写入路径用它，
++    把契约内事件钉住；逃生舱留给尚未登记的协作方新事件。
++    """
++    repo.record_progress(agent_id, event, detail, task_id, strict=strict)
+     return event
+ 
+ 
+diff --git a/local-agent/data/events.py b/local-agent/data/events.py
+new file mode 100644
+index 0000000..73e95f1
+--- /dev/null
++++ b/local-agent/data/events.py
+@@ -0,0 +1,138 @@
++# -*- coding: utf-8 -*-
++"""
++数据管理层 · 事件契约（events）
++==============================
++DD-5「渐进 B→A」的 **A 段**：M5 已把 append-only 钉成实际约束（B 段，语义），
++本模块补**契约**——事件不再是「随便什么名字都能落库」的自由文本。
++
++契约管三件事：
++
++1. **事件类型登记**：合法事件名 + 每类事件的**必填 payload 字段**。
++   未登记的事件名 = 契约外写入，按 `STRICT` 决定拒绝还是留痕放行。
++2. **写入校验**：`detail` 若为 dict，必须含该事件类型的必填字段；
++   缺字段是**硬失败**（`EventContractViolation`），不静默补 null。
++3. **契约版本**：`CONTRACT_VERSION` 随事件一起留痕，契约演进可追溯——
++   以后改契约就是加版本，历史事件仍按当时版本解释，不回头改流水。
++
++**为什么要有"逃生舱"**：2500 并发 agent 下，新事件类型会先于契约登记出现。
++若一律硬拒，会把没准备好的写路径打崩（M3 踩过这个坑：原语层硬拒 = 全量铺开）。
++所以 `record` 默认 **permissive**：未登记类型留痕放行，但事件名一眼可查
++（`unregistered_events()`）；`strict=True` 时才硬拒。**默认不假装契约完备。**
++"""
++import json
++
++# 契约版本：改 EVENT_CONTRACT 或校验语义时必须递增，历史事件按当时版本解释。
++CONTRACT_VERSION = "2026-10-14-01"
++
++# 事件类型登记表：事件名 → 必填 payload 字段（detail 为 dict 时校验）。
++# 收自全仓 `record_event` / `record_progress` 的真实调用点（不是凭空设计）。
++EVENT_CONTRACT = {
++    # ---- 档案/进度 ----
++    "registered":       (),                    # 档案登记
++    "archived":         ("archive_id",),       # 内容归档
++    "processed":        (),                    # 消息消费
++    # ---- 协作实体（collab/engine.py）----
++    "entity_registered": ("loc", "etype"),
++    "entity_handover":  ("loc",),
++    "entity_updated":   ("loc",),
++    "version_conflict": ("loc",),
++    "space_created":    ("space_id",),
++    "acl_revoked":      ("principal", "loc"),
++    "commit_submitted": (),
++    "req_registered":   ("req_id", "space"),
++    "skill_registered": ("skill_id", "space"),
++    "memory_written":   ("mem_id", "space"),
++    # ---- 任务 ----
++    "task_assigned":    (),
++    "task_updated":     (),
++    "task_split":       (),
++    "split_aggregated": ("split_id",),
++    # ---- 小组/池 ----
++    "gid_registered":   (),
++    "pool_upserted":    (),
++    "pool_resized":     (),
++    # ---- PR ----
++    "pr_submitted":     (),
++    "pr_amended":       (),
++    # ---- 哨兵/调度 ----
++    "sentinel_interrupt": (),
++    "sentinel_escalate":  (),
++    "scale_launch":       (),
++    "auto_run_error":     (),
++}
++
++# 前缀通配：契约里允许「同族事件」按前缀登记（如 commit_accept/commit_reject）。
++_PREFIX_RULES = {
++    "commit_": (),   # commit_submitted / commit_accepted / commit_rejected ...
++}
++
++
++class EventContractViolation(RuntimeError):
++    """写入的事件违反契约（类型未登记 / 必填字段缺失 / payload 非法）。"""
++
++
++def contract_version():
++    """当前契约版本（留痕用）。"""
++    return CONTRACT_VERSION
++
++
++def _detail_to_dict(detail):
++    """把 detail 归一成 dict：dict 原样、JSON 字符串解析、其它视为无 payload。"""
++    if isinstance(detail, dict):
++        return detail
++    if isinstance(detail, str):
++        s = detail.strip()
++        if s.startswith("{"):
++            try:
++                obj = json.loads(s)
++                return obj if isinstance(obj, dict) else {}
++            except ValueError:
++                return {}
++    return {}
++
++
++def is_registered(event):
++    """事件名是否在契约登记表内（含前缀通配）。"""
++    if event in EVENT_CONTRACT:
++        return True
++    return any(event.startswith(p) for p in _PREFIX_RULES)
++
++
++def required_fields(event):
++    """该事件的必填 payload 字段；未登记返回 None（与「必填为空」区分）。"""
++    if event in EVENT_CONTRACT:
++        return EVENT_CONTRACT[event]
++    for prefix, fields in _PREFIX_RULES.items():
++        if event.startswith(prefix):
++            return fields
++    return None
++
++
++def validate_event(event, detail=None, strict=False):
++    """校验一条事件，返回规范化后的 payload（dict）。
++
++    - `event` 为空 → 硬失败（事件无名，流水无法解释）。
++    - 类型未登记：`strict=True` 硬拒；否则放行（逃生舱，见模块 docstring）。
++    - 类型已登记：`detail` 为 dict 时，必填字段缺一即硬拒（不静默补 null）。
++
++    校验失败一律抛 `EventContractViolation`，**不吞异常**。
++    """
++    if not event or not str(event).strip():
++        raise EventContractViolation("事件名为空：流水无法解释，拒绝写入")
++
++    payload = _detail_to_dict(detail)
++    fields = required_fields(event)
++
++    if fields is None:
++        if strict:
++            raise EventContractViolation(
++                "事件类型未登记：`{}`（契约 {}）。"
++                "请先在 data/events.py 的 EVENT_CONTRACT 登记".format(event, CONTRACT_VERSION))
++        return payload  # 逃生舱：留痕放行
++
++    missing = [f for f in fields if f not in payload]
++    if missing:
++        raise EventContractViolation(
++            "事件 `{}` 缺必填字段 {}（契约 {}，payload keys={}）".format(
++                event, missing, CONTRACT_VERSION, sorted(payload.keys())))
++    return payload
+diff --git a/local-agent/data/repository.py b/local-agent/data/repository.py
+index 99d9754..ccec966 100644
+--- a/local-agent/data/repository.py
++++ b/local-agent/data/repository.py
+@@ -14,6 +14,7 @@
+ import json
+ 
+ from . import db
++from . import events
+ 
+ 
+ def _dumps(obj):
+@@ -240,8 +241,14 @@ def _ensure_append_only_triggers():
+     return True
+ 
+ 
+-def record_progress(agent_id, event, detail="", task_id=""):
+-    """记录一条进度事件（进度统计的原始流水，append-only）。"""
++def record_progress(agent_id, event, detail="", task_id="", strict=False):
++    """记录一条进度事件（进度统计的原始流水，append-only）。
++
++    写入前过 **事件契约**（DD-5 渐进 B→A 的 A 段，见 `data/events.py`）：
++    类型未登记默认放行（逃生舱，留痕可查），必填字段缺失一律硬拒。
++    校验失败抛 `EventContractViolation`，不吞异常。
++    """
++    events.validate_event(event, detail, strict=strict)
+     _ensure_append_only_triggers()
+     db.execute(
+         "INSERT INTO progress (agent_id, task_id, event, detail, ts) VALUES (?, ?, ?, ?, ?)",
+@@ -353,6 +360,26 @@ def progress_state():
+     return out
+ 
+ 
++def unregistered_events():
++    """契约外事件名（信号灯：未登记类型不得**静默**溜过）。
++
++    返回 `{event: 条数}`。空 = 全部写在契约内。逃生舱放行的类型会在这里现形。
++    """
++    seen = {}
++    for r in db.query("SELECT DISTINCT event FROM progress WHERE event IS NOT NULL"):
++        name = r["event"]
++        if not events.is_registered(name):
++            row = db.query_one(
++                "SELECT COUNT(*) AS n FROM progress WHERE event=?", (name,))
++            seen[name] = row["n"] if row else 0
++    return seen
++
++
++def event_contract_version():
++    """写入本批事件时生效的契约版本（供审计对照）。"""
++    return events.contract_version()
++
++
+ def progress_count(agent_id=None):
+     sql = "SELECT COUNT(*) AS n FROM progress"
+     params = []
+diff --git a/local-agent/tests/test_data_layer.sh
+index 7978f18..ab8cb78 100755
+--- a/local-agent/tests/test_data_layer.sh
++++ b/local-agent/tests/test_data_layer.sh
+@@ -525,6 +525,71 @@
+ assert repo.progress_count() == 3, "append-only 探针污染了事件流水"
+ print("  ✅ append-only 探针未污染事件流水")
+ EOF
++echo "===== [data] 14. 事件契约 · 类型登记 + 必填字段必须硬拒（DD-5 B→A 的 A 段信号灯） ====="
++python3 - <<'EOF'
++import os, sys, tempfile, importlib
++sys.path.insert(0, ".")
++from data import db, schema
++
++d = tempfile.mkdtemp(); os.environ["DB_PATH"] = os.path.join(d, "m5a.db")
++importlib.reload(db); importlib.reload(schema)
++from data import repository as repo
++from data import events
++schema.init_schema()
++
++# 1) 契约内的合法写入照常通过（契约不是拦合法写入的墙）
++repo.record_progress("a1", "registered", {"role": "dev"})
++repo.record_progress("a1", "entity_updated", {"loc": "loc://x", "vno": 1})
++print("  ✅ 契约内事件正常写入")
++
++# 2) 已登记类型缺必填字段 → 硬拒（不静默补 null）
++try:
++    repo.record_progress("a1", "entity_updated", {"foo": 1})
++except events.EventContractViolation:
++    print("  ✅ 缺必填字段被硬拒（不静默补 null）")
++else:
++    raise AssertionError("缺必填字段竟被接受（契约形同虚设）")
++
++# 3) 事件名为空 → 硬拒（无名事件流水无法解释）
++try:
++    repo.record_progress("a1", "", {"x": 1})
++except events.EventContractViolation:
++    print("  ✅ 空事件名被硬拒")
++else:
++    raise AssertionError("空事件名竟被接受")
++
++# 4) 未登记类型默认走逃生舱（放行但留痕），不是静默
++repo.record_progress("a1", "brand_new_event", {})
++assert "brand_new_event" in repo.unregistered_events(), \
++    "未登记事件未被留痕（静默溜过 = 契约不可观测）"
++print("  ✅ 未登记类型留痕可查（逃生舱不静默）")
++
++# 5) strict=True 时未登记类型硬拒（数据管理员路径钉住契约）
++try:
++    repo.record_progress("a1", "brand_new_event2", {}, strict=True)
++except events.EventContractViolation:
++    print("  ✅ strict 模式硬拒未登记类型")
++else:
++    raise AssertionError("strict 模式竟放行未登记类型")
++
++# 6) 契约版本可查（审计对照面）
++assert repo.event_contract_version() == events.CONTRACT_VERSION, "契约版本口径不一致"
++print(f"  ✅ 契约版本可查（{repo.event_contract_version()}）")
++
++# 7) 前缀通配族：commit_* 走统一契约（未登记前缀族也能命中）
++assert events.required_fields("commit_accepted") == (), "commit_ 前缀族未命中契约"
++print("  ✅ 前缀通配族命中契约（commit_*）")
++
++# 8) 校验失败不得落库（硬拒即无痕，不能半写）
++n = repo.progress_count()
++try:
++    repo.record_progress("a1", "entity_registered", {})
++except events.EventContractViolation:
++    pass
++assert repo.progress_count() == n, "校验失败却落了库（脏写）"
++print("  ✅ 校验失败不落库（拒绝是原子拒绝）")
++EOF
++
+ 
+ echo "===== [data] 13. pg 事务底座 · 位置参数适配 + 事务语义（CP1-b 信号灯） ====="
+ # 依赖 sqlalchemy：未装则跳过（环境未就绪，不算通过也不算失败）
