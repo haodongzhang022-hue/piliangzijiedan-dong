@@ -6,6 +6,7 @@
 #   admin console   管理台（含 wire 契约、指令正则）
 #   agent gateway   接入网关（注册/准入/触发/消息/鉴权）
 #   agent signing   请求签名与防重放（HMAC + nonce + 时钟窗）
+#   branch conv     分支收束（默认分支落点 / 独有内容 / PR 合并真相；需要远端）
 #   repro scripts   上游差距 D 复现脚本（需要上游 local-agent）
 #
 # 本脚本只做三件事：**跑它们、报结果、给退出码**。
@@ -72,6 +73,7 @@ run_suite "管理台信号灯（admin console）" bash tests/test_admin_console.
 run_suite "信息契约信号灯（wire v1 + 指令正则）" bash tests/test_agent_contract.sh
 run_suite "Agent 网关信号灯（gateway）" bash tests/test_agent_gateway.sh
 run_suite "请求签名信号灯（signing + 防重放）" bash tests/test_agent_signing.sh
+run_suite "分支收束信号灯（默认分支落点 + 分支独有内容 + PR 合并真相）" bash tests/test_branch_convergence.sh
 
 # ---------- 3. 上游复现脚本（有上游才跑） ----------
 echo ""
@@ -117,4 +119,8 @@ if [ "$red" -eq 0 ]; then
   exit 0
 fi
 echo "❌ 有红灯，见上面各套的尾部输出"
+echo "   两类红的读法不同，别混："
+echo "   · 信号灯红（管理台/契约/网关/签名）→ 本仓代码坏了，要修代码"
+echo "   · 分支收束红 → 默认分支没收到合并、或有分支带独有内容，要动的是分支（合/删/改默认分支），不是代码"
+echo "   · repro 脚本红 → 上游没打 patch，缺陷还在（脚本是复现器，不是自测）"
 exit 1
