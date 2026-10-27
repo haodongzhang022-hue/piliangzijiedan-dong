@@ -33,6 +33,7 @@
 #   M27 通知不去重           → 11.3（同一个故障刷屏 = 没人再看）
 #   M28 地址原样落库         → 11.5（webhook 的 token 不是给看板的人看的）
 #   M29 发失败也占去重位     → 11.7（「发失败」变成「永不补发」）
+#   M30 --notify-test 通不通都返回 0 → 11.11（脚本拿不到判据，坏通道长成好通道）
 set -u
 cd "$(dirname "$0")/.."
 F="admin/gateway/mode.py"
@@ -43,22 +44,26 @@ BAKH="$(mktemp /tmp/handlers.bak.XXXXXX)"
 BAKA="$(mktemp /tmp/api.bak.XXXXXX)"
 N="admin/gateway/notify.py"
 BAKN="$(mktemp /tmp/notify.bak.XXXXXX)"
+M="admin/gateway/__main__.py"
+BAKM="$(mktemp /tmp/gwmain.bak.XXXXXX)"
 cp "$F" "$BAK"
 cp "$H" "$BAKH"
 cp "$A" "$BAKA"
 cp "$N" "$BAKN"
-trap 'cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; rm -f "$BAK" "$BAKH" "$BAKA" "$BAKN"' EXIT
+cp "$M" "$BAKM"
+trap 'cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; cp "$BAKM" "$M"; rm -f "$BAK" "$BAKH" "$BAKA" "$BAKN" "$BAKM"' EXIT
 
-# 每发变异前把三个文件都还原：否则上一发改的文件会带进下一发，
+# 每发变异前把受保护的文件都还原：否则上一发改的文件会带进下一发，
 # 结果就没法归因到某一发上。
-restore() { cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; }
+restore() { cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; cp "$BAKM" "$M"; }
 
 pass=0; fail=0
 mut() {  # mut <名字> <替换脚本>
   local name="$1" py="$2"
   restore
   $PY -c "$py" || { echo "  ❌ $name（变异注入失败）"; fail=$((fail+1)); return; }
-  if cmp -s "$BAK" "$F" && cmp -s "$BAKH" "$H" && cmp -s "$BAKA" "$A" && cmp -s "$BAKN" "$N"; then
+  if cmp -s "$BAK" "$F" && cmp -s "$BAKH" "$H" && cmp -s "$BAKA" "$A" \
+     && cmp -s "$BAKN" "$N" && cmp -s "$BAKM" "$M"; then
     echo "  ❌ $name（变异没改到代码——替换串不匹配）"; fail=$((fail+1)); return
   fi
   if bash tests/test_mode_switch.sh > /tmp/mode_mut.log 2>&1; then
@@ -268,6 +273,14 @@ open(p,'w',encoding='utf-8').write(s)
 mut "M29 发失败也占去重位（发失败变成永不补发）" "
 p='$N'; s=open(p,encoding='utf-8').read()
 s=s.replace('            if ok:\n                # **成功才记去重标记**','            if True:\n                # **成功才记去重标记**')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+# M30 只改 __main__.py：CLI 退出码不跟 `ok`，脚本里 `--notify-test && 开工`
+#     会在通道没通时照样开工 —— 「坏了」和「好了」退出码一样。
+mut "M30 --notify-test 通不通都返回 0（坏通道长成好通道）" "
+p='$M'; s=open(p,encoding='utf-8').read()
+s=s.replace('            if not r.get(\"ok\"):\n                return 1\n','            if False:\n                return 1\n')
 open(p,'w',encoding='utf-8').write(s)
 "
 

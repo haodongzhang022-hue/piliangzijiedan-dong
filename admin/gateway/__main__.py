@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 from . import mode as _mode
 from .api import build_router
@@ -165,11 +166,15 @@ def main(argv=None):
             r = gw.mode.notifier.emit(
                 "mode.notify_test", gw.mode.get(),
                 detail="测试通知（CLI --notify-test）", actor="cli",
-                dedup_key=f"mode.notify_test:{__import__('time').time()}")
+                dedup_key=f"mode.notify_test:{time.time()}")
             gw.store.audit("cli", "mode.notify_test", "", {"result": r})
             # 没配地址时**不许报 ok**：`--notify-test` 有人说「没反应」，先要看这个
             _out({"ok": bool(r.get("ok")), "notify": r,
                   "notify_status": gw.mode.notifier.status()})
+            # 退出码跟上 `ok`：脚本里 `--notify-test && 开工` 是它的真实用法，
+            # 通道没通却返回 0，等于让「通道坏了」长成「通道好了」。
+            if not r.get("ok"):
+                return 1
         elif args.mode_tick_sec is not None:
             gw.store.meta_set(_mode.K_TICK, str(args.mode_tick_sec))
             gw.store.audit("cli", "mode.tick_after", "",

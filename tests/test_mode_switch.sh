@@ -1040,6 +1040,18 @@ grep -qx "HAS_ROW 1" /tmp/mode.n.page1.out && grep -qx "SAYS_CONFIGURED True" /t
   && ok "11.7b 管理台「降级通知」这一行是活的（配了说已配、没配说未配，不是写死的文案）" \
   || bad "11.7b 页面那行是写死的/缺失：$(cat /tmp/mode.n.page1.out /tmp/mode.n.page2.out|tr '\n' ' ')"
 
+# 11.11 CLI 的 `--notify-test` 退出码必须跟着 `ok` 走：脚本里
+#       `--notify-test && 开工` 是它的真实用法，通道没通却返回 0，
+#       等于让「通道坏了」长成「通道好了」—— 本仓最反对的一种绿。
+GATEWAY_DB="${TMPDB}.notifycli1" env -u GATEWAY_NOTIFY_URL $PY -m admin.gateway --notify-test >/dev/null 2>&1
+rc_unset=$?
+GATEWAY_DB="${TMPDB}.notifycli2" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_NOTIFY_DRY=1 $PY -m admin.gateway --notify-test >/dev/null 2>&1
+rc_dry=$?
+[ "$rc_unset" -ne 0 ] && [ "$rc_dry" -eq 0 ] \
+  && ok "11.11 --notify-test 没配时退出码非 0、通时退出码 0（脚本能拿它当判据）" \
+  || bad "11.11 --notify-test 退出码不对：未配=$rc_unset（应非 0）dry=$rc_dry（应为 0）"
+
 # 11.8 通知挂在**真实降级路径**上，不是「notify.py 写对了但没人调」。
 #      这是本仓 §0 那条教训的又一次应用：方法对 ≠ 有人调它。
 grep -q '_notify("mode.trip"' admin/gateway/mode.py \
