@@ -8,6 +8,7 @@
 import time
 
 from . import auth as _auth  # noqa: E402
+from . import mode as _mode  # noqa: E402
 from . import rules as _rules  # noqa: E402
 from . import safety as _safety  # noqa: E402
 from .store import Store
@@ -40,6 +41,23 @@ def _credential_payload(agent):
                      "signing_key(gk_) + key_id 用于请求签名（两把分开）")}
 
 
+def _mode_posture(rt, store):
+    """态势里的 `mode` 段。**读一次快照、派生其余字段**：
+
+    `now` / `degraded` / `standing` 是同一份状态的三面，分开读三次会出现
+    「now=auto 但 standing=False」这种自己跟自己打架的态势。
+    """
+    st = rt.status()
+    return {
+        "now": st["mode"],
+        "degraded": st["degraded"],
+        "standing": st["standing"],
+        "trip_after": _mode.trip_after(store),
+        "note": ("auto 依赖外部执行臂；连续失败到阈值会自动降 manual。"
+                 "manual/off 不依赖任何上游，执行臂缺席照常可用。"),
+    }
+
+
 class GatewayError(Exception):
     """带 HTTP 语义的业务错误。code 是建议的状态码。"""
 
@@ -58,7 +76,8 @@ class GatewayError(Exception):
 class Gateway:
     """网关业务门面。一个进程一个实例（持 Store）。"""
 
-    def __init__(self, store=None, ruleset=None, limiter=None, nonces=None):
+    def __init__(self, store=None, ruleset=None, limiter=None, nonces=None,
+                 probe=None):
         self.store = store or Store()
         self.ruleset = ruleset  # None = 用 rules.load_rules()
         # 限流器挂在门面上而不是路由上：同一个网关被 HTTP 和 CLI 两条路
@@ -68,6 +87,13 @@ class Gateway:
         # 传了 store 就能落库（进程重启不丢）；只给内存时是单实例够用形态。
         self.nonces = nonces or _auth.NonceStore(store=self.store)
         self.nonces.hydrate()
+        # 模式运行时（Issue #37）：开关 + 降级回路的**机制在本仓**，
+        # 执行臂（上游 dispatcher / NPC）只是可插拔的外部依赖。
+        # `probe` 留成注入点：测试要塞假探针，才能验「降级」这件事本身。
+        # **参数不能叫 `mode_probe`**：会把下面那个同名业务方法覆盖掉
+        # （构造函数里给 `self.mode_probe` 赋值 = 方法变函数/字符串，
+        #  调用时静默变成别的东西。实跑被信号灯 6.3 抓到）。
+        self.mode = _mode.ModeRuntime(self.store, probe=probe)
 
     # ---------------- 注册 ----------------
     def register(self, req, actor="operator"):
@@ -346,8 +372,24 @@ class Gateway:
         网关按订阅把事件**扇出**给所有匹配的 active agent，每人一条消息入队。
         这就是「触发机制 + 消息机制」的合流点：
             event_type → 订阅匹配 → 消息入队 → （投递/确认）
+
+        **`off` 模式下扇出为 0**：文档里 `off` 的定义是「派单整体停摆」，
+        那就得真的停 —— 否则文档和机器行为两个口径，出事时没人知道该信哪个。
+        停摆不等于静默：照样落一条审计（`event.trigger.blocked`），
+        否则「触发了但没人收到」会变成最难查的一类现象。
+        `manual` **不拦** —— 人工接管是照常干活，只是不自动派单。
         """
         payload = payload or {}
+        mode = self.mode.get()
+        if mode == "off":
+            self.store.audit(actor, "event.trigger.blocked", event_type,
+                             {"payload": payload, "mode": mode,
+                              "reason": "模式为 off：派单整体停摆（含人工扇出）"})
+            return {"ok": True, "event_type": event_type, "dispatched": 0,
+                    "messages": [], "blocked": True, "mode": mode,
+                    "note": ("当前模式 off：派单整体停摆，事件没有扇出；"
+                             "存量消息也不再投（pull 拦，ack 照收）。"
+                             "要恢复人工派单切 manual，要恢复自动切 auto。")}
         subs = self.store.list_subscriptions()
         targets = []
         for s in subs:
@@ -369,9 +411,42 @@ class Gateway:
         return {"ok": True, "event_type": event_type, "dispatched": len(msgs),
                 "messages": msgs, "skipped_inactive": len(subs) - len(targets)}
 
+    def _pull_blocked(self, agent_id):
+        """`off` 的语义是「**先别动**」，那存量消息也不该还能被拉走。
+
+        文档 §2 只写「派单整体停摆」时，机器把它实现成「不再新增扇出」——
+        于是队列里已有的活照旧被 `pull` 走、照旧被 `ack` 掉，人以为停了、
+        实际还在流水。两件事必须以同一个口径为准，这里挑的是后者：
+
+            off = 现在别动：不新增扇出，也不放存量出去。
+
+        与之相对的是「把闸门关掉、存量走完」——那是 drain，不是 off；
+        真要排空，切回 `manual` 让它跑完再切 `off`（或者直接清队列）。
+
+        拦也要留痕：`pull` 被挡是「有人想干活但被关着」，这跟「没活可干」
+        长得一模一样，不记账就查不出来。
+        """
+        self.store.audit(f"agent:{agent_id}", "message.pull.blocked", agent_id,
+                         {"mode": self.mode.get(),
+                          "reason": "模式为 off：派单停摆（含存量投递）"})
+
     def pull(self, agent_id, limit=50, secret=None):
-        """agent 主动拉自己的待投消息（pull 模式，长轮询的简化版）。"""
+        """agent 主动拉自己的待投消息（pull 模式，长轮询的简化版）。
+
+        `off` 下不投：返回 0 条 + `blocked: true`，不是 404 也不是 423 ——
+        消息本来就在那儿，只是现在不许动。用状态码表达「政策」会让 agent
+        以为是它自己出错了。
+        """
         self._auth(agent_id, secret)
+        mode = self.mode.get()
+        if mode == "off":
+            # 恢复指令按**当前模式**生成：off 下说「切 manual」是对的，
+            # 但从 off 掉下来的原因是别的时候，别硬塞一句「切 auto」。
+            self._pull_blocked(agent_id)
+            return {"ok": True, "messages": [], "count": 0, "blocked": True,
+                    "mode": mode,
+                    "note": ("当前模式 off：派单整体停摆，存量消息也不投。"
+                             "要干活先切 manual（人开车），要自动再切 auto。")}
         queued = [m for m in self.store.list_messages(agent_id, status="queued",
                                                        limit=limit)]
         for m in queued:
@@ -380,6 +455,12 @@ class Gateway:
 
     def ack(self, agent_id, msg_id, ok=True, note="", secret=None,
             actor="agent"):
+        """确认消息。**`off` 下不拦**，这是刻意的：
+
+        消息是被 `off` 之前拉走的，那时它已经在 agent 手里干活了。
+        连确认都不许的话，`off` 一开就会留下一堆「投出去没有下文」的消息，
+        事后谁都说不清哪些做完了 —— 停摆要停的是**新的**活，不是把账搅浑。
+        """
         self._auth(agent_id, secret)
         m = self.store.get_message(msg_id)
         if not m or m["agent_id"] != agent_id:
@@ -401,6 +482,80 @@ class Gateway:
         return {"ok": True, "overview": self.store.overview(),
                 "rules": [r.get("id") for r in _rules.load_rules(self.ruleset)],
                 "security": self.security_posture()}
+
+    # ---------------- 模式开关（Issue #37） ----------------
+    def mode_status(self):
+        """看当前模式。**顺手跑一次探针**，但只是「记一笔」不改状态——
+        看板上「现在模式是什么」和「上游现在通不通」必须能同时看到；
+        只有 auto 模式下的失败才会攒成降级（`probe(note_only=False)`）。
+
+        **探针结论不回填到外面的快照里**：`probe()` 返回的 `mode` 是它自己
+        探之前的旧值。探针一旦当场降到 `manual`，拿它盖 `st["mode"]` 就会出现
+        「degraded: true 而 mode: auto」这种自相矛盾的响应 —— 降级这条路上
+        `status` 本来就有现成的答案，用 `tripped` 判一眼重取即可。
+        """
+        st = self.mode.status()
+        p = self.mode.probe()
+        if p.get("tripped"):
+            st = self.mode.status()
+            st["just_tripped"] = True
+        st["probe"] = p
+        return {"ok": True, "mode": st}
+
+    def mode_switch(self, mode, actor="operator", reason=""):
+        try:
+            st = self.mode.switch(mode, actor=actor, reason=reason)
+        except ValueError as e:
+            raise GatewayError(str(e), code=422,
+                               extra={"modes": list(_mode.MODES),
+                                      "hint": "mode auto|manual|off"})
+        st["probe"] = self.mode.probe(note_only=True)
+        return {"ok": True, "mode": st}
+
+    def mode_probe(self, actor="operator"):
+        """主动体检一次。**auto 下跌到阈值会当场降级**（这里没有 note_only）。
+
+        `off` 下**不拨上游**，如实回 `kind=off`：`off` 的语义是「现在别动」，
+        探活也是动；而 cron 往往在没切模式时就配好了，`off` 若拦不住它，
+        「停摆」就只停了一半（另一半在 `tick_async`，见 `_mode.may_tick`）。
+        这里不假装探过 —— `ok: false` + `detail` 说清是「模式关着没探」，
+        而不是「执行臂坏了」：两件事的修法完全不同。
+        """
+        if self.mode.get() == "off":
+            st = self.mode.status()
+            st["probe"] = {"ok": False, "kind": "off", "mode": "off",
+                           "detail": "模式为 off（派单停摆，探活也停；切回 manual/auto 才会探）",
+                           "tripped": False, "streak": st.get("fail_streak", 0)}
+            return {"ok": False, "mode": st}
+        p = self.mode.probe()
+        st = self.mode.status()
+        st["probe"] = p
+        if p.get("tripped"):
+            st["just_tripped"] = True
+        return {"ok": True, "mode": st}
+
+    def mode_reset(self, actor="operator"):
+        """清失败计数（不清模式）——「恢复」要人点头，这正是那个点头的动作之一。
+        切回 auto 也可以（`switch("auto")` 会顺手清零）。
+
+        另外**消一次「降级警报」**：如果当前是机器降下来的（`set_by=auto-trip`），
+        把它改成 `auto-trip-acked`。不清的话，人确认过之后页面还红着喊
+        「这是自动降级下来的」，提示就变成噪音，下次真降级就没人看了。
+        **模式本身不动**：只降不升，恢复仍要显式切 `auto`。
+        """
+        acked = False
+        with self.mode._lock:  # noqa: SLF001 —— 与 switch/probe 共用同一把锁
+            by = (self.store.meta_get(_mode.K_SET_BY, "") or "")
+            if by == "auto-trip":
+                self.store.meta_set(_mode.K_SET_BY, _mode.ACKED)
+                self.store.meta_set(_mode.K_REASON, _mode._stamped(
+                    "降级已由 " + str(actor) + " 确认（模式不变，恢复仍要显式切 auto）"))
+                acked = True
+        self.store.meta_set(_mode.K_STREAK, "0")
+        self.store.audit(actor, "mode.reset", "", {"streak": 0, "acked": acked})
+        st = self.mode.status()
+        st["probe"] = self.mode.probe(note_only=True)
+        return {"ok": True, "mode": st}
 
     def security_posture(self):
         """安全态势：让「现在到底安不安全」可被机器判，而不是靠读文档。
@@ -440,6 +595,10 @@ class Gateway:
                 "note": ("未设密钥时链用公开常量算：能抓到无意/不会重算的改动，"
                          "抓不到「改完把每行哈希重算一遍」的人。生产环境应当设置。"),
             },
+            # 模式开关的态势：**「开着」和「该开却没开」不能长得一样**。
+            # `standing` 回答 Issue #37 那句「他不能用的时候也能正常用」：
+            # manual/off 自持，auto 才依赖执行臂。
+            "mode": _mode_posture(self.mode, self.store),
             "signing": {
                 "required": _auth.signing_required(),
                 "scheme": _auth.SCHEME,

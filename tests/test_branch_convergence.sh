@@ -138,19 +138,44 @@ printf '%s\n' "$out" | grep -q "common.txt" \
   && bad "3.3 主干较新的同名文件被误报成缺口（假阳性）" || ok "3.3 主干较新 → 不误报（假阳性会让人不再看信号灯）"
 
 echo "== 第 4 组：本仓现状（Issue #29 的真问题） =="
-DEF_SHA="$(git rev-parse "$REMOTE/$TRUNK")"
-BEHIND="$(trend_str "$DEF_SHA" "$TRUNK_SHA")"
-[ "$BEHIND" = "0" ] \
-  && ok "4.1 默认分支 $REMOTE/$TRUNK 没有落后主干" \
-  || bad "4.1 默认分支 $REMOTE/$TRUNK 落后主干 $BEHIND 个提交 —— 打开仓库看到的就是旧代码（Issue #29 的病根）"
+# 「主干」不许用 `$REMOTE/$TRUNK` 自己当基准：那两个 ref 是同一个东西，
+# `rev-list A..A` 恒为 0 —— 4.1 于是永远绿，无论主干落后多少（评测点出来的）。
+# 默认主干 = `$REMOTE/<仓库默认分支>`（refs/remotes/<remote>/HEAD 指向的那条），
+# 第二条参数可以显式指定另一条「真·主线」。
+# `$REMOTE/HEAD` 是符号 ref，`rev-parse` 拿到的是它指向的 sha；
+# 但 `git clone` 时它可能压根没建（本仓就是这样），所以退回 `git ls-remote --symref`。
+# 名字与 sha 一起从 `ls-remote --symref` 取：本地 ref 名不一定建了 `$REMOTE/HEAD`，
+# 光 `rev-parse` 拿不到名字，后面 4.2 就判不了「$TRUNK 是不是默认分支」。
+DEF_NAME="$(git ls-remote --symref "$REMOTE" HEAD 2>/dev/null | sed -n 's/^ref: refs\/heads\/\([^[:space:]]*\)[[:space:]]*HEAD$/\1/p')"
+DEF_BRANCH_SHA="$(git rev-parse --verify --quiet "$REMOTE/${DEF_NAME:-$TRUNK}" || true)"
+TH=""   # 比较基准：默认分支自己，等于「只回答 4.2（落点）」；给了第二个参数就是「真·主线」
+if [ -n "${2:-}" ]; then TH="$(git rev-parse --verify --quiet "$REMOTE/$2" || true)"; fi
+[ -n "$TRUNK_SHA" ] || { bad "4.x 拿不到 $REMOTE/$TRUNK"; }
+BEHIND="$(trend_str "$DEF_BRANCH_SHA" "${TH:-$DEF_BRANCH_SHA}")"
+if [ -z "$TH" ]; then
+  # 没给基准时，4.1 只验「默认分支头能读到」——不假装回答了「落后几个提交」
+  [ -n "$DEF_BRANCH_SHA" ] \
+    && echo "  ⏭  4.1 只验得了「默认分支头可读」（$REMOTE/${DEF_NAME:-?} = ${DEF_BRANCH_SHA:0:7}）；「落后几个提交」要显式给第二条主线（第二参数）" \
+    || bad "4.1 拿不到 $REMOTE/HEAD —— 无法确认默认分支是哪个，结论不可信"
+else
+  [ "$BEHIND" = "0" ] \
+    && ok "4.1 默认分支 $REMOTE/$TRUNK 没有落后 $2（$BEHIND 个提交）" \
+    || bad "4.1 默认分支 $REMOTE/$TRUNK 落后 $2 共 $BEHIND 个提交 —— 打开仓库看到的就是旧代码（Issue #29 的病根）"
+fi
 
 # 4.2 「落后多少个提交」这条路会**穿过被合进来的分支**（本仓的分支一路往后跑），
 #     所以它过得了 4.1 还是能「看着像没干活」。要回答「代码走到哪」，看提交身份：
 #     默认分支头 == 主干头 → 合并真的落到了默认分支。
 #     这条对**任何检出**都成立（比的是远端两个 ref，不碰工作区），所以不需要分支开关。
-same_head "$REMOTE/$TRUNK" "$TRUNK_SHA" \
-  && ok "4.2 默认分支 $REMOTE/$TRUNK 头 == 主干头（合并落点就在默认分支上）" \
-  || bad "4.2 默认分支头 ${DEF_SHA:0:7} ≠ 主干头 ${TRUNK_SHA:0:7} —— 合并落在了别的分支上，没落到默认分支（Issue #29 的真病根）"
+# 4.2 说的是「合并落点」：$TRUNK 是仓库**默认分支**时，这条才有意义；
+# 拿非默认分支当 $TRUNK 跑，「头相等」就成了同一个 ref 跟自己比 —— 又是恒绿。
+if [ -n "$DEF_BRANCH_SHA" ] && [ "$(git rev-parse "$REMOTE/$TRUNK")" = "$DEF_BRANCH_SHA" ]; then
+  same_head "$REMOTE/$TRUNK" "$TRUNK_SHA" \
+    && ok "4.2 默认分支 $REMOTE/$TRUNK 头 == 主干头（合并落点就在默认分支上）" \
+    || bad "4.2 默认分支头 ${DEF_SHA:0:7} ≠ 主干头 ${TRUNK_SHA:0:7} —— 合并落在了别的分支上，没落到默认分支（Issue #29 的真病根）"
+else
+  echo "  ⏭  4.2 SKIP：$REMOTE/$TRUNK 不是仓库默认分支（默认是 $REMOTE/${DEF_NAME:-?}），拿它验「落点」等于自己跟自己比"
+fi
 
 # 4.2b 判据要有鉴别力：把 4.1/4.2 用到的两个判据作用在**已知答案的夹具**上。
 #      不这么做的话，本仓恰好同步时「恒绿」和「真判」写出同一行绿 ——
@@ -318,7 +343,7 @@ for line in sys.stdin.read().splitlines():
     s = line.strip()
     m = re.match(r"^- number:\s*\"?([0-9]+)\"?$", s)
     if m:
-        cur = {"number": m.group(1), "state": "", "refs": []}
+        cur = {"number": m.group(1), "state": "", "refs": [], "base_sha": ""}
         pulls.append(cur)
         continue
     if cur is None:
@@ -329,7 +354,28 @@ for line in sys.stdin.read().splitlines():
     m = re.match(r"^ref:\s*refs/heads/(.+)$", s)
     if m:
         cur["refs"].append(m.group(1))
-bad, nohead = [], 0
+    m = re.match(r"^sha:\s*([0-9a-f]{40,64})$", s)
+    if m and len(cur["refs"]) == 1 and not cur["base_sha"]:
+        cur["base_sha"] = m.group(1)      # base 段在 head 段之前，第一个 sha 就是 base
+def patch_of(pr, head):
+    """PR 自己改了哪些文件（PR 头 vs 它的 base）。
+
+    把两种「头不在主干」分开，它们处置相反：
+
+      真丢件      PR 碰过的文件在主干里找不到   → 活丢了，要么合、要么删分支
+      已被取代     文件主干全都有                → 合过了，PR 头只是被后续提交
+                  顶掉的老快照。报成丢件是假红灯，而假红灯的代价是「以后没人
+                  看红灯」，正是本文件 §0 那条。
+    """
+    base = pr.get("base_sha") or ""
+    if not base or not head:
+        return None
+    # base 只用来定位「这个 PR 改了哪些文件」，不要求它本身在主干历史里：
+    # 本仓有几条 PR 的合并基点早于主干起点（`e67e8f7`），要求它就等于永远不可用。
+    return set(git("diff", "--name-only", base, head).splitlines())
+
+trunk_files = set(git("ls-tree", "-r", "--name-only", trunk_sha).splitlines())
+bad, subst, nohead = [], [], 0
 for p in pulls:
     if p["state"] != "closed" or len(p["refs"]) < 2:
         continue
@@ -338,12 +384,25 @@ for p in pulls:
     if not hsha:
         nohead += 1               # 拿不到 PR 自己的 head —— 没核对，不算缺口也不假装查过
         continue
-    if hsha not in alls:
-        bad.append("PR #%s head %s@%s" % (p["number"], head, hsha[:7]))
+    if hsha in alls:
+        continue
+    files = patch_of(p, hsha)
+    missing = sorted(f for f in (files or ()) if f not in trunk_files)
+    # 只看「文件在不在」这一种硬事实：内容对不上也可能是主干后来的正常演进，
+    # 判不出方向就别报 —— 宁可漏一档，也不制造看不懂的红灯。
+    if files and not missing:
+        subst.append("PR #%s head %s@%s" % (p["number"], head, hsha[:7]))
+    else:
+        bad.append("PR #%s head %s@%s%s" % (
+            p["number"], head, hsha[:7],
+            ("（缺 %d 个文件，如 %s）" % (len(missing), missing[0])) if missing else ""))
 for b in bad:
     print("      \u2717 %s \u663e\u793a merged\uff0c\u4f46\u5206\u652f\u5934\u4e0d\u5728\u4e3b\u5e72\u5386\u53f2\u91cc" % b, file=sys.stderr)
 if nohead:
     print("      \u23ad %d \u4e2a\u5df2\u5173 PR \u62ff\u4e0d\u5230\u5b83\u81ea\u5df1\u7684 head\uff08refs/pull/<n>/head \u62c9\u4e0d\u5230\uff09\uff0c\u672a\u6838\u5bf9" % nohead, file=sys.stderr)
+if subst:
+    print("      \u21aa %d 个 PR 的头已不在主干历史里，但它碰过的文件主干全都有 —— 已被后续提交取代，不算丢件：%s"
+          % (len(subst), "、".join(subst)), file=sys.stderr)
 print("%d %d" % (len(bad), nohead))
 ')"
   N_BAD_N="$(printf '%s' "${N_BAD:-}" | cut -d' ' -f1)"; N_NOHEAD="$(printf '%s' "${N_BAD:-}" | cut -d' ' -f2)"

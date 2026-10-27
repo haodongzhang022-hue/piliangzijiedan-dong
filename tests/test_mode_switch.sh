@@ -1,0 +1,839 @@
+#!/usr/bin/env bash
+# ============================================================
+# 模式开关信号灯（Issue #37）
+# ------------------------------------------------------------
+# 验的是「开不开这个模式」这件事本身，和它的降级回路。
+# 七组：
+#   1 默认安全侧        默认是 manual 且自持；上游挂了也只有 auto 会掉
+#   2 开关              三模式可切；不认识的模式硬拒（不猜）
+#   3 降级              **连续** N 次失败才降；单次失败不掉
+#   4 不攒旧账          manual 下失败不记失败账（否则一开 auto 就掉）
+#   5 只降不升          探针恢复后仍停在 manual，恢复要人点头
+#   6 自持              执行臂缺席时 manual 仍完整可用（这是 #37 的核心诉求）
+#   7 权限与留痕        切模式要 operator；切换与降级都进审计
+#   8 常驻也转          探针不能只在「有人来看」时跑（tick 节流驱动降级回路）
+#   9 口径一致          off 真的停摆（含存量投递）；reset 之后不再假装「刚降下来」；探针分得清本机
+#  10 挂上去了吗        第 8 组验的是 `tick()` 这个方法；这组验**请求路径真的调了它**，
+#                       且调用点在 signature 之后、authorize 之前（顺序也是行为）
+# 探针是**注入的**（假探针），所以「降级」可被验证，不用等真故障。
+# 无需网络、无需上游 local-agent。
+# ============================================================
+set -u
+cd "$(dirname "$0")/.."
+ROOT="$PWD"
+PY="${PY:-python3}"
+pass=0; fail=0
+
+ok()  { echo "  ✅ $1"; pass=$((pass+1)); }
+bad() { echo "  ❌ $1"; fail=$((fail+1)); }
+
+TMPDB="$(mktemp -u /tmp/gw_mode.XXXXXX.sqlite3)"
+export GATEWAY_DB="$TMPDB"
+cleanup() { rm -f "$TMPDB"*; }
+trap cleanup EXIT
+
+echo "== 第 1 组：默认安全侧 =="
+
+$PY - <<'EOF'
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime, MODES, DEFAULT_MODE, SELF_CONTAINED
+st = Store()
+m = ModeRuntime(st)
+s = m.status()
+print("MODE", s["mode"])
+print("STANDING", s["standing"])
+print("MODES", ",".join(s["modes"]))
+print("SELF", ",".join(s["self_contained"]))
+print("DEFAULT", s["default"])
+EOF
+
+out=$(GATEWAY_DB="$TMPDB" $PY -c "
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime, DEFAULT_MODE
+print(ModeRuntime(Store()).get()); print(DEFAULT_MODE)
+")
+echo "$out" | grep -qx "manual" && ok "1.1 默认模式是 manual（安全侧，不默认自动派单）" \
+  || bad "1.1 默认模式不是 manual：$out"
+
+grep -q 'DEFAULT_MODE = "manual"' admin/gateway/mode.py \
+  && ok "1.2 默认值写在代码里（可被 grep 到，不是运行期算出来的）" \
+  || bad "1.2 找不到默认值常量"
+
+# 执行臂缺席时：manual/off 自持，auto 不自持
+GATEWAY_EXEC_ARM="" $PY - <<'EOF' | grep -qx "OK" && echo "SELF_OK" > /dev/null
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime
+st = Store()
+m = ModeRuntime(st)
+m.switch("manual", actor="t")
+s1 = m.status()["standing"]
+m.switch("off", actor="t")
+s2 = m.status()["standing"]
+m.switch("auto", actor="t")
+s3 = m.status()["standing"]
+print("OK" if (s1 and s2 and not s3) else f"BAD {s1} {s2} {s3}")
+EOF
+if GATEWAY_EXEC_ARM="" $PY -c "
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime
+m = ModeRuntime(Store()); m.switch('manual', actor='t'); a=m.status()['standing']
+m.switch('off', actor='t'); b=m.status()['standing']
+m.switch('auto', actor='t'); c=m.status()['standing']
+print('OK' if (a and b and not c) else 'BAD %s %s %s' % (a,b,c))
+" | grep -qx "OK"; then
+  ok "1.3 执行臂缺席：manual/off 自持，auto 不自持（这正是 Issue #37 的分工）"
+else
+  bad "1.3 自持判定错了（manual/off 应自持，auto 不应）"
+fi
+
+echo "== 第 2 组：开关 =="
+
+$PY -c "
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime
+m = ModeRuntime(Store())
+for x in ('auto','manual','off','manual'):
+    print(m.switch(x, actor='t')['mode'])
+" > /tmp/mode.switch.out 2>&1
+if [ "$(cat /tmp/mode.switch.out)" = "$(printf 'auto\nmanual\noff\nmanual')" ]; then
+  ok "2.1 三模式来回切都落到位"
+else
+  bad "2.1 切换没落到位：$(cat /tmp/mode.switch.out)"
+fi
+
+$PY -c "
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime
+m = ModeRuntime(Store())
+try:
+    m.switch('turbo', actor='t')
+    print('NORAISE')
+except ValueError as e:
+    print('RAISE', 'turbo' in str(e))
+" | grep -q "RAISE True" \
+  && ok "2.2 不认识的模式硬拒（ValueError，带可选项），不静默兜底" \
+  || bad "2.2 不认识的模式没被拒"
+
+# 库里的值被手改成垃圾 → 回默认，不沿用
+$PY -c "
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime, K_MODE
+st = Store(); m = ModeRuntime(st)
+st.meta_set(K_MODE, 'garbage')
+print(m.get())
+" | grep -qx "manual" \
+  && ok "2.3 库里被手改成垃圾值 → 回默认 manual（不沿用垃圾）" \
+  || bad "2.3 垃圾值被沿用了"
+
+echo "== 第 3 组：降级（连续失败才降） =="
+
+cat > /tmp/mode_probe.append.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+state = {"ok": False}
+gw = Gateway(Store(), probe=lambda: (state["ok"], "通" if state["ok"] else "断了"))
+gw.mode_switch("auto", actor="t")
+r1 = gw.mode.probe(); print("A", r1["mode"], r1["tripped"], r1["streak"])
+r2 = gw.mode.probe(); print("B", r2["mode"], r2["tripped"], r2["streak"])
+state["ok"] = True
+r3 = gw.mode.probe()
+# 断言读**落库的真实值**，不读探针返回值：返回值里的 streak 是分支里写死的 0，
+# 拿它验「清零」= 自己验自己（变异 M3 就这么漏过去的）。
+print("C", r3["mode"], r3["tripped"], gw.mode.status()["fail_streak"])
+EOF
+export GATEWAY_MODE_TRIP_AFTER=3
+out=$($PY /tmp/mode_probe.append.py)
+echo "$out" | grep -q "^A auto False 1" \
+  && ok "3.1 失败 1 次：仍是 auto（单次抖动不停机）" \
+  || bad "3.1 第 1 次失败就掉了：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -q "^B auto False 2" \
+  && ok "3.2 失败 2 次（未到阈值 3）：仍是 auto" \
+  || bad "3.2 未到阈值就掉了"
+echo "$out" | grep -q "^C auto False 0" \
+  && ok "3.3 中间成功一次 → 计数清零（连续才算数，累计不算）" \
+  || bad "3.3 成功后计数没清零"
+
+cat > /tmp/mode_probe.trip.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, "断了"))
+gw.mode_switch("auto", actor="t")
+for i in range(3):
+    r = gw.mode.probe()
+st = gw.mode.status()
+print("MODE", st["mode"]); print("TRIPPED", r["tripped"])
+print("DEGRADED", st["degraded"]); print("SETBY", st["set_by"])
+print("REASON", st["reason"])
+EOF
+out=$($PY /tmp/mode_probe.trip.py)
+echo "$out" | grep -qx "MODE manual" && ok "3.4 连续 3 次失败 → 自动降到 manual" \
+  || bad "3.4 到阈值没降级：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -qx "DEGRADED True" && ok "3.5 降级后 degraded=true（掉下来的和人切的要分得开）" \
+  || bad "3.5 degraded 没标出来"
+echo "$out" | grep -qx "SETBY auto-trip" && ok "3.6 切换者记为 auto-trip（不是 operator，追得回原因）" \
+  || bad "3.6 set_by 没记成 auto-trip"
+echo "$out" | grep -q "REASON .*执行臂连续 3 次不可用（阈值 3）" && ok "3.7 降级理由可读（说清几次、阈值多少；前缀是时间锚点）" \
+  || bad "3.7 降级理由不可读：$(echo "$out"|grep REASON)"
+
+echo "== 第 4 组：不攒旧账 =="
+
+cat > /tmp/mode_probe.side.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, "断了"))
+# manual 下反复体检（失败），不该攒计数
+for _ in range(5):
+    gw.mode.probe()
+print("STREAK", gw.mode.status()["fail_streak"])
+gw.mode_switch("auto", actor="t")
+r = gw.mode.probe()
+print("AFTER", r["mode"], r["tripped"], r["streak"])
+EOF
+export GATEWAY_MODE_TRIP_AFTER=3
+out=$($PY /tmp/mode_probe.side.py)
+echo "$out" | grep -qx "STREAK 0" \
+  && ok "4.1 manual 下体检失败 5 次，失败计数仍为 0（不攒欠账）" \
+  || bad "4.1 manual 下攒了欠账：$(echo "$out"|grep STREAK)"
+echo "$out" | grep -q "^AFTER auto False 1" \
+  && ok "4.2 切到 auto 后第一次失败只算 1（不会一开就掉）" \
+  || bad "4.2 切到 auto 立刻掉了：$(echo "$out"|grep AFTER)"
+
+echo "== 第 5 组：只降不升 =="
+
+cat > /tmp/mode_probe.heal.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+state = {"ok": False}
+gw = Gateway(Store(), probe=lambda: (state["ok"], "x"))
+gw.mode_switch("auto", actor="t")
+for _ in range(3):
+    gw.mode.probe()          # 掉下来
+state["ok"] = True           # 执行臂修好了
+for _ in range(5):
+    gw.mode.probe()          # 连着好 5 次
+print("STILL", gw.mode.get())
+gw.mode_switch("auto", actor="t")
+print("RESTORED", gw.mode.get())
+EOF
+export GATEWAY_MODE_TRIP_AFTER=3
+out=$($PY /tmp/mode_probe.heal.py)
+echo "$out" | grep -qx "STILL manual" \
+  && ok "5.1 探针恢复后**仍停在 manual**（不自己升回 auto）" \
+  || bad "5.1 自己升回 auto 了（人没点头）：$(echo "$out"|grep STILL)"
+echo "$out" | grep -qx "RESTORED auto" \
+  && ok "5.2 人点头（切 auto）后能恢复" \
+  || bad "5.2 人点头也恢复不了"
+
+echo "== 第 6 组：自持（Issue #37 的核心诉求） =="
+
+# 执行臂完全不通的情况下，manual 模式的网关业务照常（注册/触发/查）
+GATEWAY_EXEC_ARM="http://127.0.0.1:1/never" $PY -c "
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store())
+gw.mode_switch('manual', actor='t')
+r = gw.register({'name':'arch','project':'piliangzijiedan-dong','endpoint':'http://ok.example/h'})
+print('REG', r['ok'])
+t = gw.trigger('task.created', {'x':1})
+print('TRIG', t['ok'])
+p = gw.mode.probe()        # 执行臂不通
+print('PROBE', p['ok'], gw.mode.get())
+" > /tmp/mode.self.out 2>&1
+grep -qx "REG True" /tmp/mode.self.out && grep -qx "TRIG True" /tmp/mode.self.out \
+  && ok "6.1 执行臂不通时，manual 下注册/触发照常（本仓自持，不连坐）" \
+  || bad "6.1 执行臂不通把业务带崩了：$(cat /tmp/mode.self.out|tr '\n' ' ')"
+grep -q "^PROBE False manual" /tmp/mode.self.out \
+  && ok "6.2 执行臂不通只报事实，不改模式（manual 下不降级——已经在安全侧了）" \
+  || bad "6.2 manual 被误降/误改：$(grep PROBE /tmp/mode.self.out)"
+
+# 探针自己抛错不能把网关带崩
+cat > /tmp/mode_probe.boom.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+def boom():
+    raise RuntimeError("探针炸了")
+gw = Gateway(Store(), probe=boom)
+r = gw.mode_probe()          # 业务方法（返回 mode 状态），不是 runtime 的裸探针
+print("OK", r["ok"], "detail_has", "探针自身抛错" in r["mode"]["last_probe"]["detail"],
+      "probe_ok", r["mode"]["probe"]["ok"])
+EOF
+out=$($PY /tmp/mode_probe.boom.py)
+echo "$out" | grep -q "^OK True detail_has True probe_ok False$" \
+  && ok "6.3 探针自己抛错 → 当成一次失败，但接口不崩、原因如实记" \
+  || bad "6.3 探针抛错带崩了接口：$out"
+
+echo "== 第 7 组：权限与留痕 =="
+
+$PY - <<'EOF' > /tmp/mode.auth.out 2>&1
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.api import build_router
+r, gw = build_router()
+for x in r.describe():
+    if "/mode" in x["path"]:
+        print(x["method"], x["path"], x["level"])
+EOF
+n=$(grep -c "operator" /tmp/mode.auth.out)
+[ "$n" -ge 4 ] && ok "7.1 /mode 四个接口全要 operator（能停机器的手，门槛要在治理面）" \
+  || bad "7.1 /mode 有接口没盖 operator：$(cat /tmp/mode.auth.out|tr '\n' ' ')"
+grep -q "GET /api/v1/mode operator" /tmp/mode.auth.out \
+  && ok "7.2 读模式也要 operator（「自动派单开没开」属于治理态势）" \
+  || bad "7.2 读模式没盖 operator"
+
+cat > /tmp/mode.audit.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, "断了"))
+gw.mode_switch("auto", actor="op1")
+for _ in range(3):
+    gw.mode.probe()
+rows = gw.audit_tail(50)["audit"]
+acts = [r["action"] for r in rows]
+print("SWITCH", "mode.switch" in acts)
+print("TRIP", "mode.trip" in acts)
+sw = [r for r in rows if r["action"] == "mode.switch"][0]
+print("ACTOR", sw["actor"])
+tr = [r for r in rows if r["action"] == "mode.trip"][0]
+print("TRIPACTOR", tr["actor"])
+EOF
+export GATEWAY_MODE_TRIP_AFTER=3
+out=$($PY /tmp/mode.audit.py)
+echo "$out" | grep -qx "SWITCH True" && echo "$out" | grep -qx "TRIP True" \
+  && ok "7.3 切换与自动降级都进审计（降级不是悄悄发生的）" \
+  || bad "7.3 审计缺记录：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -qx "ACTOR op1" && echo "$out" | grep -qx "TRIPACTOR auto-trip" \
+  && ok "7.4 审计里分得清「人切的」和「机器降的」（actor 不同）" \
+  || bad "7.4 审计 actor 分不清"
+
+# 阈值不许设成 0（0 = 关掉保护，而「关掉保护」与「没触发」长得一样）
+# 必须把 env 摘掉：`trip_after` 是 env 优先，留着 3 的话测的是 env 不是库
+env -u GATEWAY_MODE_TRIP_AFTER $PY -c "
+from admin.gateway.store import Store
+from admin.gateway import mode
+st = Store()
+st.meta_set(mode.K_TRIP, '0')
+print(mode.trip_after(st))
+" | grep -qx "3" \
+  && ok "7.5 阈值设成 0 → 回默认 3（不允许悄悄关掉保护）" \
+  || bad "7.5 阈值 0 被接受了"
+
+echo "== 第 8 组：常驻也转（降级回路不能只在有人看时才转） =="
+
+# 8.1/8.2：tick 会跑探针，且**按间隔节流**
+export GATEWAY_MODE_TRIP_AFTER=3
+export GATEWAY_MODE_TICK_SEC=60
+cat > /tmp/mode_tick.py <<'EOF'
+import os, sys, time
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, "断了"))
+gw.mode_switch("auto", actor="t")
+r1 = gw.mode.tick()          # 第一次：间隔到了，真跑
+r2 = gw.mode.tick()          # 立刻再来：被节流
+print("TICK1", r1 is not None and r1["streak"])
+print("TICK2", r2 is None)
+# 8.2b 节流必须**两条路都拦**：`tick()`（进程内）和 `tick_async()`（请求路径）。
+#       请求路径上先问一句 `needs_tick()` 再派线程，那一句如果恒真，探针就变成
+#       按请求数拨上游 —— 另换一个库，免得读到上一条刚写下的节流位。
+os.environ["GATEWAY_DB"] = os.environ["GATEWAY_DB"] + ".async"
+gw2 = Gateway(Store(), probe=lambda: (False, "断了"))
+gw2.mode_switch("auto", actor="t")
+gw2.mode.tick()                       # 先同步探一次，把节流位踏实落下
+print("ASYNC1", gw2.mode.tick_async())  # 请求路径：间隔没到 → 不该派
+from admin.gateway import mode as M2
+gw2.store.meta_set(M2.K_TICKED, "0")    # 把节流位归零 = 间隔到了
+print("ASYNC3", gw2.mode.tick_async())  # 该派（否则这一层根本没驱动探针）
+# 节流把时间拨到「上一轮之前」也不该绕过（只认落后，不认倒退）
+st = gw.mode.status()
+print("STREAK", st["fail_streak"])
+EOF
+out=$(GATEWAY_DB="${TMPDB}.tick" GATEWAY_MODE_TRIP_AFTER=3 GATEWAY_MODE_TICK_SEC=60 $PY /tmp/mode_tick.py)
+echo "$out" | grep -qx "TICK1 1" \
+  && ok "8.1 tick() 会真的跑探针（不是空转）" \
+  || bad "8.1 tick 空转：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -qx "TICK2 True" \
+  && ok "8.2 tick() 按间隔节流（请求路径上不能每次请求都拨上游）" \
+  || bad "8.2 没节流：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -qx "ASYNC1 False" && echo "$out" | grep -qx "ASYNC3 True" \
+  && ok "8.2b 请求路径上也按间隔节流：间隔没到不派，到了才派（不是按请求数拨上游）" \
+  || bad "8.2b 请求路径上没节流，按请求数拨上游：$(echo "$out"|tr '\n' ' ')"
+
+# 8.3：tick 的**落库效应** = 没人来看也会降级。这是「半夜挂了挂到早上」那一坑。
+# 注意：从 8 组起，每个用例显式带自己的 GATEWAY_DB。原因是踩过 ——
+# 这组里有一条把模式切到 manual 之后，后面的用例若共用默认库 `.gateway/`，
+# 就会「一上来就已在 manual」，把 8.3 验的东西换成另一件事（假绿灯/假红灯各一次）。
+cat > /tmp/mode_tick_trip.py <<'EOF'
+import sys, time
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+gw = Gateway(Store(), probe=lambda: (False, "断了"))
+gw.mode_switch("auto", actor="t")
+tripped_at = None
+for i in range(3):
+    r = gw.mode.tick()
+    if r and r.get("tripped"):
+        tripped_at = i + 1
+    gw.store.meta_set(M.K_TICKED, "0")   # 把节流闸门放开 = 模拟「下一个间隔到了」
+# 这里**只调 get()**（不跑探针、不看页面）：模式必须已经掉下来了
+print("MODE", gw.mode.get())
+print("TRIPPED_AT", tripped_at)
+EOF
+out=$(GATEWAY_DB="${TMPDB}.tript" GATEWAY_MODE_TRIP_AFTER=3 GATEWAY_MODE_TICK_SEC=60 $PY /tmp/mode_tick_trip.py)
+echo "$out" | grep -qx "MODE manual" && echo "$out" | grep -qx "TRIPPED_AT 3" \
+  && ok "8.3 只靠 tick（没人打开页面）也能自动降级 —— 常驻形态下回路会自己转" \
+  || bad "8.3 tick 没驱动降级：$(echo "$out"|tr '\n' ' ')"
+
+# 8.4：tick 间隔设 0 = 关掉自动探针，但**不影响手动体检与入口驱动**
+env GATEWAY_DB="${TMPDB}.tick0" GATEWAY_MODE_TICK_SEC=0 GATEWAY_MODE_TRIP_AFTER=5 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode_switch('auto', actor='t')
+print('TICK', gw.mode.tick() is None)
+print('PROBE', gw.mode.probe()['streak'])
+" > /tmp/mode.tick0.out 2>&1
+grep -qx "TICK True" /tmp/mode.tick0.out && grep -qx "PROBE 1" /tmp/mode.tick0.out \
+  && ok "8.4 间隔 0 = 不在请求路径上自动探；手动入口照常（关掉自动 ≠ 关掉保护）" \
+  || bad "8.4 间隔 0 的处理不对：$(cat /tmp/mode.tick0.out|tr '\n' ' ')"
+
+# 8.5：tick 抛错不能带崩请求路径
+cat > /tmp/mode_tick_boom.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+gw = Gateway(Store(), probe=lambda: (False, "断了"))
+# ① 探针炸：probe 自己兜（记成一次失败），tick 照常返回
+print("PROBE_BOOM", gw.mode.tick() is not None)
+gw.store.meta_set(M.K_TICKED, "0")
+# ② probe 整段炸（存储层坏）：tick 的外层兜底必须吞掉，不能抛给 HTTP 请求
+gw.mode.probe = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("存储层炸了"))
+try:
+    print("TICK_SURVIVED", gw.mode.tick() is None)
+except Exception as e:
+    print("RAISED", type(e).__name__)
+EOF
+out=$(GATEWAY_DB="${TMPDB}.boom" GATEWAY_MODE_TICK_SEC=60 $PY /tmp/mode_tick_boom.py 2>&1 | tail -2)
+echo "$out" | grep -qx "PROBE_BOOM True" && echo "$out" | grep -qx "TICK_SURVIVED True" \
+  && ok "8.5 tick 自身出错 → 吞掉，不往请求路径上抛（探针坏了不能让注册失败）" \
+  || bad "8.5 tick 抛到了调用方：$out"
+
+echo "== 第 9 组：口径一致（文档说的和机器做的是同一件事） =="
+
+# 9.1：off 真的停摆（文档写「连人工闸门也停」，那就得真停）
+GATEWAY_DB="${TMPDB}.off" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, 'x'))
+r = gw.register({'name':'a1','project':'p','endpoint':'http://ok.example/h'})
+print('STATE', r['agent']['state'])       # 规则先判，别假设它一注册就 active
+gw.activate(r['agent']['agent_id'], actor='t')
+# 没有订阅就没有扇出对象 —— 「off 没停」和「本来就没收到人」会长得一样。
+# 这条订阅必须显式建，否则 9.1 验的是空集合，永远 0。
+gw.subscribe(r['agent']['agent_id'], '*', actor='t')
+gw.mode_switch('manual', actor='t')
+n_manual = gw.trigger('task.created', {'x':1})['dispatched']
+gw.mode_switch('off', actor='t')
+r = gw.trigger('task.created', {'x':1})
+acts = [a['action'] for a in gw.audit_tail(50)['audit']]
+print('MANUAL', n_manual)
+print('OFF', r['dispatched'], r.get('blocked'))
+print('AUDIT', 'event.trigger.blocked' in acts)
+" > /tmp/mode.off.out 2>&1
+grep -q "^MANUAL 1" /tmp/mode.off.out && grep -qx "OFF 0 True" /tmp/mode.off.out \
+  && ok "9.1 off 下扇出为 0（manual 照常 1）—— 文档与行为同口径" \
+  || bad "9.1 off 没真停：$(cat /tmp/mode.off.out|tr '\n' ' ')"
+grep -qx "AUDIT True" /tmp/mode.off.out \
+  && ok "9.2 停摆也留痕（事件触发了但没人收到，不能是静默的）" \
+  || bad "9.2 停摆没留痕：$(cat /tmp/mode.off.out|tr '\n' ' ')"
+
+# 9.3：reset 之后不再假装「这是刚自动降下来的」
+cat > /tmp/mode.ack.py <<'EOF'
+import sys
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, "断了"))
+gw.mode_switch("auto", actor="t")
+for _ in range(3):
+    gw.mode.probe()
+print("BEFORE", gw.mode.status()["degraded"], gw.mode.status()["set_by"])
+r = gw.mode_reset(actor="op1")["mode"]
+print("AFTER", r["degraded"], r["set_by"])
+print("MODE", r["mode"])          # 只降不升：模式本身不动
+EOF
+out=$(GATEWAY_DB="${TMPDB}.ack" GATEWAY_MODE_TRIP_AFTER=3 $PY /tmp/mode.ack.py)
+echo "$out" | grep -qx "BEFORE True auto-trip" \
+  && ok "9.3 降级后 degraded=true、set_by=auto-trip（先确认前提成立）" \
+  || bad "9.3 降级标记没起来：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -qx "AFTER False auto-trip-acked" \
+  && ok "9.4 人确认过（reset）→ 不再红着喊「刚降下来」（提示变噪音就没人看了）" \
+  || bad "9.4 reset 后还在假装刚降级：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -qx "MODE manual" \
+  && ok "9.5 确认 ≠ 恢复：模式仍停在 manual（只降不升，恢复要显式切 auto）" \
+  || bad "9.5 reset 把模式也改了：$(echo "$out"|tr '\n' ' ')"
+
+# 9.6：降级理由带时间锚点（不写时间的理由，翻审计还得对时区）
+GATEWAY_DB="${TMPDB}.stamp" GATEWAY_MODE_TRIP_AFTER=3 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode_switch('auto', actor='t')
+for _ in range(3): gw.mode.probe()
+st = gw.mode.status()
+import re
+print('STAMPED', bool(re.match(r'^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ', st['reason'])))
+print('AT', bool(st['reason_at']))
+" > /tmp/mode.stamp.out 2>&1
+grep -qx "STAMPED True" /tmp/mode.stamp.out && grep -qx "AT True" /tmp/mode.stamp.out \
+  && ok "9.6 降级理由带时间锚点（人排障不用再对时区）" \
+  || bad "9.6 理由没有时间锚点：$(cat /tmp/mode.stamp.out|tr '\n' ' ')"
+
+# 9.7：探针分得清「本机端口通」和「上游可达」
+$PY -c "
+import sys, socket, threading; sys.path.insert(0,'.')
+s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)
+port = s.getsockname()[1]
+threading.Thread(target=lambda: s.accept(), daemon=True).start()
+import os; os.environ['GATEWAY_EXEC_ARM'] = 'http://127.0.0.1:%d' % port
+from admin.gateway.store import Store
+from admin.gateway.mode import ModeRuntime
+ok, detail, kind = ModeRuntime(Store())._normalize(ModeRuntime(Store())._default_probe())
+print('OK', ok); print('KIND', kind)
+print('HONEST', '不证明上游在跑' in detail)
+" > /tmp/mode.local.out 2>&1
+grep -qx "OK True" /tmp/mode.local.out && grep -qx "KIND local" /tmp/mode.local.out && grep -qx "HONEST True" /tmp/mode.local.out \
+  && ok "9.7 执行臂地址指向本机 → kind=local 且明说「不证明上游在跑」（不谎报健康）" \
+  || bad "9.7 本机地址被当成上游健康：$(cat /tmp/mode.local.out|tr '\n' ' ')"
+
+echo "== 第 10 组：挂上去了吗（tick 必须真的被请求路径调用，且在正确的层） =="
+
+# 这一组的来历：上一轮 8.1–8.5 全是直接 `gw.mode.tick()`，一条都没走 router。
+# 结果「把整个 mode_tick 中间件删掉」这套信号灯照样全绿 ——
+# 验的是方法，不是「中间件真的调了它」。断言正确 ≠ 断言在断言。
+#
+# 做法：塞一个假探针，看**经过 dispatch() 之后**库里的探针痕迹变没变。
+# 每条用独立 GATEWAY_DB，避免「上一条改了模式、下一条在另一个模式上跑」。
+
+cat > /tmp/mode_route.py <<'EOF'
+import os, sys, time, threading
+sys.path.insert(0, '.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway.api import build_router
+from admin.gateway import mode as M
+
+# 用**真实的**内置开发默认令牌：写一个假的（如 optest）会被 authenticate 认成匿名，
+# 于是「带令牌那条」和「不带令牌那条」验的其实是同一件事（这一条自己也栽过一次）。
+from admin.gateway.auth import DEFAULT_OPERATOR_TOKEN
+OP = {"X-Operator-Token": DEFAULT_OPERATOR_TOKEN}
+
+def await_tick(gw, timeout=5.0):
+    """等旁路线程把 ticked_at 落库。
+
+    `mode_tick` 走的是 `tick_async()` —— 探针不能占着请求线程（单进程
+    `http.server` 下，执行臂一卡每个请求都白等一个 300ms 超时）。所以「请求
+    回来了」不再等于「账记完了」，断言要等这一笔，不能立刻读。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if float(gw.store.meta_get("mode.ticked_at", "0") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            return False
+        time.sleep(0.02)
+    return False
+
+
+def fresh(tag):
+    os.environ["GATEWAY_DB"] = f"/tmp/gw_mode.{tag}.sqlite3"
+    gw = Gateway(Store(), probe=lambda: (True, "通"))
+    r, gw = build_router(gw)
+    # 上一轮每条用例共用同一份「节流闸门」时踩过假绿灯：这里每条显式清干净，
+    # 否则「10.1 刚探过」会把 10.2/10.3 的 tick 节流掉，看起来像「没驱动」。
+    gw.store.meta_set(M.K_TICKED, "0")
+    return r, gw
+
+# 10.4 匿名（未认证）请求不许驱动探针。**放在最前面跑**：它原来是最后一条，
+#      前面的用例已经把节流位写上过，「匿名不驱动」是在一个刚被写过的库上判的 ——
+#      只能靠 fresh() 清位才勉强成立。改到最前面，判定不再依赖别人留下的干净。
+r, gw = fresh("route_anon")
+r3 = r.dispatch("GET", "/api/v1/meta", {}, None, {})
+print("ANON", r3.status)
+# tick 在旁路线程里跑：断言「没被驱动」必须**等一小会儿**再说，否则验的是
+# 「线程还没跑到」，谁都不会红（这一条已经因此假绿过一次）。
+time.sleep(0.5)
+print("TICKED_ON_ANON", float(gw.store.meta_get(M.K_TICKED, "0") or 0) > 0)
+
+# 10.13 请求不等探针：探针故意慢（0.3s，等于最坏情况下的建连超时），
+#       请求必须在它之前返回 —— 否则执行臂一卡，整条请求路径跟着卡。
+r, gw = fresh("route_async")
+slow = threading.Event()
+def slow_probe():
+    slow.wait(5)          # 卡住，等断言结束再放行
+    return (True, "通")
+gw.mode._probe = slow_probe
+gw.store.meta_set(M.K_TICKED, "0")
+# 请求在**另一个线程**里发：旁路探针一旦是守护线程，解释器退出时会 join 它，
+# 于是「主线程卡了 5 秒」是解释器等的，不是请求等的 —— 不分开就测不出是谁在等。
+# 打的是**不读模式状态**的 `/agents`：`/health` 会经 `security_posture` 读
+# `status()`，而 status 要拿 `_lock` —— 旁路探针正握着它。那条路径本来就该等
+# （快照不能读一半），拿它验「请求不等探针」验的是别的东西。
+res = {}
+def _send():
+    t = time.time()
+    res["resp"] = r.dispatch("GET", "/api/v1/agents", {}, None, dict(OP))
+    res["elapsed"] = time.time() - t
+th = threading.Thread(target=_send)
+th.start()
+th.join(3)
+print("ASYNC_STATUS", (res.get("resp").status if res.get("resp") else 0))
+print("ASYNC_ELAPSED_OK", res.get("elapsed", 99) < 1.0)
+print("ASYNC_SLOW_PROBE_PENDING", not slow.is_set())
+slow.set()
+th.join()
+
+# 10.1 通过路由打一次 GET /mode（合法令牌）→ tick 真的转 => 库里有 ticked_at
+r, gw = fresh("route_ok")
+gw.store.meta_set(M.K_TICKED, "0")
+r0 = r.dispatch("GET", "/api/v1/mode", {}, None, dict(OP))
+print("STATUS", r0.status)
+print("TICKED", await_tick(gw))
+# 10.13 探针不能占着请求线程：执行臂卡住时，请求该按自己的节奏返回。
+#       判据是「请求已返回，但账还没记完」——反过来读就是「tick 是异步的」。
+print("TICKED_IMMEDIATELY", float(gw.store.meta_get(M.K_TICKED, "0") or 0) > 0)
+
+# 10.2 认出了身份、但**权限不够**（agent 去打 operator 路由 → authorize 401）→ tick 仍然要转。
+#      这正是上一轮的漏：tick 挂在 authorize 里面，401 提前 return，永远轮不到它。
+#      刻意用「agent 身份打 operator 路由」，不用「拿错钥匙」：
+#      `authenticate` 对错误的令牌是**退回匿名**的（安全侧如此），那类请求本来就不该
+#      驱动探针（见 10.4）。「有身份、身份不够」才是被 authorize 拦掉的那一类。
+r, gw = fresh("route_401")
+reg = gw.register({"name": "ag1", "project": "p",
+                   "endpoint": "http://ok.example/h"})
+AG = {"X-Agent-Id": reg["agent"]["agent_id"],
+      "X-Agent-Secret": reg["agent"]["secret"]}
+gw.store.meta_set(M.K_TICKED, "0")
+r1 = r.dispatch("GET", "/api/v1/mode", {}, None, dict(AG))
+print("DENY", r1.status)
+print("TICKED_ON_DENY", await_tick(gw))
+
+# 10.4 匿名（未认证）请求不许驱动探针：tick 必须排在 signature 之后。
+#      「谁都能让网关去拨上游」是个不需要钥匙就能打的口子。
+# 10.5 顺序的外显：中间件注册序 = 执行序（洋葱模型，先注册在外层）
+names = [f.__name__ for f in r._mw]
+print("ORDER", ",".join(names))
+print("TICK_BEFORE_AUTHZ", names.index("mode_tick") < names.index("authorize"))
+print("TICK_AFTER_SIG", names.index("mode_tick") > names.index("signature"))
+
+# 10.6 探针坏了，请求不能跟着坏
+r, gw = fresh("route_boom")
+gw.mode.probe = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("炸了"))
+gw.store.meta_set(M.K_TICKED, "0")
+r4 = r.dispatch("GET", "/api/v1/health", {}, None, dict(OP))
+print("SURVIVED", r4.status)
+
+# 10.3 验「tick 在 nxt 之前」：让**业务层自己抛错**（提前 return 的一条真路径）。
+# 走 404 是测不出来的 —— router 在进中间件链**之前**就先查路由表，
+# 没匹配上直接 return，一层中间件都不跑。这条边界写进 docs §3.5，不假装能测。
+r, gw = fresh("route_500")
+def boom(req):
+    raise RuntimeError("业务层炸了")
+r.get("/api/v1/_boom", boom, auth=False, level="anonymous", desc="测试用")
+r5 = r.dispatch("GET", "/api/v1/_boom", {}, None, dict(OP))
+print("HANDLER_ERR", r5.status)
+print("TICKED_ON_ERR", await_tick(gw))
+
+EOF
+out=$(GATEWAY_MODE_TICK_SEC=60 env -u GATEWAY_MODE_TRIP_AFTER $PY /tmp/mode_route.py 2>&1)
+echo "$out" | grep -qx "ANON 200" && echo "$out" | grep -qx "TICKED_ON_ANON False" \
+  && ok "10.4 匿名请求不驱动探针（排在 signature 之后，不给「无钥匙拨上游」开口子）" \
+  || bad "10.4 匿名流量能驱动探针：$(echo "$out"|grep -E 'ANON|TICKED_ON_ANON'|tr '\n' ' ')"
+echo "$out" | grep -qx "ASYNC_STATUS 200" && echo "$out" | grep -qx "ASYNC_ELAPSED_OK True" \
+  && ok "10.13 探针在旁路线程里跑：执行臂卡住时请求照常返回（不让降级回路拖慢请求）" \
+  || bad "10.13 tick 还占着请求线程：$(echo "$out"|grep -E 'ASYNC_'|tr '\n' ' ')"
+echo "$out" | grep -qx "TICKED True" \
+  && ok "10.1 走真实路由打一次 /mode，tick 真的转了（不是只验方法本身）" \
+  || bad "10.1 中间件没驱动 tick：$(echo "$out"|tr '\n' ' ')"
+echo "$out" | grep -qx "DENY 401" && echo "$out" | grep -qx "TICKED_ON_DENY True" \
+  && ok "10.2 被 401 挡掉的请求也驱动探针（网关只收发垃圾流量时回路照样转）" \
+  || bad "10.2 tick 挂在 authorize 里面（401 就轮不到它）：$(echo "$out"|grep -E 'DENY|TICKED_ON_DENY'|tr '\n' ' ')"
+echo "$out" | grep -qx "HANDLER_ERR 500" && echo "$out" | grep -qx "TICKED_ON_ERR True" \
+  && ok "10.3 业务层抛错（提前 return 的一条路）也驱动了探针（tick 在 nxt 之前）" \
+  || bad "10.3 提前 return 的路径走不到 tick：$(echo "$out"|grep -E 'HANDLER_ERR|TICKED_ON_ERR'|tr '\n' ' ')"
+echo "$out" | grep -qx "TICK_BEFORE_AUTHZ True" && echo "$out" | grep -qx "TICK_AFTER_SIG True" \
+  && ok "10.5 执行序卡在 signature 之后 / authorize 之前（顺序也是行为，不是注释）" \
+  || bad "10.5 中间件顺序错了：$(echo "$out"|grep ORDER|tr '\n' ' ')"
+echo "$out" | grep -qx "SURVIVED 200" \
+  && ok "10.6 tick 内部炸了不影响请求结果（探针坏了不能让一次注册/触发失败）" \
+  || bad "10.6 tick 炸到了请求上：$(echo "$out"|grep SURVIVED|tr '\n' ' ')"
+
+# 10.7 off 拦存量投递：不再只是「不新增扇出」
+GATEWAY_DB="${TMPDB}.offpull" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, 'x'))
+gw.mode_switch('manual', actor='t')
+r = gw.register({'name':'a2','project':'p','endpoint':'http://ok.example/h'})
+aid = r['agent']['agent_id']
+gw.activate(aid, actor='t')
+gw.subscribe(aid, '*', actor='t')
+gw.trigger('task.created', {'x':1})
+print('MANUAL_PULL', gw.pull(aid)['count'])
+gw.trigger('task.created', {'x':2})
+gw.mode_switch('off', actor='t')
+p = gw.pull(aid)
+print('OFF_PULL', p['count'], p.get('blocked'))
+m = gw.messages(aid, status='delivered', limit=5)['messages'][0]
+print('OFF_ACK', gw.ack(aid, m['msg_id'])['ok'])
+acts = [a['action'] for a in gw.audit_tail(50)['audit']]
+print('PULL_BLOCKED_AUDIT', 'message.pull.blocked' in acts)
+" > /tmp/mode.offpull.out 2>&1
+grep -qx "MANUAL_PULL 1" /tmp/mode.offpull.out && grep -qx "OFF_PULL 0 True" /tmp/mode.offpull.out \
+  && ok "10.7 off 下存量消息也拉不走（manual 照常 1 条）—— 「先别动」是真别动" \
+  || bad "10.7 off 只拦了扇出、存量照旧流走：$(cat /tmp/mode.offpull.out|tr '\n' ' ')"
+grep -qx "OFF_ACK True" /tmp/mode.offpull.out \
+  && ok "10.8 off 下已投出去的消息仍能确认（停摆要停新的活，不是把账搅浑）" \
+  || bad "10.8 ack 被误拦：$(cat /tmp/mode.offpull.out|tr '\n' ' ')"
+grep -qx "PULL_BLOCKED_AUDIT True" /tmp/mode.offpull.out \
+  && ok "10.9 拉取被挡也留痕（「想干活但被关着」和「没活可干」长得一样）" \
+  || bad "10.9 拦截没留痕"
+
+# 10.10 CLI 能改库里的阈值（§4 说 env > 库 > 默认，得给出改库的那条命令）
+GATEWAY_DB="${TMPDB}.tripcli" env -u GATEWAY_MODE_TRIP_AFTER $PY -m admin.gateway \
+  --mode-trip-after 5 2>/dev/null | grep -q '"trip_after": 5' \
+  && ok "10.10 CLI 能改库里的阈值（--mode-trip-after，与 --mode-tick-sec 对称）" \
+  || bad "10.10 没有改库内阈值的命令"
+GATEWAY_DB="${TMPDB}.tripcli0" env -u GATEWAY_MODE_TRIP_AFTER $PY -m admin.gateway \
+  --mode-trip-after 0 2>/dev/null | grep -q '"trip_after": 3' \
+  && ok "10.11 库里阈值写 0 时报告生效值 3（写进去的和生效的不许长得一样）" \
+  || bad "10.11 CLI 报告了没生效的值"
+
+# 10.12 看模式这条路**也**记账：`mode_status` 若改成 note_only，页面就永远「没有问题」。
+#       第 3 组全是直接调 `probe()`，一条都没走它 —— 所以这条得单独拎出来。
+GATEWAY_DB="${TMPDB}.statusnote" GATEWAY_MODE_TRIP_AFTER=3 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode_switch('auto', actor='t')
+for _ in range(3):
+    gw.mode_status()          # 走「打开看板」这条路，而不是裸探针
+print('MODE', gw.mode.get())
+print('DEGRADED', gw.mode.status()['degraded'])
+" > /tmp/mode.statusnote.out 2>&1
+grep -qx "MODE manual" /tmp/mode.statusnote.out && grep -qx "DEGRADED True" /tmp/mode.statusnote.out \
+  && ok "10.12 打开看板（GET /mode）也记账：连看三次就真的降级了（不是只报事实不落账）" \
+  || bad "10.12 mode_status 不记账，看页面永远「没有问题」：$(cat /tmp/mode.statusnote.out|tr '\n' ' ')"
+
+# 10.14 存储里那个计数被写脏了，也不能把「该降的级」变成「探针坏了」。
+#       脏值让 probe 整体抛错的最坏后果是**永远不降级**，而那是这套机制唯一的目的。
+GATEWAY_DB="${TMPDB}.dirtystreak" GATEWAY_MODE_TRIP_AFTER=2 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode_switch('auto', actor='t')
+gw.store.meta_set('mode.fail_streak', 'not-a-number')
+r1 = gw.mode.probe(); r2 = gw.mode.probe()
+print('TRIPPED', r2['tripped'])
+print('MODE', gw.mode.get())
+print('STATUS_OK', gw.mode.status()['mode'])
+" > /tmp/mode.dirtystreak.out 2>&1
+grep -qx "TRIPPED True" /tmp/mode.dirtystreak.out \
+  && ok "10.14 库里的连续失败计数是脏值时按 0 计，不是让探针抛错（否则永远降不了级）" \
+  || bad "10.14 脏计数让降级回路失效：$(cat /tmp/mode.dirtystreak.out|tr '\n' ' ')"
+
+# 10.15 看板两个按钮必须真接上。信号灯只验了「页面渲染出这两个 action」，
+#       动作白名单里有、`act()` 里没有 → 点了返回「未实现」，这就是死按钮。
+GATEWAY_DB="${TMPDB}.consoleact" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.console import act
+print('PROBE', act('mode.probe').get('ok'))
+print('RESET', act('mode.reset').get('ok'))
+" > /tmp/mode.consoleact.out 2>&1
+grep -qx "PROBE True" /tmp/mode.consoleact.out && grep -qx "RESET True" /tmp/mode.consoleact.out \
+  && ok "10.15 管理台「体检一次 / 清失败计数」真能执行（白名单里有，act() 里也得有）" \
+  || bad "10.15 管理台两个按钮是死的：$(cat /tmp/mode.consoleact.out|tr '\n' ' ')"
+
+# 10.16 探针当场降级时，响应里的 mode 与 degraded 不许自相矛盾。
+#       `probe()` 返回的 mode 是它**探之前**的旧值，拿它盖快照就会出
+#       「degraded: true 而 mode: auto」—— 看板上没法读的一种状态。
+GATEWAY_DB="${TMPDB}.tripshape" GATEWAY_MODE_TRIP_AFTER=1 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode_switch('auto', actor='t')
+m = gw.mode_status()['mode']
+print('MODE', m['mode'])
+print('DEGRADED', m['degraded'])
+print('JUST_TRIPPED', m.get('just_tripped'))
+" > /tmp/mode.tripshape.out 2>&1
+grep -qx "MODE manual" /tmp/mode.tripshape.out && grep -qx "DEGRADED True" /tmp/mode.tripshape.out \
+  && ok "10.16 当场降级时响应自洽（mode=manual 且 degraded=true，不是旧 mode 盖新降级）" \
+  || bad "10.16 降级瞬间的响应自相矛盾：$(cat /tmp/mode.tripshape.out|tr '\n' ' ')"
+
+echo ""
+# 10.17 / 10.18 `off` 连探活都停：文档 §2 说 off 是「派单整体停摆（连人工闸门也停）」，
+#        那机器就不该还在后台拨上游。这是「文档与机器同口径」的第二个缺口
+#        （第一个是 10.7 拦存量投递）——上一轮补了扇出和 pull，漏了探针。
+#        两条都走**真实入口**，不手工调 tick：否则验的是方法，不是接线。
+GATEWAY_DB="${TMPDB}.offprobe" GATEWAY_MODE_TICK_SEC=60 $PY -c "
+import sys, time; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+
+# ① 常驻形态（--serve）：请求路径派不派探针
+gw.mode_switch('auto', actor='t')
+gw.store.meta_set(M.K_TICKED, '0')
+print('AUTO_DISPATCHED', gw.mode.tick_async())
+gw.mode_switch('off', actor='t')
+gw.store.meta_set(M.K_TICKED, '0')
+print('OFF_DISPATCHED', gw.mode.tick_async())
+time.sleep(0.3)
+print('OFF_TICKED_AT', float(gw.store.meta_get(M.K_TICKED, '0') or 0) > 0)
+
+# ② 无人值守形态（cron 打 /mode/probe）：探针要如实说「没拨」
+gw.store.meta_set(M.K_TICKED, '0')
+r = gw.mode_probe()
+print('OFF_PROBE_KIND', (r.get('mode') or {}).get('probe', {}).get('kind'))
+" > /tmp/mode.offprobe.out 2>&1
+# auto 那一发必须 True —— 否则「off 不派」可能只是因为这条路本来就没通（恒假），
+# 那就是一条永远绿的断言。
+grep -qx "AUTO_DISPATCHED True" /tmp/mode.offprobe.out \
+  && grep -qx "OFF_DISPATCHED False" /tmp/mode.offprobe.out \
+  && grep -qx "OFF_TICKED_AT False" /tmp/mode.offprobe.out \
+  && ok "10.17 off 下请求路径不派出探针（停摆就不该还在后台拨上游；auto 下同一通路是通的）" \
+  || bad "10.17 off 下还在拨上游：$(cat /tmp/mode.offprobe.out|tr '\n' ' ')"
+grep -qx "OFF_PROBE_KIND off" /tmp/mode.offprobe.out \
+  && ok "10.18 off 下 cron 打 /mode/probe 也不拨上游，且如实自报 kind=off（不是假装探过）" \
+  || bad "10.18 off 下 /mode/probe 仍拨了上游 / 或不说自己为什么没探：$(cat /tmp/mode.offprobe.out|tr '\n' ' ')"
+
+echo "=========================================="
+echo "结果：${pass} 通过 / ${fail} 失败"
+echo "=========================================="
+[ "$fail" -eq 0 ] && exit 0 || exit 1

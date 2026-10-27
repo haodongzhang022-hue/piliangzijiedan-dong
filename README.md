@@ -18,7 +18,11 @@
    [docs/AGENT-CONTRACT.md](docs/AGENT-CONTRACT.md)（含全部正则与切分规则）。
 5. **鉴权与密钥**：`admin/gateway/auth.py` —— 两平面（operator / agent）、
    自限、限流、只存哈希、轮换与吊销。见 [docs/SECURITY.md](docs/SECURITY.md)。
-6. **三道闸门之后还有两道**：请求签名/防重放（`signing.py`）、
+6. **模式开关 + 降级回路**：`admin/gateway/mode.py` —— 自动派单这套东西
+   **能不能开**由本仓管，上游执行臂只是可插拔依赖。开/关/自动降级/人工接管
+   都在这里；上游挂了照常能用（`manual` 是完整闭环，不是残废状态）。
+   见 [docs/MODE-SWITCH.md](docs/MODE-SWITCH.md)。
+7. **三道闸门之后还有两道**：请求签名/防重放（`signing.py`）、
    回调地址 SSRF 前置闸门（`safety.py`）、审计哈希链（`store.audit_verify()`）。
 
 ## Agent 网关（解耦方向）
@@ -35,7 +39,18 @@ python3 -m admin.gateway --security              # 安全态势（凭据/令牌/
 python3 -m admin.gateway --audit-verify          # 校验审计哈希链（改过行会指到断在哪）
 python3 -m admin.gateway --maintenance           # 清理过期 nonce
 python3 -m admin.gateway --rotate agt_xxx        # 轮换凭据（旧密钥当场失效）
+python3 -m admin.gateway --mode                  # 看模式（auto/manual/off）+ 能否自持
+python3 -m admin.gateway --mode manual           # 人工接管（执行臂挂了也照常干活）
+python3 -m admin.gateway --mode auto             # 开自动派单（连续失败会自动降回 manual）
 ```
+
+**模式开关**（Issue #37）：`auto` 依赖外部执行臂，`manual` / `off` **谁都不依赖**。
+默认 `manual`——自动是需要人按一下才开的能力。降级只降不升：恢复要人点头。
+`off` 是真停摆（`trigger` 扇出为 0、存量消息也拉不走，两者都留痕；`ack` 照收），
+`manual` 不拦（人工接管照常干活）。降级回路不等你看页面：每个请求按间隔
+（`GATEWAY_MODE_TICK_SEC`，默认 60s）顺手体检一次 —— 被 401 挡掉的请求也算，
+但**匿名请求不算**（不给「无钥匙就能让网关去拨上游」留口子）。
+详见 [docs/MODE-SWITCH.md](docs/MODE-SWITCH.md)。
 
 对接方照 [docs/AGENT-ONBOARDING.md](docs/AGENT-ONBOARDING.md) 做四步：
 **注册 → （激活）→ 订阅/收消息 → 退役**（注册要 operator 令牌）。示例客户端：

@@ -76,6 +76,10 @@ ACTIONS = {
     "dispatch.drain":   "放行上游 Action 队列里的 auto 意图",
     "open.webui":       "给出上游实时面板地址（本台不重复实现）",
     "refresh":          "清缓存并重采运行态",
+    # Issue #37：模式开关的两个动作。**放在本仓这一侧**（不走上游）——
+    # 上游挂了这两个还得能用，否则「降级之后没法恢复」。
+    "mode.probe":       "体检一次执行臂（auto 下跌到阈值会当场降级）",
+    "mode.reset":       "清失败计数（不清模式；恢复 auto 用 mode.switch）",
 }
 
 #: 动作的补充说明（形态给对接方看：哪些参数有意义、落到哪个上游入口）。
@@ -90,6 +94,11 @@ ACTION_META = {
                    "note": "上游面板由 dispatcher.webui 提供，本台只报地址"},
     "refresh": {"needs_source": False, "params": [],
                 "note": "本台无缓存，refresh 只是语义上的重采"},
+    # `needs_source: False` 是关键：这两个动作**不许**依赖上游可用。
+    "mode.probe": {"needs_source": False, "params": [],
+                   "note": "探针只看执行臂通不通；manual/off 下也照报"},
+    "mode.reset": {"needs_source": False, "params": [],
+                   "note": "清连续失败计数；恢复自动派单还要切 mode=auto"},
 }
 
 
@@ -111,8 +120,24 @@ def collect(src=None):
         ctx.update({"dispatch": missing, "collab": missing, "roles": missing,
                     "capabilities": missing, "pipelines": missing,
                     "entries": missing})
+    # 模式开关**与上游无关**：上游挂了这一项照样要采到（Issue #37 的核心）。
+    ctx["mode"] = _read_mode()
     ctx["capabilities_matrix"] = _capability_matrix(src)
     return ctx
+
+
+def _read_mode():
+    """读本仓自持的模式状态。读不到如实报，不编一个「auto 正常运行中」。"""
+    try:
+        from admin.gateway.store import Store
+        from admin.gateway.mode import ModeRuntime
+        st = Store()
+        try:
+            return {"ok": True, "mode": ModeRuntime(st).status(), "db": st.path}
+        finally:
+            st.close()
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "note": f"{type(e).__name__}: {e}"}
 
 
 def _capability_matrix(src):
@@ -304,6 +329,21 @@ def act(action=None, payload=None, src=None, line=None):
         return {"ok": True, "note": "上游实时面板由 dispatcher.webui 提供",
                 "url": f"http://localhost:{port}/",
                 "hint": "python -m local-agent.dispatcher.cli web --port 8080"}
+    if action in ("mode.probe", "mode.reset"):
+        # **本仓自持**：不碰上游、不需要 `src.present`。上游挂了这两个动作更要能用
+        # —— 降级之后没法恢复，那降级就是死路。
+        try:
+            from admin.gateway.handlers import Gateway
+            gw = Gateway()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {e}",
+                    "hint": "网关模块不可用时这两个动作只能走 CLI"}
+        try:
+            if action == "mode.probe":
+                return gw.mode_probe(actor="console")
+            return gw.mode_reset(actor="console")
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     if action in ("dispatch.scan", "dispatch.drain"):
         if not src.present:
             return {"ok": False, "error": "无 local-agent 源，动作无法执行"}

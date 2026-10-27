@@ -8,6 +8,7 @@ import json
 import os
 import sys
 
+from . import mode as _mode
 from .api import build_router
 from .handlers import Gateway, GatewayError
 from .store import Store
@@ -45,6 +46,18 @@ def main(argv=None):
                     help="清理过期 nonce（窗口外的 nonce 本来就过不了校验）")
     ap.add_argument("--nonce-keep-sec", type=int, default=None,
                     help="配合 --maintenance：保留多少秒内的 nonce（默认 2×窗口）")
+    # ---- 模式开关（Issue #37）----
+    ap.add_argument("--mode", nargs="?", const="__show__", default=None,
+                    metavar="auto|manual|off",
+                    help="看 / 切模式（不带值=看；reset = 清失败计数）")
+    ap.add_argument("--mode-probe", action="store_true",
+                    help="体检一次执行臂（auto 下跌到阈值会当场降级）")
+    ap.add_argument("--mode-tick-sec", type=float, default=None, metavar="SEC",
+                    help="请求路径上自动探针的间隔（0=关；默认取 "
+                         "GATEWAY_MODE_TICK_SEC，最后 60）")
+    ap.add_argument("--mode-trip-after", type=int, default=None, metavar="N",
+                    help="连续失败多少次自动降级（默认 3；0/负数会被当 3 —— "
+                         "关掉保护和保护没触发不许长得一样）")
     ap.add_argument("--sign-request", action="store_true",
                     help="给 CLI 的写动作带一条 requests 签名头（配合 --signing-key）")
     # ---- 第二道：请求签名（Issue #34 之后那轮） ----
@@ -133,6 +146,33 @@ def main(argv=None):
             _out({"ok": True, "audit_chain": gw.store.audit_verify()})
         elif args.maintenance:
             _out(gw.maintenance(nonce_keep_sec=args.nonce_keep_sec))
+        elif args.mode is not None:
+            if args.mode in ("__show__", ""):
+                _out(gw.mode_status())
+            elif args.mode == "reset":
+                _out(gw.mode_reset(actor="cli"))
+            else:
+                _out(gw.mode_switch(args.mode, actor="cli", reason=args.reason))
+        elif args.mode_probe:
+            _out(gw.mode_probe(actor="cli"))
+        elif args.mode_tick_sec is not None:
+            gw.store.meta_set(_mode.K_TICK, str(args.mode_tick_sec))
+            gw.store.audit("cli", "mode.tick_after", "",
+                           {"sec": args.mode_tick_sec})
+            _out({"ok": True, "tick_after": _mode.tick_interval(gw.store)})
+        elif args.mode_trip_after is not None:
+            # 落了什么就报什么：写进去 0 而实际生效 3 的时候，报告里必须显示 3，
+            # 否则运维会以为「阈值调好了」。（`trip_after` 会把 0 纠正回 3。）
+            gw.store.meta_set(_mode.K_TRIP, str(args.mode_trip_after))
+            eff = _mode.trip_after(gw.store)
+            gw.store.audit("cli", "mode.trip_after", "",
+                           {"raw": args.mode_trip_after, "effective": eff})
+            _out({"ok": True, "trip_after": eff,
+                  "requested": args.mode_trip_after,
+                  "corrected": eff != args.mode_trip_after,
+                  "note": ("0 / 负数等于关掉保护，会被纠正成 3"
+                           if eff != args.mode_trip_after else
+                           "env GATEWAY_MODE_TRIP_AFTER 存在时优先于库里的值")})
         elif args.security:
             _out({"ok": True, "security": gw.security_posture()})
         elif args.rotate:

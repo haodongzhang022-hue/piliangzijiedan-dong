@@ -2,10 +2,11 @@
 # ============================================================
 # 一键自检（拉到本地第一件事就跑这个）
 # ------------------------------------------------------------
-# 本仓有三块可测的东西，各有一套信号灯：
+# 本仓有这些可测的东西，各有一套信号灯：
 #   admin console   管理台（含 wire 契约、指令正则）
 #   agent gateway   接入网关（注册/准入/触发/消息/鉴权）
 #   agent signing   请求签名与防重放（HMAC + nonce + 时钟窗）
+#   mode switch     模式开关与降级回路（Issue #37；附变异验证）
 #   branch conv     分支收束（默认分支落点 / 独有内容 / PR 合并真相；需要远端）
 #   repro scripts   上游差距 D 复现脚本（需要上游 local-agent）
 #
@@ -73,6 +74,8 @@ run_suite "管理台信号灯（admin console）" bash tests/test_admin_console.
 run_suite "信息契约信号灯（wire v1 + 指令正则）" bash tests/test_agent_contract.sh
 run_suite "Agent 网关信号灯（gateway）" bash tests/test_agent_gateway.sh
 run_suite "请求签名信号灯（signing + 防重放）" bash tests/test_agent_signing.sh
+run_suite "模式开关信号灯（自动派单开关 + 降级回路）" bash tests/test_mode_switch.sh
+run_suite "模式开关变异验证（断言在不在断言）" bash tests/.mode_mutations.sh
 run_suite "分支收束信号灯（默认分支落点 + 分支独有内容 + PR 合并真相）" bash tests/test_branch_convergence.sh
 
 # ---------- 3. 上游复现脚本（有上游才跑） ----------

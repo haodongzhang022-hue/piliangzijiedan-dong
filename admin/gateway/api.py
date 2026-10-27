@@ -7,11 +7,23 @@
 
 ## 中间件链（顺序即执行序）
 
+洋葱模型：**先注册的在外层**（`router.dispatch` 里 `call(0)` 先跑第 0 个，
+`nxt()` 才进下一层）。所以下面这个顺序 = 真实执行序：
+
     1. request_id    给每个请求打 id（日志/审计可追）
     2. authenticate  认「你是谁」（operator / master / agent / 匿名）
     3. signature     认「这条请求是不是你刚发的」（HMAC 签名 + 时间窗 + nonce）
-    4. authorize     认「你能开哪扇门」（按路由 level + 限流 + 拒绝留痕）
-    5. error_shape   统一错误 JSON 形状（不让异常裸奔成 HTML）
+    4. mode_tick     驱动降级回路（按间隔节流跑探针；不参与判定；匿名不驱动）
+    5. authorize     认「你能开哪扇门」（按路由 level + 限流 + 拒绝留痕）
+    6. error_shape   统一错误 JSON 形状（不让异常裸奔成 HTML）
+
+`mode_tick` 必须在 `authorize` **之前**（更靠外）：降级回路的驱动权属于「有请求来」
+这件事，不属于「这个请求拿到了钥匙」。放在里面的话，401/429 直接被 `authorize`
+返回、根本不会调 `nxt()` —— 网关整天只收发垃圾流量（对接方钥匙过期、被限流、
+被扫）的时候，探针一次都不跑，执行臂半夜挂了照样挂到早上。
+
+它也不能比 `signature` 更靠外：那里还是「未认证的流量」，让匿名请求驱动
+探针，等于开一个「不需要钥匙就能让网关去拨上游」的口子。所以正好卡在两者之间。
 
 `signature` 放在 `authorize` **之前**，因为它是认证信息的一种：一个签名不对的
 `POST /events` 不该先被判「你有没有 operator 钥匙」——那会把「伪造请求」
@@ -25,6 +37,7 @@ import time
 import uuid
 
 from . import auth as _auth
+from . import mode as _mode
 from . import rules as _rules
 from . import signing as _signing
 from .signing import SCHEME_V1, build_auth  # noqa: F401
@@ -248,6 +261,54 @@ def build_router(gateway=None):
                               "reason": "absent"},
                 "principal": p.to_dict(),
                 "hint": _sig_hint("absent")})
+        return nxt()
+
+    @r.middleware
+    def mode_tick(req, nxt):
+        """降级回路的**驱动源**：按间隔节流地跑一次探针（Issue #37 复查）。
+
+        为什么挂在中间件而不是「定时器」：本仓是纯标准库 + 单进程 http.server，
+        没有调度器可用；加一个线程池去跑探针，一来多一份并发隐患，
+        二来 `--serve` 之外（CLI、测试）就跑不到，会出现「同一条降级逻辑
+        在两种入口下行为不同」——那比不做更糟。挂在请求路径上，
+        `--serve` 是唯一真去派单的形态，也就成了唯一需要它的形态。
+
+        四条纪律：
+
+        - **先转再放行**：`tick()` 在 `nxt()` **之前**调。放在返回之后的话，
+          凡是提前 `return Response(...)` 的路径（404 / 405 / 401 / 429 /
+          业务异常）都走不到 tick —— 连路由都没匹配上的请求也白来了。
+        - **不参与判定**：`tick()` 自己吞掉所有异常，这里再兜一层 ——
+          探针坏了不能让一次注册 / 触发失败。
+        - **不拖请求**：调的是 `tick_async()`，探针在旁路线程里跑。`--serve` 是
+          单进程 `http.server`，同步调的话执行臂一卡（探针最长 300ms）**每个请求
+          都得白等**，而本该「降级后照常能用」的 manual 就被一个探测动作拖住了。
+        - **节流**（`GATEWAY_MODE_TICK_SEC`，默认 60s，0=关）：
+          请求路径上拨上游，得按时间算，不能按请求算。
+        - **不带信息回来**：要看结果走 `/api/v1/mode`，中间件只负责「让回路转」。
+
+        顺序卡在 `signature` **之后**、`authorize` **之前**，两个方向都不是随便放的：
+
+        - 比 `signature` 更外 → 匿名流量就能驱动网关去拨上游（给自己开的口子）。
+        - 比 `authorize` 更内 → 被 401 / 429 挡掉的请求根本进不来，
+          「网关整天只收发垃圾流量」时就再也不体检了（这正是上一轮的坑，只修了一半）。
+
+        **但只靠位置挡不住匿名**：`signature` 的职责是「这条请求有没有被签过」，
+        不是「你是谁」—— 匿名请求在那层一律放行（没开 `GATEWAY_REQUIRE_SIGNING`
+        时更是原样往下走）。所以「不许匿名驱动探针」必须在这里**显式判**：
+        主体是 `none`（没认出任何凭据）就直接放行，不拨上游。
+
+        这也正是 `authorize` 挡不住的那一类：它挡的是「你这个身份不够」，
+        而匿名本身是合法身份（`/meta`、`/health` 就靠它）。
+
+        洋葱模型下「更靠外」= **先注册**，所以这个函数要写在 `authorize` 声明之前。
+        """
+        p = req["ctx"].get("principal")
+        if getattr(p, "cred_kind", "none") != "none":
+            try:
+                gw.mode.tick_async()
+            except Exception:  # noqa: BLE001
+                pass
         return nxt()
 
     @r.middleware
@@ -487,6 +548,25 @@ def build_router(gateway=None):
         keep = _int_q(q, "nonce_keep_sec", _auth.window() * 2)
         return gw.maintenance(nonce_keep_sec=keep, actor=_actor(req))
 
+    # ---------------- 模式开关（Issue #37） ----------------
+    def h_mode(req):
+        return gw.mode_status()
+
+    def h_mode_set(req):
+        body = req["body"] or {}
+        m = body.get("mode") or req["query"].get("mode")
+        if not m:
+            raise GatewayError("缺 mode（auto/manual/off）", code=422,
+                               extra={"modes": list(_mode.MODES)})
+        return gw.mode_switch(m, actor=_actor(req),
+                              reason=body.get("reason", ""))
+
+    def h_mode_probe(req):
+        return gw.mode_probe(actor=_actor(req))
+
+    def h_mode_reset(req):
+        return gw.mode_reset(actor=_actor(req))
+
     # ---------------- 挂路由 ----------------
     # `level` = 要谁的钥匙：
     #   anonymous 谁都能调（**只剩自描述与健康探针**）
@@ -522,6 +602,17 @@ def build_router(gateway=None):
     _gated(f"{API_PREFIX}/maintenance", h_maintenance,
            "运维清理（过期 nonce；窗口外的 nonce 本来就过不了校验）",
            "operator")
+    # 模式开关：**读要 operator**（它暴露「自动派单开没开」，属于治理态势），
+    # 切更要 operator（这是能「让机器停下来」的旋钮，比停一个 agent 影响大）。
+    _gated(f"{API_PREFIX}/mode", h_mode,
+           "当前模式（auto/manual/off）+ 降级状态 + 执行臂探针", "operator",
+           method="get")
+    _gated(f"{API_PREFIX}/mode", h_mode_set, "切模式（auto/manual/off）",
+           "operator")
+    _gated(f"{API_PREFIX}/mode/probe", h_mode_probe,
+           "体检一次执行臂（auto 下跌到阈值会当场降级）", "operator")
+    _gated(f"{API_PREFIX}/mode/reset", h_mode_reset,
+           "清失败计数（不清模式；恢复 auto 用 POST /mode）", "operator")
     _gated(f"{API_PREFIX}/security", h_security,
            "安全态势（凭据存储形态 / 令牌是否默认 / 限流额度）",
            "operator", method="get")
