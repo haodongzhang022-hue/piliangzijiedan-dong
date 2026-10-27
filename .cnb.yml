@@ -62,16 +62,29 @@ main:
           # 不依赖平台检出深度（那层配置因仓库/节点而异，写死会变成假绿）。
           # 红不代表代码坏了：要改的是分支（合 / 删 / 改默认分支），不是代码。
           # 拿不到 PR 列表时第 5 组显式 SKIP，不静默绿。
+          # 两个入口都要**实跑**，但它们的口径不同，红的意义也不同：
+          #   信号灯 = 细口径（在途不算丢件），它绿才是真绿，所以它退码说了算；
+          #   审计   = 粗口径（不看 PR，有独有内容就算残留），它红是常态，
+          #            只把输出打出来给人看，**不拿它的退码去判这一关**。
+          # 前一版把 `bash tests/...sh` 放在 `set -e` 下且没加 `|| true`：
+          # 4.3/5.1 一红脚本就退出，下面「收束审计」那段根本没执行过，
+          # 而日志里看着像跑完了两个入口 —— 这正是「没跑就说没跑」要防的事。
           script: |
-            set -e
+            rc_light=0
             echo "==== 分支收束信号灯 ===="
-            bash tests/test_branch_convergence.sh
+            bash tests/test_branch_convergence.sh || rc_light=$?
             echo ""
-            echo "==== 收束审计（同一口径的另一个入口） ===="
-            bash scripts/audit_branch_convergence.sh || case $? in
-              2) echo "  → 有分支带独有内容（与信号灯同结论）"; exit 1 ;;
-              *) echo "  → 环境问题，结论不可信"; exit 1 ;;
+            echo "==== 收束审计（粗口径：不看 PR，有独有内容就算残留） ===="
+            rc_audit=0
+            bash scripts/audit_branch_convergence.sh || rc_audit=$?
+            case "$rc_audit" in
+              0) echo "  → 审计：主干无缺口" ;;
+              2) echo "  → 审计：有分支带独有内容（含在途；与信号灯同结论的那部分见上）" ;;
+              *) echo "  → 审计：环境问题（退出码 $rc_audit），结论不可信" ;;
             esac
+            echo ""
+            echo "信号灯：$([ "$rc_light" = 0 ] && echo GREEN || echo "RED(rc=$rc_light)") / 审计：rc=$rc_audit"
+            [ "$rc_light" = 0 ] || exit "$rc_light"
 
     - name: agent gateway signal lights
       docker:

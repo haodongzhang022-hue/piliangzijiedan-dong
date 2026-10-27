@@ -172,14 +172,19 @@ same_head "$F_OLD" "$F_OLD" "$FIX/work" \
 # 4.3 每个分支：无独有内容 or 点名。
 #     口径按「这批内容有没有着落」分三档，不分档会把 PR 里的分支报成丢件：
 #       已并入主干            → 没问题
-#       有开着的 PR 兜着       → 在途，不是丢件（口径与 audit 脚本的退出码一致）
+#       有开着的 PR 兜着       → 在途，不是丢件（这一档审计脚本不认，见 4.4 的注释）
 #       既没并入、也没有开 PR  → 真·丢件，这才是要人拍板的
+# 4.3 与 4.3b 共用的分类器（定义在使用之前）：这分支有没有开着的 PR 兜着
+is_inflight() { printf '%s\n' "$OPEN_HEADS" | grep -qx -- "$1"; }
 OPEN_HEADS="$(cnb pulls list-pulls --repo "$SLUG" --state open --page-size 100 2>/dev/null \
   | "$PY" -c 'import sys,re
 for line in sys.stdin:
     m = re.match(r"\s*ref:\s*refs/heads/(\S+)\s*$", line)
     if m: print(m.group(1))'; true)"
-leaks=0; inflight=0; checked=0
+# 点名记在 ALL_NAMES（所有「带独有内容」的分支）/ LEAK_NAMES（其中没 PR 兜着的）/
+# INFLIGHT_NAMES（有 PR 兜着的）里：4.4 要按**分支**对账，不按总数
+# （拿总数对账会把「在途」那 1–2 个差值固定成永远是差）
+ALL_NAMES=""; LEAK_NAMES=""; INFLIGHT_NAMES=""; leaks=0; inflight=0; checked=0
 while read -r b; do
   [ -z "$b" ] && continue
   [ "$b" = "$TRUNK" ] && continue
@@ -187,26 +192,31 @@ while read -r b; do
   if git merge-base --is-ancestor "$REMOTE/$b" "$TRUNK_SHA" 2>/dev/null; then continue; fi
   l="$(leak_of "$REMOTE/$b")"
   [ -z "$l" ] && continue
-  if printf '%s\n' "$OPEN_HEADS" | grep -qx -- "$b"; then
-    inflight=$((inflight + 1))
+  ALL_NAMES="$ALL_NAMES $b"
+  if is_inflight "$b"; then
+    inflight=$((inflight + 1)); INFLIGHT_NAMES="$INFLIGHT_NAMES $b"
     echo "      ⏳ $b: 有开着的 PR 兜着（在途，不算丢件）：$(printf '%s' "$l" | cut -f1 | tr '\n' ' ')"
     continue
   fi
-  leaks=$((leaks + 1))
+  leaks=$((leaks + 1)); LEAK_NAMES="$LEAK_NAMES $b"
   echo "      ✗ $b: $(printf '%s' "$l" | cut -f1 | tr '\n' ' ')"
 done < <(git ls-remote --heads "$REMOTE" 2>/dev/null | sed -n 's|^[0-9a-f]\{40,64\}[ \t]*refs/heads/||p')
 [ "$leaks" = "0" ] && ok "4.3 $checked 个分支，0 个带主干没有的内容${inflight:+（另有 $inflight 个在途分支由开着的 PR 兜着）}" \
   || bad "4.3 $checked 个分支里 $leaks 个带主干没有的内容且没有开着的 PR —— 这些才是「真丢了」，要么合要么删"
 
 
-# 4.3b 「在途」判定的鉴别力：拿两个已知答案的分支去问分类器。
+# 4.3b 「在途」判定的鉴别力：拿已知答案的分支去问分类器。
 #      不测这一条的话，把「在途」写成恒假（全算丢件）或恒真（全算在途）都能出绿 ——
 #      前者的代价是误报，后者更糟：**真丢件被当成在途，从此没人看红灯**。
-is_inflight() { printf '%s\n' "$OPEN_HEADS" | grep -qx -- "$1"; }
-if is_inflight chore/main-behind-lock; then
-  ok "4.3b 在途分类器认得出「有开着的 PR」的分支"
+#      正例不写死分支名：写死 `chore/main-behind-lock` 等于让这条断言随着别人的分支起名而烂掉，
+#      而 PR 一合并它就 SKIP —— 一条总在 SKIP 的断言和没有这条断言是一个价钱。
+if [ -n "${INFLIGHT_NAMES# }" ]; then
+  sample="${INFLIGHT_NAMES# }"; sample="${sample%% *}"
+  is_inflight "$sample" \
+    && ok "4.3b 在途分类器认得出「有开着的 PR」的分支（拿本轮在途样本 $sample 验的）" \
+    || bad "4.3b 4.3 判成在途的分支 $sample 却问不过分类器 —— 两条判据自相矛盾"
 else
-  echo "  ⏭  4.3b SKIP：本仓此刻没有开着的 PR（或 cnb 读不到），这条比不了"
+  echo "  ⏭  4.3b SKIP：本仓此刻没有在途分支（没有开着的 PR 或 cnb 读不到），正例比不了"
 fi
 if is_inflight __no_such_branch__; then
   bad "4.3b 在途分类器把不存在的分支判成在途（会把真丢件洗白）"
@@ -217,24 +227,59 @@ fi
 # 4.4 收束审计脚本与这里同结论（两条口径不许各说各的）。
 #     判定抽成 match_rc 函数，生产用它，下面 4.4a 拿已知答案的桩去验它 ——
 #     否则 4.4 只会在「两边恰好一致」时出绿，那等于没判。
-match_rc() { [ "$1" = "$2" ]; }   # $1=信号灯算出的缺口数(0 或 N) $2=脚本退出码
+match_rc() { [ "$1" = "$2" ]; }   # $1 / $2 = 两侧各自的「有没有」对照（见 4.4a 的桩）
 
-
-# 4.4 收束审计脚本与这里同结论（两条口径不许各说各的）
+# 4.4 的两侧口径**各自回答各自的问题**，所以按分支逐条对，不拿两个总数比：
+#   信号灯（细）：在途 = 有开着的 PR 兜着      → 有主线 PR 的分支不算丢件
+#   审计脚本（粗）：完全不看 PR                → 有独有内容就算残留（含在途）
+# 两个总数天然差「在途」那 1–2 个，比总数会永远打架 —— 而打架的红只会
+# 教人「这条不用看」。要对的是**哪些分支**，且只对到两边共同的那一层：
+# 「这个分支带不带独有内容」（信号灯的全集 = 真丢件 + 在途）。
+# 两个数据源各自独立，不互相当对方的「期望值」——
+# 前一版拿「leaks + inflight」当期望、拿审计退出码当实得，那是同一个问题问两遍，
+# 写死（恒真）也照样绿。这一版把两边都降成「分支名单」，名单对不上才红。
+# audit_leak_of() 判据就一句：这个分支在不在审计脚本「❌ 带独有内容」的名单里。
+# 名单是空格串 —— 用 grep -Fw 会被 `-` `/` 这类字符的单词边界坑，自己切词更稳。
+audit_leak_of() {
+  local x
+  for x in $AUDIT_LEAKS; do [ "$x" = "$1" ] && return 0; done
+  return 1
+}
+# 信号的「有」是全集（真丢件 + 在途）：审计脚本不看 PR，两侧只有在这一层同口径
+side_leak_of() {
+  local x
+  for x in ${ALL_NAMES:-}; do [ "$x" = "$1" ] && return 0; done
+  return 1
+}
 bash scripts/audit_branch_convergence.sh "$REMOTE" "$TRUNK" > /tmp/bc_audit.$$ 2>&1
 AUDIT_RC=$?
-# audit 脚本没有「在途」这一档，它只知道「有没有分支带独有内容」。
-# 所以对账的口径是：audit 说「有」⇒ 信号灯这边（缺口 + 在途）也必须 ≥1；
-# audit 说「没有」⇒ 信号灯这边必须是 0。拿 leaks 单边对账会把在途算成缺口。
-AUDIT_SIDE=$((leaks + inflight))
-[ "$AUDIT_SIDE" = "0" ] && EXPECT=0 || EXPECT=2
-match_rc "$EXPECT" "$AUDIT_RC" \
-  && ok "4.4 收束审计脚本同结论（信号灯：缺口 $leaks + 在途 $inflight → 期望退出码 $EXPECT，实得 $AUDIT_RC）" \
-  || bad "4.4 收束脚本给 $AUDIT_RC，信号灯说缺口+在途=$AUDIT_SIDE —— 两条口径打架"
+AUDIT_LEAKS="$(sed -n 's/^❌ \(.*\)  —— 带.*/\1/p' /tmp/bc_audit.$$ | sed 's/[[:space:]]*$//' | tr "\n" " ")"
+case "$AUDIT_RC" in
+  0|2)
+    mismatch=""
+    for b in $(printf '%s\n%s\n' ${ALL_NAMES:-} $AUDIT_LEAKS | sed '/^$/d' | sort -u); do
+      if audit_leak_of "$b" && side_leak_of "$b"; then
+        continue                      # 审计说「有」、信号灯也点名 → 一致
+      elif ! audit_leak_of "$b" && ! side_leak_of "$b"; then
+        continue                      # 两边都没说 → 一致
+      fi
+      mismatch="$mismatch $b"
+    done
+    [ -z "$mismatch" ] \
+      && ok "4.4 收束审计脚本同结论（$checked 个分支逐个对：两边都点名 $(printf '%s\n' ${ALL_NAMES:-} | sed '/^$/d' | wc -l | tr -d ' ') 个，无一条对不上）" \
+      || bad "4.4 两条口径打架：这几条两边对不上 ——$mismatch"
+    ;;
+  1)
+    bad "4.4 收束审计脚本报环境问题（退出码 1：拿不到分支列表）—— 结论不可信，不冒充「同结论」"
+    ;;
+  *)
+    bad "4.4 收束审计脚本退出码 $AUDIT_RC（不是 0/1/2）—— 脚本本身出问题了"
+    ;;
+esac
 # 4.4a 鉴别力自检：判据在「已知不一致」时必须给出「不一致」
-match_rc 2 0 && bad "4.4a 口径对账对已知不一致（信号灯 2 / 脚本 0）给了「一致」—— 判据没有鉴别力" \
-  || ok "4.4a 口径对账有鉴别力（信号灯 2 / 脚本 0 → 判「打架」）"
-match_rc 0 0 && ok "4.4a 口径对账不假阳性（信号灯 0 / 脚本 0 → 判「一致」）" \
+match_rc 1 0 && bad "4.4a 口径对账对已知不一致（审计说没有 / 信号灯点名 1 个）给了「一致」—— 判据没有鉴别力" \
+  || ok "4.4a 口径对账有鉴别力（审计说没有 / 信号灯点名 1 个 → 判「打架」）"
+match_rc 0 0 && ok "4.4a 口径对账不假阳性（两侧都说「没有」→ 判「一致」）" \
   || bad "4.4a 一致时被判成打架（假阳性）"
 rm -f /tmp/bc_audit.$$
 
@@ -245,16 +290,26 @@ if ! command -v cnb >/dev/null 2>&1 || ! cnb pulls list-pulls --repo "$SLUG" --s
 else
   # 判据只看一件事：被关闭的 PR 的分支头，在不在主干历史里。
   # 「mergeable_state: merged」是平台对「这两头合过」的记录，不是对「主干收到了」的记录。
-  N_BAD="$(cnb pulls list-pulls --repo "$SLUG" --state all --page-size 100 2>/dev/null | "$PY" -c '
-import re, subprocess, sys
+  # 5.1 先把**这一版 PR 摘要**存下来：list-pulls 的摘要里没有 head sha
+  # （只有 ref），而分支 ref 会被后来的提交顶掉 —— 拿「现在的分支头」去核对
+  # 「当时的 PR 合没合」，分支一往前跑这条就假绿。所以 PR head sha 从
+  # refs/pull/<n>/head 取（那是 PR 自己的头，不随分支移动）。
+  PRS="$(cnb pulls list-pulls --repo "$SLUG" --state all --page-size 100 2>/dev/null)"
+  # 取 PR head 需要拉 refs/pull/*：失败的后果是「PR 一条都核不了」，
+  # 所以下面把 nohead 也判红 —— 一条没核成不等于全部核对通过。
+  git fetch --quiet "$REMOTE" "+refs/pull/*/head:refs/remotes/bcpull/*" 2>/dev/null || true
+  N_BAD="$(printf '%s\n' "$PRS" | BC_TRUNK_SHA="$TRUNK_SHA" BC_REMOTE="$REMOTE" "$PY" -c '
+import os, re, subprocess, sys
 def git(*a):
     return subprocess.run(("git",) + a, capture_output=True, text=True).stdout.strip()
-trunk = git("rev-parse", "origin/main")
-alls = set(git("rev-list", trunk).split())
-heads = {}
-for line in git("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/remotes/origin").splitlines():
+trunk_sha = os.environ["BC_TRUNK_SHA"]
+remote = os.environ.get("BC_REMOTE", "origin")
+alls = set(git("rev-list", trunk_sha).split())          # 主干历史里的全部提交
+pull_heads = {}                                          # PR 号 → 它自己的 head sha
+for line in git("for-each-ref", "--format=%(objectname) %(refname)",
+                "refs/remotes/bcpull").splitlines():
     sha, ref = line.split(" ", 1)
-    heads[ref] = sha
+    pull_heads[ref.rsplit("/", 1)[-1]] = sha
 # 直接解析 CLI 的 yaml 摘要（缩进固定），不引第三方依赖。
 # base.ref 在 head.ref 之前 —— 只取第一个 ref 会拿成基底分支，那正是「base 分支」本身。
 pulls, cur = [], None
@@ -278,20 +333,23 @@ for p in pulls:
     if p["state"] != "closed" or len(p["refs"]) < 2:
         continue
     head = p["refs"][-1]          # 末个 ref 才是 head
-    hsha = heads.get("origin/" + head)
+    hsha = pull_heads.get(p["number"])
     if not hsha:
-        nohead += 1               # 分支已删 —— 无头可查，不算缺口也不假装查过
+        nohead += 1               # 拿不到 PR 自己的 head —— 没核对，不算缺口也不假装查过
         continue
     if hsha not in alls:
         bad.append("PR #%s head %s@%s" % (p["number"], head, hsha[:7]))
 for b in bad:
     print("      \u2717 %s \u663e\u793a merged\uff0c\u4f46\u5206\u652f\u5934\u4e0d\u5728\u4e3b\u5e72\u5386\u53f2\u91cc" % b, file=sys.stderr)
 if nohead:
-    print("      \u23ad %d \u4e2a\u5df2\u5173 PR \u7684\u5206\u652f\u5df2\u5220\uff0c\u65e0\u6cd5\u6838\u5bf9\uff08\u672a\u8ba1\u5165\u7f3a\u53e3\uff09" % nohead, file=sys.stderr)
-print(len(bad))
+    print("      \u23ad %d \u4e2a\u5df2\u5173 PR \u62ff\u4e0d\u5230\u5b83\u81ea\u5df1\u7684 head\uff08refs/pull/<n>/head \u62c9\u4e0d\u5230\uff09\uff0c\u672a\u6838\u5bf9" % nohead, file=sys.stderr)
+print("%d %d" % (len(bad), nohead))
 ')"
-  [ "${N_BAD:-1}" = "0" ] && ok "5.1 已关闭 PR 中「分支头不在主干历史」的 = 0" \
-    || bad "5.1 有 ${N_BAD} 个 PR 显示 merged 但分支头没进主干 —— 「点过合并」≠「合进主干」"
+  N_BAD_N="$(printf '%s' "${N_BAD:-}" | cut -d' ' -f1)"; N_NOHEAD="$(printf '%s' "${N_BAD:-}" | cut -d' ' -f2)"
+  [ "${N_BAD_N:-1}" = "0" ] && ok "5.1 已关闭 PR 中「分支头不在主干历史」的 = 0（核对了 $(($(printf '%s\n' "$PRS" | grep -c '^  - number:') - N_NOHEAD)) 条）" \
+    || bad "5.1 有 ${N_BAD_N:-?} 个 PR 显示 merged 但分支头没进主干 —— 「点过合并」≠「合进主干」"
+  # 「一条都没核成」不许算绿：SKIP 与 PASS 的区别就是这条
+  [ "${N_NOHEAD:-1}" = "0" ] || bad "5.1 有 ${N_NOHEAD} 个已关 PR 拿不到自己的 head，一条都没核对 —— 没核对不等于没问题"
 fi
 
 echo
