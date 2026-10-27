@@ -151,7 +151,11 @@ DEF_BRANCH_SHA="$(git rev-parse --verify --quiet "$REMOTE/${DEF_NAME:-$TRUNK}" |
 TH=""   # 比较基准：默认分支自己，等于「只回答 4.2（落点）」；给了第二个参数就是「真·主线」
 if [ -n "${2:-}" ]; then TH="$(git rev-parse --verify --quiet "$REMOTE/$2" || true)"; fi
 [ -n "$TRUNK_SHA" ] || { bad "4.x 拿不到 $REMOTE/$TRUNK"; }
-BEHIND="$(trend_str "$DEF_BRANCH_SHA" "${TH:-$DEF_BRANCH_SHA}")"
+# `rev-list A..B` 数的是「B 有而 A 没有」= B 比 A 新出来的提交。
+# 问「默认分支落后主线几个」得数「主线有而默认分支没有」→ `rev-list 主线..默认分支`。
+# 反着写不会报错，只会把方向说反：本仓实测把「主干领先 2 个」当成「主干落后 2 个」——
+# 一条说得斩钉截铁的红灯，方向反了，比没有这条更费人。
+BEHIND="$(trend_str "${TH:-$DEF_BRANCH_SHA}" "$DEF_BRANCH_SHA")"
 if [ -z "$TH" ]; then
   # 没给基准时，4.1 只验「默认分支头能读到」——不假装回答了「落后几个提交」
   [ -n "$DEF_BRANCH_SHA" ] \
@@ -416,8 +420,19 @@ for p in pulls:
     # 「差」比「缺」轻：主干可能后来正常演进过，但只要这份内容没进主干，
     # 它就还是没落下 —— 两档都算缺口，报的时候分开说，人才知道该找什么。
     missing = sorted(f for f, b in files.items() if f not in trunk_blobs)
-    diverged = sorted(f for f, b in files.items()
-                      if f in trunk_blobs and trunk_blobs[f] != b)
+    # 「内容不同」只在**主干侧从那以后没再动过**时才算缺口。
+    # 主干后来改过（无冲突合并一般就是这样）→ 方向判不出来，不算丢件：
+    # 这一档上一版把它算红，结果 PR #39 合进来之后 6 条红里 5 条是主干自己往前走了几步。
+    # 与 4.x 的 `leak_of` 同口径 —— 两个判据不能各定一套。
+    base = p.get("base_sha") or ""
+    diverged = []
+    for f, b in files.items():
+        t = trunk_blobs.get(f)
+        if t is None or t == b:
+            continue
+        if base and git("rev-list", "--count", "%s..%s" % (base, trunk_sha), "--", f):
+            continue                      # 主干在分叉后改过这个文件 → 方向不明，不报
+        diverged.append(f)
     if files and not missing and not diverged:
         subst.append("PR #%s head %s@%s" % (p["number"], head, hsha[:7]))
     else:
@@ -425,7 +440,7 @@ for p in pulls:
         if missing:
             why = "（缺 %d 个文件，如 %s）" % (len(missing), missing[0])
         elif diverged:
-            why = "（%d 个文件主干有但内容不同，如 %s）" % (len(diverged), diverged[0])
+            why = "（%d 个文件主干有但内容不同、且主干此后没再动过，如 %s）" % (len(diverged), diverged[0])
         bad.append("PR #%s head %s@%s%s" % (p["number"], head, hsha[:7], why))
 for b in bad:
     print("      \u2717 %s \u663e\u793a merged\uff0c\u4f46\u5206\u652f\u5934\u4e0d\u5728\u4e3b\u5e72\u5386\u53f2\u91cc" % b, file=sys.stderr)
