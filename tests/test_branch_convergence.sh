@@ -343,7 +343,8 @@ for line in sys.stdin.read().splitlines():
     s = line.strip()
     m = re.match(r"^- number:\s*\"?([0-9]+)\"?$", s)
     if m:
-        cur = {"number": m.group(1), "state": "", "refs": [], "base_sha": ""}
+        cur = {"number": m.group(1), "state": "", "refs": [], "base_sha": "",
+               "base_ref": ""}
         pulls.append(cur)
         continue
     if cur is None:
@@ -353,28 +354,52 @@ for line in sys.stdin.read().splitlines():
         cur["state"] = m.group(1)
     m = re.match(r"^ref:\s*refs/heads/(.+)$", s)
     if m:
+        if not cur["refs"]:
+            cur["base_ref"] = m.group(1)   # base 段在 head 段之前
         cur["refs"].append(m.group(1))
     m = re.match(r"^sha:\s*([0-9a-f]{40,64})$", s)
     if m and len(cur["refs"]) == 1 and not cur["base_sha"]:
         cur["base_sha"] = m.group(1)      # base 段在 head 段之前，第一个 sha 就是 base
-def patch_of(pr, head):
-    """PR 自己改了哪些文件（PR 头 vs 它的 base）。
+def content_of(pr, head):
+    """这个 PR **带来的内容**：哪些文件，落成什么 blob。
 
     把两种「头不在主干」分开，它们处置相反：
 
-      真丢件      PR 碰过的文件在主干里找不到   → 活丢了，要么合、要么删分支
-      已被取代     文件主干全都有                → 合过了，PR 头只是被后续提交
-                  顶掉的老快照。报成丢件是假红灯，而假红灯的代价是「以后没人
-                  看红灯」，正是本文件 §0 那条。
+      真丢件      PR 带来的文件在主干里找不到、或内容根本不是那回事 → 活丢了
+      已被取代     文件都在、内容也对得上（主干后来的版本就是它）     → 合过了，
+                  只是 PR 头（或分支头）被后续提交顶掉了，或者 PR 是用 squash /
+                  merge commit 落的 —— 这三种情况在「头 sha」上全都长得像「没合」。
+
+    **判据必须是内容，不能是头 sha。** 这一版之前拿「PR 头在不在主干历史里」判，
+    squash 合并和「合并后又往前推了一版」两种正当情形全被报成丢件：
+    PR #39 squash 进主干后头 sha 必然变，PR #35/#36 合完分支还在往前跑，
+    头也必然变 —— 结果 4 条红里 0 条是真的。假红灯和假绿灯一样致命，
+    它教人「这条不用看」。
+
+    base 只用来定位「这个 PR 改了哪些文件」，不要求它本身在主干历史里：
+    本仓有几条 PR 的合并基点早于主干起点（`e67e8f7`），要求它就等于永远不可用。
     """
     base = pr.get("base_sha") or ""
+    if not base:
+        # 摘要里没有 base 的 sha（`cnb pulls list-pulls` 的摘要只有 ref）——
+        # 退回 merge-base。合过之后 merge-base(base分支, PR头) 就是那个分叉点，
+        # 拿它当「PR 改了什么」的起点是同一个意思。
+        base_ref = pr.get("base_ref") or ""
+        base = git("merge-base", "%s/%s" % (remote, base_ref), head) if base_ref else ""
     if not base or not head:
         return None
-    # base 只用来定位「这个 PR 改了哪些文件」，不要求它本身在主干历史里：
-    # 本仓有几条 PR 的合并基点早于主干起点（`e67e8f7`），要求它就等于永远不可用。
-    return set(git("diff", "--name-only", base, head).splitlines())
+    names = [f for f in git("diff", "--name-only", base, head).splitlines() if f]
+    if not names:
+        return {}
+    # 逐个取 PR 侧 blob sha：主干上是同一个 blob 才算「这份内容到了主干」
+    out = git("ls-tree", "-r", head, "--", *names)
+    return {ln.split("\t", 1)[1]: ln.split()[2] for ln in out.splitlines() if "\t" in ln}
 
-trunk_files = set(git("ls-tree", "-r", "--name-only", trunk_sha).splitlines())
+trunk_blobs = {}
+for ln in git("ls-tree", "-r", trunk_sha).splitlines():
+    if "\t" in ln:
+        meta, f = ln.split("\t", 1)
+        trunk_blobs[f] = meta.split()[2]
 bad, subst, nohead = [], [], 0
 for p in pulls:
     if p["state"] != "closed" or len(p["refs"]) < 2:
@@ -386,16 +411,22 @@ for p in pulls:
         continue
     if hsha in alls:
         continue
-    files = patch_of(p, hsha)
-    missing = sorted(f for f in (files or ()) if f not in trunk_files)
-    # 只看「文件在不在」这一种硬事实：内容对不上也可能是主干后来的正常演进，
-    # 判不出方向就别报 —— 宁可漏一档，也不制造看不懂的红灯。
-    if files and not missing:
+    files = content_of(p, hsha) or {}
+    # 缺 = 主干没有这个文件；差 = 有文件但 blob 不是 PR 带来的那份。
+    # 「差」比「缺」轻：主干可能后来正常演进过，但只要这份内容没进主干，
+    # 它就还是没落下 —— 两档都算缺口，报的时候分开说，人才知道该找什么。
+    missing = sorted(f for f, b in files.items() if f not in trunk_blobs)
+    diverged = sorted(f for f, b in files.items()
+                      if f in trunk_blobs and trunk_blobs[f] != b)
+    if files and not missing and not diverged:
         subst.append("PR #%s head %s@%s" % (p["number"], head, hsha[:7]))
     else:
-        bad.append("PR #%s head %s@%s%s" % (
-            p["number"], head, hsha[:7],
-            ("（缺 %d 个文件，如 %s）" % (len(missing), missing[0])) if missing else ""))
+        why = ""
+        if missing:
+            why = "（缺 %d 个文件，如 %s）" % (len(missing), missing[0])
+        elif diverged:
+            why = "（%d 个文件主干有但内容不同，如 %s）" % (len(diverged), diverged[0])
+        bad.append("PR #%s head %s@%s%s" % (p["number"], head, hsha[:7], why))
 for b in bad:
     print("      \u2717 %s \u663e\u793a merged\uff0c\u4f46\u5206\u652f\u5934\u4e0d\u5728\u4e3b\u5e72\u5386\u53f2\u91cc" % b, file=sys.stderr)
 if nohead:
