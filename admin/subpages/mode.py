@@ -63,6 +63,18 @@ def build(ctx):
         head.append(note("执行臂当前不通 —— 但本模式自持，工作照常。"
                          "要恢复自动派单，先把执行臂弄通再切 auto。"))
 
+    # 通知出口（Issue #37 §8 第三条）。**这一行存在的意义**：降级之后「有没有人
+    # 知道」是个能看见的事实，不是文档里的一句话。没配就显「未配」——不装成没事。
+    nt = m.get("notify") or {}
+    if nt.get("configured"):
+        last = nt.get("last") or {}
+        nt_text = (f"已配（{nt.get('channel', 'webhook')}）；"
+                   + (f"上次发出：{last.get('event')} → {last.get('mode')}，"
+                      f"{'成功' if last.get('ok') else '失败：' + str(last.get('detail') or '')}"
+                      if last else "尚未发出过"))
+    else:
+        nt_text = "未配（GATEWAY_NOTIFY_URL）—— 降级只会进审计和本页，不会自己告警"
+
     rows = [
         ["模式", m["mode"]],
         ["可选项", " / ".join(m["modes"])],
@@ -74,6 +86,7 @@ def build(ctx):
         ["执行臂探针", ("通：" if up.get("ok") else "不通：") + (up.get("detail") or "未探测")],
         ["自动探针间隔", (f"{m.get('tick_after')} 秒（请求驱动；0=关）"
                           if m.get("tick_after") else "关（只靠手动体检 / cron）")],
+        ["降级通知", nt_text],
     ]
     return [
         section("模式开关 · 自动派单的旋钮", head + [
@@ -85,6 +98,9 @@ def build(ctx):
                  "顺手体检一次，auto 下跌到阈值就降 —— 否则执行臂半夜挂了会挂到早上。"
                  "但它仍不是定时器：没有请求就没有体检，真无人值守请配 cron 打 "
                  "`POST /api/v1/mode/probe`。"),
+            note("降级**要有人听见**才有用：配 `GATEWAY_NOTIFY_URL` 后，"
+                 "自动降级 / 切回 auto 会各发一条 webhook（地址里的 token 不会落库）。"
+                 "通知失败不影响降级本身，也不会重试。"),
             note("架构师用法：`python3 -m admin.gateway --mode manual` 切人工，"
                  "`--mode auto` 恢复自动，`--mode` 只看。"
                  "执行臂缺席时 manual 是**完整可用闭环**，不是残废状态。"),

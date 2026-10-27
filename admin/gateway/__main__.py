@@ -58,6 +58,10 @@ def main(argv=None):
     ap.add_argument("--mode-trip-after", type=int, default=None, metavar="N",
                     help="连续失败多少次自动降级（默认 3；0/负数会被当 3 —— "
                          "关掉保护和保护没触发不许长得一样）")
+    ap.add_argument("--notify", action="store_true",
+                    help="看通知出口状态（配没配、上次发什么了）")
+    ap.add_argument("--notify-test", action="store_true",
+                    help="真发一条测试通知到 GATEWAY_NOTIFY_URL（不配则不发，如实说）")
     ap.add_argument("--sign-request", action="store_true",
                     help="给 CLI 的写动作带一条 requests 签名头（配合 --signing-key）")
     # ---- 第二道：请求签名（Issue #34 之后那轮） ----
@@ -155,6 +159,17 @@ def main(argv=None):
                 _out(gw.mode_switch(args.mode, actor="cli", reason=args.reason))
         elif args.mode_probe:
             _out(gw.mode_probe(actor="cli"))
+        elif args.notify:
+            _out({"ok": True, "notify": gw.mode.notifier.status()})
+        elif args.notify_test:
+            r = gw.mode.notifier.emit(
+                "mode.notify_test", gw.mode.get(),
+                detail="测试通知（CLI --notify-test）", actor="cli",
+                dedup_key=f"mode.notify_test:{__import__('time').time()}")
+            gw.store.audit("cli", "mode.notify_test", "", {"result": r})
+            # 没配地址时**不许报 ok**：`--notify-test` 有人说「没反应」，先要看这个
+            _out({"ok": bool(r.get("ok")), "notify": r,
+                  "notify_status": gw.mode.notifier.status()})
         elif args.mode_tick_sec is not None:
             gw.store.meta_set(_mode.K_TICK, str(args.mode_tick_sec))
             gw.store.audit("cli", "mode.tick_after", "",

@@ -833,6 +833,247 @@ grep -qx "OFF_PROBE_KIND off" /tmp/mode.offprobe.out \
   && ok "10.18 off 下 cron 打 /mode/probe 也不拨上游，且如实自报 kind=off（不是假装探过）" \
   || bad "10.18 off 下 /mode/probe 仍拨了上游 / 或不说自己为什么没探：$(cat /tmp/mode.offprobe.out|tr '\n' ' ')"
 
+
+echo ""
+# ============================================================
+# 第 11 组：响了要有人听见（降级/恢复的通知出口）
+# ------------------------------------------------------------
+# 第 3 组验的是「降级会不会发生」，第 9/10 组验的是「账记得对不对」。
+# 这一组验的是**第三件事**：降级之后，除了审计和看板，还有没有东西自己出网。
+# 三条纪律各一条断言：真会发 / 发失败不改判定 / 地址不漏。
+# ============================================================
+echo "== 第 11 组：响了要有人听见（通知出口） =="
+
+# 11.1 自动降级**真发**一条 mode.trip（走 probe → 降级这条路，不是手工 emit）
+GATEWAY_DB="${TMPDB}.notifytrip" GATEWAY_NOTIFY_URL="https://hooks.example.com/services/T0/B0/SECRET" \
+GATEWAY_MODE_TRIP_AFTER=2 $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+sent = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (sent.append((u, p)) or (True, 'HTTP 200'))
+gw.mode_switch('auto', actor='t')
+sent.clear()                      # 切 auto 那条（mode.recover）不算这一条
+gw.mode.probe(); gw.mode.probe()  # 到阈值
+print('EVENTS', ','.join(p['event'] for _, p in sent))
+print('COUNT', len(sent))
+print('MODE_IN_PAYLOAD', sent[0][1]['mode'] if sent else '')
+print('MODE', gw.mode.get())
+" > /tmp/mode.n.trip.out 2>&1
+grep -qx "EVENTS mode.trip" /tmp/mode.n.trip.out && grep -qx "COUNT 1" /tmp/mode.n.trip.out \
+  && grep -qx "MODE_IN_PAYLOAD manual" /tmp/mode.n.trip.out \
+  && ok "11.1 自动降级发出一条 mode.trip（走真实降级路径，payload 里带落到的模式）" \
+  || bad "11.1 降级不通知 / 发多了 / payload 不对：$(cat /tmp/mode.n.trip.out|tr '\n' ' ')"
+
+# 11.2 通知失败**不改判定**：sender 抛异常，等级照样降。
+#      反过来（发不出去就不降级）= 把「报警器坏了」变成「保护关掉了」。
+GATEWAY_DB="${TMPDB}.notifyboom" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=2 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+def boom(u, p, t): raise RuntimeError('webhook 挂了')
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = boom
+gw.mode_switch('auto', actor='t')
+gw.mode.probe(); r = gw.mode.probe()
+print('TRIPPED', r['tripped'])
+print('MODE', gw.mode.get())
+print('DEGRADED', gw.mode.status()['degraded'])
+" > /tmp/mode.n.boom.out 2>&1
+grep -qx "TRIPPED True" /tmp/mode.n.boom.out && grep -qx "MODE manual" /tmp/mode.n.boom.out \
+  && grep -qx "DEGRADED True" /tmp/mode.n.boom.out \
+  && ok "11.2 webhook 炸了照样降级（报警器坏了 ≠ 保护该关掉）" \
+  || bad "11.2 通知失败把降级也带崩了：$(cat /tmp/mode.n.boom.out|tr '\n' ' ')"
+
+# 11.3 同一次事件不发第二遍：探针再失败几轮，mode.trip 只发一次
+GATEWAY_DB="${TMPDB}.notifydedup" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=1 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+sent = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (sent.append(p['event']) or (True, 'ok'))
+gw.mode_switch('auto', actor='t')
+for _ in range(5):
+    gw.mode.probe()
+print('EVENTS', ','.join(sent))
+" > /tmp/mode.n.dedup.out 2>&1
+grep -qx "EVENTS mode.recover,mode.trip" /tmp/mode.n.dedup.out \
+  && ok "11.3 同一次事件不发第二遍（切 auto 一条、降级一条；再失败 4 轮不重复）" \
+  || bad "11.3 通知重复刷屏 / 少发了：$(cat /tmp/mode.n.dedup.out|tr '\n' ' ')"
+
+# 11.4 恢复要人点头，且**点头时**才发 mode.recover（不能靠探针自己好）
+GATEWAY_DB="${TMPDB}.notifyrecover" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=1 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+state = {'ok': False}
+sent = []
+gw = Gateway(Store(), probe=lambda: (state['ok'], 'x'))
+gw.mode.notifier._sender = lambda u, p, t: (sent.append(p['event']) or (True, 'ok'))
+gw.mode_switch('auto', actor='t'); sent.clear()
+gw.mode.probe()                      # 降级
+state['ok'] = True
+gw.mode.probe(); gw.mode.probe()     # 探针好了 —— 只降不升，不该发 recover
+print('AFTER_HEAL', gw.mode.get(), ','.join(sent))
+gw.mode_switch('auto', actor='t')    # 人点头
+print('AFTER_ARM', gw.mode.get(), ','.join(sent))
+" > /tmp/mode.n.recover.out 2>&1
+grep -qx "AFTER_HEAL manual mode.trip" /tmp/mode.n.recover.out \
+  && grep -qx "AFTER_ARM auto mode.trip,mode.recover" /tmp/mode.n.recover.out \
+  && ok "11.4 探针自己好了不发 recover；人切回 auto 才发（只降不升，通知也跟着这个口径）" \
+  || bad "11.4 恢复通知的口径不对：$(cat /tmp/mode.n.recover.out|tr '\n' ' ')"
+
+# 11.5 地址脱敏：库和 payload 里都不许出现 webhook 路径上的 token
+GATEWAY_DB="${TMPDB}.notifymask" GATEWAY_NOTIFY_URL="https://hooks.example.com/services/T0/B0/SECRET_TOKEN" \
+$PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+got = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (got.append(p.get('source')) or (True, 'ok'))
+gw.mode_switch('auto', actor='t')
+raw = gw.store.meta_get('notify.last_result', '')
+print('PAYLOAD_SOURCE', got[0] if got else '')
+print('LEAK_PAYLOAD', 'SECRET_TOKEN' in json.dumps(got, ensure_ascii=False))
+print('LEAK_DB', 'SECRET_TOKEN' in raw)
+print('STATUS_LEAK', 'SECRET_TOKEN' in json.dumps(gw.mode.status(), ensure_ascii=False))
+" > /tmp/mode.n.mask.out 2>&1
+grep -qx "PAYLOAD_SOURCE https://hooks.example.com/…" /tmp/mode.n.mask.out \
+  && grep -qx "LEAK_PAYLOAD False" /tmp/mode.n.mask.out \
+  && grep -qx "LEAK_DB False" /tmp/mode.n.mask.out \
+  && grep -qx "STATUS_LEAK False" /tmp/mode.n.mask.out \
+  && ok "11.5 webhook 地址脱敏后才落库：留 scheme+host，path/query 全丢（token 常在 path 上）" \
+  || bad "11.5 地址里的 token 漏了：$(cat /tmp/mode.n.mask.out|tr '\n' ' ')"
+
+# 11.6 **没配就不发**，而且不假装发了 —— 「没装」和「发了但失败」不许长得一样
+GATEWAY_DB="${TMPDB}.notifyoff" env -u GATEWAY_NOTIFY_URL $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+calls = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (calls.append(u) or (True, 'ok'))
+gw.mode_switch('auto', actor='t')
+r = gw.mode.notifier.emit('mode.trip', 'manual', dedup_key='k-'+str(len(calls)))
+print('CALLS', len(calls))
+print('SENT', r['sent'])
+print('SKIPPED', r['skipped'])
+print('CONFIGURED', gw.mode.status()['notify']['configured'])
+" > /tmp/mode.n.unset.out 2>&1
+grep -qx "CALLS 0" /tmp/mode.n.unset.out && grep -qx "SENT False" /tmp/mode.n.unset.out \
+  && grep -qx "CONFIGURED False" /tmp/mode.n.unset.out \
+  && ok "11.6 没配 GATEWAY_NOTIFY_URL 就一条都不发，且如实说「未配」（不是静默成功）" \
+  || bad "11.6 没配地址却在发 / 或谎报发过了：$(cat /tmp/mode.n.unset.out|tr '\n' ' ')"
+
+# 11.7 发失败**不记去重标记**：对端恢复后这一条还能补上，不能被「发失败」变成「永不补发」
+GATEWAY_DB="${TMPDB}.notifyretry" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.notify import Notifier
+st = Store()
+n = Notifier(st)
+state = {'ok': False}
+n._sender = lambda u, p, t: ((state['ok'], 'HTTP 500' if not state['ok'] else 'HTTP 200'))
+r1 = n.emit('mode.trip', 'manual', dedup_key='same')
+state['ok'] = True
+r2 = n.emit('mode.trip', 'manual', dedup_key='same')
+r3 = n.emit('mode.trip', 'manual', dedup_key='same')
+print('R1', r1['sent'], r1['ok'])
+print('R2', r2['sent'], r2['ok'])
+print('R3', r3['sent'], bool(r3['skipped']))
+" > /tmp/mode.n.retry.out 2>&1
+grep -qx "R1 True False" /tmp/mode.n.retry.out && grep -qx "R2 True True" /tmp/mode.n.retry.out \
+  && grep -qx "R3 False True" /tmp/mode.n.retry.out \
+  && ok "11.7 发失败不占去重位（对端恢复后能补发一次），发成功后才不再重复" \
+  || bad "11.7 去重口位记错了：$(cat /tmp/mode.n.retry.out|tr '\n' ' ')"
+
+# 11.2b 兜底是**两层**，各锁各的：11.2 用「sender 抛错」验的是 `emit()` 内部那层；
+#       这一条把 `notifier.emit` 整个换掉（连 emit 自己的 try 都不存在了），
+#       验的是 `mode._notify()` 那层。少任何一层，「通知失败顶崩降级」就会复现。
+GATEWAY_DB="${TMPDB}.notifylayer" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=1 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+def boom(*a, **k): raise RuntimeError('emit 自己就炸了')
+gw.mode.notifier.emit = boom
+gw.mode_switch('auto', actor='t')
+r = gw.mode.probe()
+print('TRIPPED', r['tripped'])
+print('MODE', gw.mode.get())
+" > /tmp/mode.n.layer.out 2>&1
+grep -qx "TRIPPED True" /tmp/mode.n.layer.out && grep -qx "MODE manual" /tmp/mode.n.layer.out \
+  && ok "11.2b emit 整个抛错时降级仍成立（mode 层 _notify 的兜底也是活的，不只靠 emit 内部）" \
+  || bad "11.2b 只有 emit 内部一层兜底：$(cat /tmp/mode.n.layer.out|tr '\n' ' ')"
+
+# 11.7b 管理台这一行必须是活的：配了说「已配」、没配说「未配」。
+#       写死一行「已配」的话，运维会以为告警通了 —— 这类「页面比机器乐观」
+#       比不显示更糟（第 10 组 10.15 抓的就是同一类死按钮/死文案）。
+GATEWAY_DB="${TMPDB}.notifypage1" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.handlers import Gateway
+from admin.subpages.mode import build
+st = Gateway().mode.status()
+txt = json.dumps(build({'mode': {'ok': True, 'mode': st}}), ensure_ascii=False)
+row = [r for b in build({'mode': {'ok': True, 'mode': st}}) for blk in [b] for b in blk.get('blocks', []) if b.get('kind') == 'table' for r in b['rows'] if r[0] == '降级通知']
+print('HAS_ROW', len(row))
+print('SAYS_CONFIGURED', '已配' in (row[0][1] if row else ''))
+" > /tmp/mode.n.page1.out 2>&1
+GATEWAY_DB="${TMPDB}.notifypage2" env -u GATEWAY_NOTIFY_URL $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.handlers import Gateway
+from admin.subpages.mode import build
+st = Gateway().mode.status()
+row = [r for b in build({'mode': {'ok': True, 'mode': st}}) for blk in [b] for b in blk.get('blocks', []) if b.get('kind') == 'table' for r in b['rows'] if r[0] == '降级通知']
+print('HAS_ROW', len(row))
+print('SAYS_UNSET', '未配' in (row[0][1] if row else ''))
+" > /tmp/mode.n.page2.out 2>&1
+grep -qx "HAS_ROW 1" /tmp/mode.n.page1.out && grep -qx "SAYS_CONFIGURED True" /tmp/mode.n.page1.out \
+  && grep -qx "HAS_ROW 1" /tmp/mode.n.page2.out && grep -qx "SAYS_UNSET True" /tmp/mode.n.page2.out \
+  && ok "11.7b 管理台「降级通知」这一行是活的（配了说已配、没配说未配，不是写死的文案）" \
+  || bad "11.7b 页面那行是写死的/缺失：$(cat /tmp/mode.n.page1.out /tmp/mode.n.page2.out|tr '\n' ' ')"
+
+# 11.8 通知挂在**真实降级路径**上，不是「notify.py 写对了但没人调」。
+#      这是本仓 §0 那条教训的又一次应用：方法对 ≠ 有人调它。
+grep -q '_notify("mode.trip"' admin/gateway/mode.py \
+  && ok "11.8 降级路径里真的调了通知（不是只把 notifier 造出来）" \
+  || bad "11.8 mode.trip 那条通知没接在降级路径上"
+
+# 11.9 通知压在旁路：mode.py 里调通知必须走 `_notify()`（吞异常的那层），
+#      直接 `self.notifier.emit(` 会让 sender 的异常一路顶到 probe。
+# 判据：`self.notifier.emit(` 只许出现在 `_notify()` 方法体里（缩进 12 空格那行）。
+# 别的方法里出现 = 绕过吞异常的那层。
+stray=$($PY - <<'EOF'
+import re
+src = open('admin/gateway/mode.py', encoding='utf-8').read().splitlines()
+inside = False
+bad = []
+for ln in src:
+    s = ln.strip()
+    if s.startswith('def _notify('):
+        inside = True
+        continue
+    if inside and ln and not ln.startswith('        ') and s:
+        inside = False
+    if 'self.notifier.emit(' in s and not inside:
+        bad.append(s)
+print('STRAY', len(bad))
+if bad:
+    print('WHERE', bad[0])
+EOF
+)
+echo "$stray" | grep -qx "STRAY 0" \
+  && ok "11.9 所有通知都走 _notify()（唯一入口，吞异常）" \
+  || bad "11.9 有地方绕过 _notify() 直接 emit（异常会顶到判定路径）：$(echo "$stray"|tr '\n' ' ')"
+
+echo ""
 echo "=========================================="
 echo "结果：${pass} 通过 / ${fail} 失败"
 echo "=========================================="

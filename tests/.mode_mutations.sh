@@ -28,6 +28,11 @@
 #   M22 连续失败计数不兜脏值 → 10.14（一个脏值让探针抛错 = 永不降级）
 #   M23 匿名也驱动探针（不判 cred_kind，只靠站位）→ 10.4
 #   M24 off 不拦探活 → 10.17/10.18（停摆不该还在后台拨上游）
+#   M25 降级不通知           → 11.1/11.8（报警器得自己会响）
+#   M26 通知失败顶崩降级     → 11.2（报警器坏了 ≠ 保护该关掉）
+#   M27 通知不去重           → 11.3（同一个故障刷屏 = 没人再看）
+#   M28 地址原样落库         → 11.5（webhook 的 token 不是给看板的人看的）
+#   M29 发失败也占去重位     → 11.7（「发失败」变成「永不补发」）
 set -u
 cd "$(dirname "$0")/.."
 F="admin/gateway/mode.py"
@@ -36,21 +41,24 @@ A="admin/gateway/api.py"
 BAK="$(mktemp /tmp/mode.bak.XXXXXX)"
 BAKH="$(mktemp /tmp/handlers.bak.XXXXXX)"
 BAKA="$(mktemp /tmp/api.bak.XXXXXX)"
+N="admin/gateway/notify.py"
+BAKN="$(mktemp /tmp/notify.bak.XXXXXX)"
 cp "$F" "$BAK"
 cp "$H" "$BAKH"
 cp "$A" "$BAKA"
-trap 'cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; rm -f "$BAK" "$BAKH" "$BAKA"' EXIT
+cp "$N" "$BAKN"
+trap 'cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; rm -f "$BAK" "$BAKH" "$BAKA" "$BAKN"' EXIT
 
 # 每发变异前把三个文件都还原：否则上一发改的文件会带进下一发，
 # 结果就没法归因到某一发上。
-restore() { cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; }
+restore() { cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; }
 
 pass=0; fail=0
 mut() {  # mut <名字> <替换脚本>
   local name="$1" py="$2"
   restore
   $PY -c "$py" || { echo "  ❌ $name（变异注入失败）"; fail=$((fail+1)); return; }
-  if cmp -s "$BAK" "$F" && cmp -s "$BAKH" "$H" && cmp -s "$BAKA" "$A"; then
+  if cmp -s "$BAK" "$F" && cmp -s "$BAKH" "$H" && cmp -s "$BAKA" "$A" && cmp -s "$BAKN" "$N"; then
     echo "  ❌ $name（变异没改到代码——替换串不匹配）"; fail=$((fail+1)); return
   fi
   if bash tests/test_mode_switch.sh > /tmp/mode_mut.log 2>&1; then
@@ -217,6 +225,49 @@ open(p,'w',encoding='utf-8').write(s)
 mut "M24 off 不拦探活（停摆还在后台拨上游）" "
 p='$F'; s=open(p,encoding='utf-8').read()
 s=s.replace('    if mode == \"off\":\n        return False\n    return needs_tick(store)','    return needs_tick(store)')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+mut "M25 降级不通知（报警器不会响）" "
+p='$F'; s=open(p,encoding='utf-8').read()
+i=s.index('            self._notify(\"mode.trip\"'); j=s.index('            return {\"ok\": False, \"detail\": detail, \"kind\": kind,\n                    \"mode\": \"manual\"', i)
+s=s[:i]+s[j:]
+open(p,'w',encoding='utf-8').write(s)
+"
+
+# 只拆一层不够：emit() 内部兜了、_notify() 又兜了一层，所以单拆任一层仍然全绿
+# （这不是假绿灯，是**双保险**——M26/M26b 两个一起才能把「通知失败顶崩降级」造出来）。
+mut "M26 通知失败顶崩降级（只拆 mode 层的 _notify 兜底）" "
+p='$F'; s=open(p,encoding='utf-8').read()
+s=s.replace('        except Exception:  # noqa: BLE001\n            return {\"sent\": False, \"skipped\": \"notify 自身抛错\"}','        except ZeroDivisionError:\n            return {\"sent\": False, \"skipped\": \"notify 自身抛错\"}')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+mut "M26b 通知失败顶崩降级（两层兜底全拆）" "
+p='$F'; s=open(p,encoding='utf-8').read()
+s=s.replace('        except Exception:  # noqa: BLE001\n            return {\"sent\": False, \"skipped\": \"notify 自身抛错\"}','        except ZeroDivisionError:\n            return {\"sent\": False, \"skipped\": \"notify 自身抛错\"}')
+open(p,'w',encoding='utf-8').write(s)
+p='$N'; t=open(p,encoding='utf-8').read()
+t=t.replace('            except Exception as e:  # noqa: BLE001\n                ok, msg = False, f\"sender 抛错：{type(e).__name__}: {e}\"','            except ZeroDivisionError as e:\n                ok, msg = False, f\"sender 抛错：{type(e).__name__}: {e}\"')
+open(p,'w',encoding='utf-8').write(t)
+"
+
+mut "M27 通知不去重（同一故障刷屏）" "
+p='$N'; s=open(p,encoding='utf-8').read()
+s=s.replace('            if (self.store.meta_get(K_LAST_EVENT, \"\") or \"\") == key:','            if False:')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+mut "M28 地址原样落库（webhook 的 token 露给看板）" "
+p='$N'; s=open(p,encoding='utf-8').read()
+i=s.index('def mask_url(url):'); j=s.index('def notify_url():', i)
+s=s[:i]+'def mask_url(url):\n    return (url or \"\").strip()\n\n\n'+s[j:]
+open(p,'w',encoding='utf-8').write(s)
+"
+
+mut "M29 发失败也占去重位（发失败变成永不补发）" "
+p='$N'; s=open(p,encoding='utf-8').read()
+s=s.replace('            if ok:\n                # **成功才记去重标记**','            if True:\n                # **成功才记去重标记**')
 open(p,'w',encoding='utf-8').write(s)
 "
 
