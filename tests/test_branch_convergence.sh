@@ -176,11 +176,12 @@ same_head "$F_OLD" "$F_OLD" "$FIX/work" \
 #       既没并入、也没有开 PR  → 真·丢件，这才是要人拍板的
 # 4.3 与 4.3b 共用的分类器（定义在使用之前）：这分支有没有开着的 PR 兜着
 is_inflight() { printf '%s\n' "$OPEN_HEADS" | grep -qx -- "$1"; }
+# 输出为空时显式留一行空（`head` 兜底不写会变成「未结束的命令替换」，`set -u` 下直接崩）
 OPEN_HEADS="$(cnb pulls list-pulls --repo "$SLUG" --state open --page-size 100 2>/dev/null \
   | "$PY" -c 'import sys,re
 for line in sys.stdin:
     m = re.match(r"\s*ref:\s*refs/heads/(\S+)\s*$", line)
-    if m: print(m.group(1))'; true)"
+    if m: print(m.group(1))' || echo '')"
 # 点名记在 ALL_NAMES（所有「带独有内容」的分支）/ LEAK_NAMES（其中没 PR 兜着的）/
 # INFLIGHT_NAMES（有 PR 兜着的）里：4.4 要按**分支**对账，不按总数
 # （拿总数对账会把「在途」那 1–2 个差值固定成永远是差）

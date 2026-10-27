@@ -119,6 +119,36 @@ git push origin --delete docs/npc-permission-fallback-order
 **没做的那一步**：默认分支的切换在仓库设置里，不在代码仓里 —— NPC 这一层没有
 「改默认分支」的权限，能做的只有如实报出来 + 给出可执行的两行命令。**不假装改过。**
 
+（一句口径补充：`update-repo` 那类接口里**没有默认分支字段**，所以「用 API 换默认分支」
+这条路是不通的 —— 要么人在仓库设置里点，要么按上面第 2 步推 ref。别把「推 ref 成功」
+写成「默认分支改好了」：「推上去」和「被设成默认」是两件事，本脚本的 4.1/4.2 问的是后者。）
+
+### 合完最后一道 PR 之后的三行（别让最后一颗头再变成孤儿）
+
+这条坑是本轮收尾时踩出来的：**PR #38 的 base 是 `auto/agent-collab-research-3843`，
+不是 `main`**。同批的 #39（`auto/mode-switch-59b7`）base 也是它。
+于是「按平台按钮合并」会把 3843 再往前推一格 —— `main` 又落后，4.3 从 2 个红变 3 个红，
+红灯一个没少。所以**合完不是收尾，合完只是把「落点」这件事交回主干**：
+
+```bash
+# 前提自检：main 是最后那颗头的祖先吗（是 → 下面第 1 条是快进，不是重写）
+git merge-base --is-ancestor origin/main origin/auto/agent-collab-research-3843 && echo FF-OK
+
+# 1) 把 main 快进到最后一颗头（不重写历史、不丢提交）
+git push origin origin/auto/agent-collab-research-3843:refs/heads/main
+
+# 2) 分支删掉（删分支 ≠ 删提交，历史已经在 main 里）
+git push origin --delete   chore/main-behind-lock auto/mode-switch-59b7 auto/agent-collab-research-3843 \
+  auto/security-gaps-c479 docs/npc-permission-fallback-order auto/main-branch-audit-a097
+
+# 3) 复跑，**看退出码，不看输出有没有绿字**
+bash tests/test_branch_convergence.sh && echo "收齐了：main 与所有分支头对上了"
+```
+
+第 1 条用 `origin/<sha>:refs/heads/main` 而不是 `+` 强推：前者在不是快进时会直接拒绝，
+省掉「以为快进了其实回溯了」这种事故。第 3 条复跑完 4.1/4.2/4.3/5.1 全绿才算收尾 ——
+**在那之前，红灯不丢人，假绿才丢人。**
+
 
 ### 变异验证：拆掉哪一条会转红
 
