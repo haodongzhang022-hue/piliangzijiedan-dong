@@ -36,6 +36,6 @@
 
 对接手册：`docs/AGENT-ONBOARDING.md`
 """
-from . import store, rules, handlers, router  # noqa: F401
+from . import store, rules, handlers, router, mode, notify  # noqa: F401
 
 __version__ = "0.1.0"

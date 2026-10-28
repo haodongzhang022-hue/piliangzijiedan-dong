@@ -44,6 +44,20 @@ Issue #37 那句：「他不能用的时候，也能正常架构师使用。」
 （默认 60 秒，0 = 关掉）。仍然不是「定时器」：没有请求来 = 没有降级判定，
 真无人值守要配 cron 打 `/api/v1/mode/probe`（见 docs/MODE-SWITCH.md §8）。
 
+## 响了要有人听见：通知出口
+
+降级写进审计和看板还不够 —— 审计要人翻、看板要人开，执行臂半夜挂了照样
+挂到第二天早上。所以 `Notifier`（`notify.py`）在**状态真的变**时发一条 webhook：
+
+    auto → manual（自动降级）   发 `mode.trip`
+    重新切回 auto              发 `mode.recover`
+    人工切到 manual / off      发 `mode.stop`（主动停，不是坏了）
+
+三件事刻意如此：**通知失败不改判定**（报警器坏了不等于保护该关掉）、
+**同一次事件不发第二遍**（去重 key = 事件 + 结果模式）、
+**地址脱敏后才落库**（webhook URL 常带 token，而 `/mode` 是 operator 能读的、
+审计是 append-only 的）。没配 `GATEWAY_NOTIFY_URL` 就是不通知，不假装发过。
+
 ## 探针是注入的，不是写死的
 
 `ModeRuntime(probe=fn)`：`fn()` 返回 `(ok: bool, detail: str)`。
@@ -54,6 +68,8 @@ import json
 import os
 import threading
 import time
+
+from . import notify as _notify
 
 #: `auto` 依赖外部执行臂；`manual` / `off` 谁都不依赖。
 MODES = ("auto", "manual", "off")
@@ -193,6 +209,18 @@ class ModeRuntime:
         # 跨线程仍会排队，行为不够直白 —— 分开写更清楚。
         self._tick_lock = threading.Lock()
         self._probe = probe or self._default_probe
+        # 通知出口（`notify.py`）：降级/恢复时**状态真的变了**才发一条。
+        # 机制仍在旁路：`emit()` 吞掉一切异常，通知坏了不影响判定。
+        self.notifier = _notify.Notifier(self.store)
+
+    def _notify(self, event, mode_state, detail="", actor="mode"):
+        """发通知的**唯一**入口。吞异常是必须的：这里是主路（判定）调旁路（通知），
+        方向不能反过来 —— 报警器打不通就让 `auto` 不降级，等于把「报警坏了」
+        变成「保护关掉了」。"""
+        try:
+            return self.notifier.emit(event, mode_state, detail=detail, actor=actor)
+        except Exception:  # noqa: BLE001
+            return {"sent": False, "skipped": "notify 自身抛错"}
 
     # ---------------- 状态读写 ----------------
     def get(self):
@@ -219,6 +247,17 @@ class ModeRuntime:
                 self.store.meta_set(K_STREAK, "0")
             self.store.audit(actor or "operator", "mode.switch", m,
                              {"from": before, "to": m, "reason": reason})
+        # 通知只在「自动派单这个能力的状态变了」时发，不是每次切模式都发：
+        # auto → manual/off 是「有人主动把它关了」，auto ← 其他是「恢复了」。
+        # manual ↔ off 之间来回切跟执行臂没关系，不该吵人。
+        if before == m:
+            pass
+        elif m == "auto":
+            self._notify("mode.recover", m, detail=reason or "已切回 auto（有人点头）",
+                         actor=actor or "operator")
+        elif before == "auto":
+            self._notify("mode.stop", m, detail=reason or f"已从 auto 主动切到 {m}",
+                         actor=actor or "operator")
         return self.status()
 
     # ---------------- 探针 ----------------
@@ -414,6 +453,11 @@ class ModeRuntime:
             self.store.audit("auto-trip", "mode.trip", "manual",
                              {"from": "auto", "to": "manual", "streak": streak,
                               "trip_after": n, "detail": detail})
+            # 降级的**用处**在于让人知道它降了。审计和看板都要人去翻/开，
+            # 所以这一条必须能自己出网（`GATEWAY_NOTIFY_URL`）。
+            self._notify("mode.trip", "manual",
+                         detail=f"执行臂连续 {streak} 次不可用（阈值 {n}）：{detail}",
+                         actor="auto-trip")
             return {"ok": False, "detail": detail, "kind": kind,
                     "mode": "manual", "tripped": True, "streak": streak,
                     "trip_after": n,
@@ -489,4 +533,7 @@ class ModeRuntime:
             "standing": mode in SELF_CONTAINED or bool(last.get("ok")),
             "note": ("auto 依赖外部执行臂；manual/off 自持，执行臂缺席照常可用。"
                      "降级只降不升：恢复要人点头。"),
+            # 通知出口的状态。**不带地址**（连脱敏后的也不带）：
+            # 看板要知道的是「降级会不会有人知道」，不是「打哪个 URL」。
+            "notify": self.notifier.status(),
         }
