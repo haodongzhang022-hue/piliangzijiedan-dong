@@ -4,7 +4,7 @@
 # 做法：把 mode.py 复制一份并注入一个缺陷，跑整套信号灯，必须转红。
 # 全绿 = 这发变异没被抓住 = 对应的断言没有鉴别力（假绿灯）。
 #
-# 覆盖的七发，每一发都对着信号灯里的一条具体断言：
+# 覆盖的每一发，都对着信号灯里的一条具体断言：
 #   M1 单次失败即降级      → 3.1/3.2（连续才降）
 #   M2 manual 也攒失败账   → 4.1/4.2（不攒欠账）
 #   M3 成功不清零          → 3.3（连续才计数）
@@ -34,6 +34,11 @@
 #   M28 地址原样落库         → 11.5（webhook 的 token 不是给看板的人看的）
 #   M29 发失败也占去重位     → 11.7（「发失败」变成「永不补发」）
 #   M30 --notify-test 通不通都返回 0 → 11.11（脚本拿不到判据，坏通道长成好通道）
+#   M31 standing 不看保质期      → 12.2/12.4（旧结论给现状作保）
+#   M32 从没探过算新鲜            → 12.4（「不知道」长成「知道而且通」）
+#   M33 过期顺手抹掉旧结论        → 12.3（瞒着人，让人在废结论上做决定）
+#   M34 切模式顺手探一次          → 12.4（切模式造出一条「刚探过」的假结论）
+#   M35 页面不显示过期            → 12.7（页面比机器乐观）
 set -u
 cd "$(dirname "$0")/.."
 F="admin/gateway/mode.py"
@@ -46,16 +51,19 @@ N="admin/gateway/notify.py"
 BAKN="$(mktemp /tmp/notify.bak.XXXXXX)"
 M="admin/gateway/__main__.py"
 BAKM="$(mktemp /tmp/gwmain.bak.XXXXXX)"
+P="admin/subpages/mode.py"
+BAKP="$(mktemp /tmp/submode.bak.XXXXXX)"
 cp "$F" "$BAK"
 cp "$H" "$BAKH"
 cp "$A" "$BAKA"
 cp "$N" "$BAKN"
 cp "$M" "$BAKM"
-trap 'cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; cp "$BAKM" "$M"; rm -f "$BAK" "$BAKH" "$BAKA" "$BAKN" "$BAKM"' EXIT
+cp "$P" "$BAKP"
+trap 'cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; cp "$BAKM" "$M"; cp "$BAKP" "$P"; rm -f "$BAK" "$BAKH" "$BAKA" "$BAKN" "$BAKM" "$BAKP"' EXIT
 
 # 每发变异前把受保护的文件都还原：否则上一发改的文件会带进下一发，
 # 结果就没法归因到某一发上。
-restore() { cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; cp "$BAKM" "$M"; }
+restore() { cp "$BAK" "$F"; cp "$BAKH" "$H"; cp "$BAKA" "$A"; cp "$BAKN" "$N"; cp "$BAKM" "$M"; cp "$BAKP" "$P"; }
 
 pass=0; fail=0
 mut() {  # mut <名字> <替换脚本>
@@ -63,7 +71,7 @@ mut() {  # mut <名字> <替换脚本>
   restore
   $PY -c "$py" || { echo "  ❌ $name（变异注入失败）"; fail=$((fail+1)); return; }
   if cmp -s "$BAK" "$F" && cmp -s "$BAKH" "$H" && cmp -s "$BAKA" "$A" \
-     && cmp -s "$BAKN" "$N" && cmp -s "$BAKM" "$M"; then
+     && cmp -s "$BAKN" "$N" && cmp -s "$BAKM" "$M" && cmp -s "$BAKP" "$P"; then
     echo "  ❌ $name（变异没改到代码——替换串不匹配）"; fail=$((fail+1)); return
   fi
   if bash tests/test_mode_switch.sh > /tmp/mode_mut.log 2>&1; then
@@ -281,6 +289,44 @@ open(p,'w',encoding='utf-8').write(s)
 mut "M30 --notify-test 通不通都返回 0（坏通道长成好通道）" "
 p='$M'; s=open(p,encoding='utf-8').read()
 s=s.replace('            if not r.get(\"ok\"):\n                return 1\n','            if False:\n                return 1\n')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+# M31 只改 `standing`：把「结论是否过期」这一层拆掉，退回只看 `last.ok`。
+#     12.1 照样绿（刚探过本来就该 true），只有 12.2/12.4 会红 —— 这正是
+#     「断言正确 ≠ 断言在断言」那一类：不做时间构造，这一发改了也看不出来。
+mut "M31 standing 不看保质期（旧结论给现状作保）" "
+p='$F'; s=open(p,encoding='utf-8').read()
+s=s.replace('            \"standing\": (mode in SELF_CONTAINED\n                         or (bool(last.get(\"ok\")) and not fresh[\"stale\"])),','            \"standing\": mode in SELF_CONTAINED or bool(last.get(\"ok\")),')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+# M32 「从没探过」被当成新鲜：空 at 时 stale=False。
+mut "M32 从没探过算新鲜（不知道长成知道而且通）" "
+p='$F'; s=open(p,encoding='utf-8').read()
+s=s.replace('        return {\"at\": 0.0, \"age\": None, \"stale\": True}','        return {\"at\": 0.0, \"age\": None, \"stale\": False}')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+# M33 过期就顺手把旧结论抹掉：页面不喊了，人也就不知道它曾经通/不通。
+mut "M33 过期顺手抹掉旧结论（瞒着人）" "
+p='$F'; s=open(p,encoding='utf-8').read()
+s=s.replace('        fresh = freshness(last)','        fresh = freshness(last)\n        if fresh[\"stale\"]:\n            last = {}')
+open(p,'w',encoding='utf-8').write(s)
+"
+
+# M34 切模式顺手探一次 = 造一条「刚探过」的结论。改的是 handlers，不是 mode。
+mut "M34 切模式顺手探一次（造出刚探过的假结论）" "
+p='$H'; s=open(p,encoding='utf-8').read()
+s=s.replace('        return {\"ok\": True, \"mode\": st}\n\n    def mode_probe(','        st[\"probe\"] = self.mode.probe(note_only=True)\n        return {\"ok\": True, \"mode\": st}\n\n    def mode_probe(',1)
+open(p,'w',encoding='utf-8').write(s)
+"
+
+# M35 页面不显示过期：机器是对的，但没人看得见。
+mut "M35 页面不显示「结论已过期」（页面比机器乐观）" "
+p='admin/subpages/mode.py'; s=open(p,encoding='utf-8').read()
+s=s.replace('    if stale:','    if False:')
+s=s.replace(' + (\"　（⚠️ 结论已过期，见上）\" if stale else \"\")','')
 open(p,'w',encoding='utf-8').write(s)
 "
 

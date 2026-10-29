@@ -178,6 +178,7 @@ bash tests/test_agent_gateway.sh       # 网关：15 组 119 条（含 9 发变�
 bash tests/test_admin_console.sh       # 管理台：4 组 21 条（无上游时第 3 组 SKIP）
 bash tests/test_agent_contract.sh      # 信息契约：8 组 42 条
 bash tests/test_agent_signing.sh       # 签名与防重放：7 组 67 条
+bash tests/test_mode_switch.sh        # 模式开关：12 组 75 条（+ 35 发变异验证）
 bash tests/test_branch_convergence.sh  # 分支收束：5 组 20 条（读远端，需网络）
 ```
 
