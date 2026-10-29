@@ -325,10 +325,24 @@ def act(action=None, payload=None, src=None, line=None):
     if action == "refresh":
         return {"ok": True, "note": "重采运行态（本台无缓存）"}
     if action == "open.webui":
-        port = payload.get("port", 8080)
+        # 端口必须校验：不校验就会拼出 `http://localhost:abc/`、`localhost:-1/`
+        # 这类**不存在的地址还回 ok:true** —— 调用方拿着它去点，得到的是一个
+        # 打不开的链接，而报告里写的是「成功」。参数错了就回 422，
+        # 别把「客户端写错参数」渲染成一个看起来正常的 url。
+        raw_port = payload.get("port", 8080)
+        try:
+            port = int(str(raw_port).strip())
+        except (TypeError, ValueError):
+            return {"ok": False, "code": 422, "field": "port",
+                    "error": f"port 必须是整数，收到 {raw_port!r}",
+                    "port_range": [1, 65535]}
+        if not 1 <= port <= 65535:
+            return {"ok": False, "code": 422, "field": "port",
+                    "error": f"port 超出范围 [1,65535]，收到 {port}",
+                    "port_range": [1, 65535]}
         return {"ok": True, "note": "上游实时面板由 dispatcher.webui 提供",
                 "url": f"http://localhost:{port}/",
-                "hint": "python -m local-agent.dispatcher.cli web --port 8080"}
+                "hint": "python -m local-agent.dispatcher.cli web --port %d" % port}
     if action in ("mode.probe", "mode.reset"):
         # **本仓自持**：不碰上游、不需要 `src.present`。上游挂了这两个动作更要能用
         # —— 降级之后没法恢复，那降级就是死路。
@@ -501,7 +515,7 @@ def _esc(v):
 def _md(text):
     """极简 Markdown：只认行内 code。避免引第三方依赖，也避免 XSS。"""
     import re
-    return re.sub(r"`([^`]+)`", r"<code></code>", _esc(text))
+    return re.sub(r"`([^`]+)`", r"<code>\g<1></code>", _esc(text))
 
 
 def _status_badge(status, label_override=None):

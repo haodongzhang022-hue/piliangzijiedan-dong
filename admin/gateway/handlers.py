@@ -131,7 +131,10 @@ class Gateway:
             same = a["project"] == req["project"]
             # 幂等返回**不带凭据**：明文只签发一次，重复注册拿不到第二份。
             # 要新密钥就走 rotate（那是一条要 operator 的显式动作）。
-            return {"ok": True, "idempotent": True, "agent": a,
+            # 返回前必须**脱敏**：`a` 是 `find_agent_by_name()` 直接读出来的库行，
+            # 里面是 `salt$sha256(...)` 的凭据/签名密钥哈希。不脱敏就成了
+            # 「重复注册一次，白拿一份离线爆破对象」—— 和列表接口漏哈希是同一个洞。
+            return {"ok": True, "idempotent": True, "agent": _redact_agent(a, self.store),
                     "credential": None,
                     "note": ("同名已注册，返回既有 agent（幂等不重发凭据）"
                              if same else
@@ -212,7 +215,7 @@ class Gateway:
             return {"ok": True, "dry_run": True, "plan": plan,
                     "summary": plan["summary"]}
         batch = batch or _auto_batch(requests)
-        created, rejected = [], []
+        created, rejected, credentials = [], [], []
         for item in plan["results"]:
             req = dict(item["request"])
             v = item["verdict"]
@@ -245,11 +248,28 @@ class Gateway:
                                             "本批未新建；要新凭据走轮换")})
                 continue
             self.store.set_batch(out["agent"]["agent_id"], batch)
-            created.append(out["agent"])
+            # `created` 里**不留明文**：批量报告会进日志、进看板、被贴进 issue。
+            # `register()` 返回的 `agent` 带 `secret` / `signing_key` 明文
+            # （那是「只此一次」的交付形态，单条注册必须带），但批量这份
+            # 是**报告**，不是交付 —— 凭据走 `credentials` 单独一栏，
+            # 要落盘的人自己决定落哪儿。
+            _created_agent = dict(out["agent"])
+            _cred = out.get("credential") or {}
+            for _k in ("secret", "signing_key", "_signing_key_salt", "secret_fp"):
+                _created_agent.pop(_k, None)
+            created.append(_created_agent)
+            if _cred.get("secret"):
+                credentials.append({
+                    "agent_id": _cred["agent_id"],
+                    "secret": _cred["secret"],
+                    "signing_key": _cred["signing_key"],
+                    "key_id": _cred["key_id"],
+                    "note": _cred["note"]})
         self.store.audit(actor, "agent.register.batch", batch,
                          {"created": len(created), "rejected": len(rejected),
                           "summary": plan["summary"]})
         return {"ok": True, "batch": batch, "created": created,
+                "credentials": credentials,
                 "rejected": rejected,
                 "summary": {"created": len(created), "rejected": len(rejected),
                             **{f"plan_{k}": v for k, v in plan["summary"].items()}}}
@@ -565,7 +585,10 @@ class Gateway:
         """
         rules = _rules.load_rules(self.ruleset)
         return {
-            "credential": "hashed" if True else "plaintext",
+            # 凭据形态取**库里的真值**，不写死一句 `hashed`：
+            # 老库可能还留着明文行（升级代码不会自动改写历史行），
+            # 这时照样宣称 `hashed`，就是「看着绿、其实没加固」。
+            "credential": self.store.credential_form(),
             "operator_token_default": _auth.is_default_operator_token(),
             "operator_token_advice": _auth.token_advice(
                 _auth.resolve_operator_token() if _auth.is_default_operator_token()
