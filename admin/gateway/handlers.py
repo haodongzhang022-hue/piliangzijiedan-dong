@@ -509,7 +509,13 @@ class Gateway:
             raise GatewayError(str(e), code=422,
                                extra={"modes": list(_mode.MODES),
                                       "hint": "mode auto|manual|off"})
-        st["probe"] = self.mode.probe(note_only=True)
+        # 这里**不跑探针**。原先跑了一次（`note_only=True`），本意是「顺手告诉你
+        # 执行臂通不通」，代价却比那点方便大：切一次模式就会落一条「刚探过」的
+        # 结论，于是 `standing` / `probe_stale` 被这次顺带动作刷新成「现在的」——
+        # 而没人真的去验过执行臂。这正是 `freshness()` 要防的那种事
+        # （「结论对 ≠ 结论还有效」），不能一边立判据一边自己造假结论。
+        # 要体检有专门的入口：CLI `--mode-probe`、`POST /api/v1/mode/probe`、
+        # 页面「体检一次」、以及请求路径上的 `tick()`。
         return {"ok": True, "mode": st}
 
     def mode_probe(self, actor="operator"):

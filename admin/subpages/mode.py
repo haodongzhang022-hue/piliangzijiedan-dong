@@ -59,9 +59,20 @@ def build(ctx):
         head.append(note("人工接管中：架构师自己派活，**不依赖任何上游**。"))
 
     up = m.get("last_probe") or {}
+    stale = bool(m.get("probe_stale"))
     if m["mode"] in ("manual", "off") and not up.get("ok"):
         head.append(note("执行臂当前不通 —— 但本模式自持，工作照常。"
                          "要恢复自动派单，先把执行臂弄通再切 auto。"))
+    # 探针结论过期：这是**唯一**一种「页面看着像绿的、其实什么都不知道」的情形。
+    # 单列一条，因为它要人做的事和「通了」「不通」都不一样：去做一次体检。
+    if stale:
+        age = m.get("probe_age")
+        when = ("从未探测过" if age is None
+                else f"已过期 {int(age // 60)} 分钟")
+        head.append(note(f"**探针结论过期**（{when}）—— 这行以下的「通/不通」"
+                         "说的是过去，不是现在。auto 的「能否自持」也因此报「否」。"
+                         "要做一次体检（`POST /api/v1/mode/probe` 或页面按钮）才算数。",
+                         level="warn"))
 
     # 通知出口（Issue #37 §8 第三条）。**这一行存在的意义**：降级之后「有没有人
     # 知道」是个能看见的事实，不是文档里的一句话。没配就显「未配」——不装成没事。
@@ -83,7 +94,8 @@ def build(ctx):
         ["连续失败", f"{m['fail_streak']} / 阈值 {m['trip_after']}"],
         ["降级理由", m["reason"] or "—"],
         ["理由时间", m.get("reason_at") or "—"],
-        ["执行臂探针", ("通：" if up.get("ok") else "不通：") + (up.get("detail") or "未探测")],
+        ["执行臂探针", (("通：" if up.get("ok") else "不通：") + (up.get("detail") or "未探测")
+                        + ("　（⚠️ 结论已过期，见上）" if stale else ""))],
         ["自动探针间隔", (f"{m.get('tick_after')} 秒（请求驱动；0=关）"
                           if m.get("tick_after") else "关（只靠手动体检 / cron）")],
         ["降级通知", nt_text],

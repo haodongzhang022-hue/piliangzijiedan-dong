@@ -15,6 +15,8 @@
 #   9 口径一致          off 真的停摆（含存量投递）；reset 之后不再假装「刚降下来」；探针分得清本机
 #  10 挂上去了吗        第 8 组验的是 `tick()` 这个方法；这组验**请求路径真的调了它**，
 #                       且调用点在 signature 之后、authorize 之前（顺序也是行为）
+#  11 响了有人听见吗    降级/恢复真的会自己出网；通知失败不改判定；地址脱敏
+#  12 旧结论不冒充现状  探针结果有保质期：过期的「通」不许给现状作保（结论对 ≠ 还有效）
 # 探针是**注入的**（假探针），所以「降级」可被验证，不用等真故障。
 # 无需网络、无需上游 local-agent。
 # ============================================================
@@ -1084,6 +1086,154 @@ EOF
 echo "$stray" | grep -qx "STRAY 0" \
   && ok "11.9 所有通知都走 _notify()（唯一入口，吞异常）" \
   || bad "11.9 有地方绕过 _notify() 直接 emit（异常会顶到判定路径）：$(echo "$stray"|tr '\n' ' ')"
+
+echo ""
+# ============================================================
+# 第 12 组：旧结论不许冒充现状（探针结论的保质期）
+# ------------------------------------------------------------
+# 这一组的来历：`standing` 一直是「mode 自持 或 上一次探针 ok」。而上一次探针
+# **可能是三天前**。于是 auto 下哪怕执行臂早就死了，只要三天前通过一次，
+# 页面就一路报 `standing: true` —— 拿一条早就不成立的结论给现状作保。
+#
+# 这类错的形状本仓很熟：**结论对 ≠ 结论还有效**（同 §0 那条「断言正确 ≠ 断言在断言」）。
+# 断言「通的时候 standing 是 true」抓不住它 —— 必须构造**时间**,让两者分歧。
+# ============================================================
+echo "== 第 12 组：旧结论不许冒充现状（探针结论的保质期） =="
+
+# 12.1 刚探完 → 不过期，auto 能自持
+GATEWAY_DB="${TMPDB}.fresh" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+print('AGE_OK', st['probe_age'] is not None and st['probe_age'] < 60)
+" > /tmp/mode.fresh.out 2>&1
+grep -qx "STALE False" /tmp/mode.fresh.out && grep -qx "STANDING True" /tmp/mode.fresh.out \
+  && grep -qx "AGE_OK True" /tmp/mode.fresh.out \
+  && ok "12.1 刚探过：probe_stale=false、auto 能自持（先证明这条判据平时是绿的）" \
+  || bad "12.1 新鲜结论被误判成过期：$(cat /tmp/mode.fresh.out|tr '\n' ' ')"
+
+# 12.2 把探针时间往回拨一小时（= 一小时没人来过）→ 必须过期，且 auto 不再宣称自持
+#     这是 12.1 的反面。两条一起才有鉴别力：只写「过期了 standing 是 false」
+#     的话，一个恒返回 false 的实现也能过。
+GATEWAY_DB="${TMPDB}.stale" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+raw = json.loads(gw.store.meta_get(M.K_LAST, '{}'))
+raw['at'] = raw['at'] - M.PROBE_STALE_SEC - 60      # 拨到保质期之外
+gw.store.meta_set(M.K_LAST, json.dumps(raw))
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+print('AGE_BIG', st['probe_age'] > M.PROBE_STALE_SEC)
+print('KEPT_OK', st['last_probe']['ok'])            # 旧结论本身照留，不许抹掉
+print('MODE', st['mode'])                           # 过期不等于降级：那是另一件事
+" > /tmp/mode.stale.out 2>&1
+grep -qx "STALE True" /tmp/mode.stale.out && grep -qx "STANDING False" /tmp/mode.stale.out \
+  && grep -qx "AGE_BIG True" /tmp/mode.stale.out \
+  && ok "12.2 结论过期后 auto 不再宣称「能否自持=是」（旧结论不许给现状作保）" \
+  || bad "12.2 过期结论仍冒充现状：$(cat /tmp/mode.stale.out|tr '\n' ' ')"
+grep -qx "KEPT_OK True" /tmp/mode.stale.out && grep -qx "MODE auto" /tmp/mode.stale.out \
+  && ok "12.3 过期只改「现在通不通」的说法：旧结论照留、模式不动（过期 ≠ 降级，两件事不许混）" \
+  || bad "12.3 过期把旧账抹了/顺手改了模式：$(cat /tmp/mode.stale.out|tr '\n' ' ')"
+
+# 12.4 从没探过也是「过期」——「不知道」不许长得像「知道而且通」。
+#      **必须用独立库**：切模式会顺手清失败计数并落库，但更关键的是本脚本前面
+#      已经有别的用例往默认库里写过探针结果了 —— 共用库的话这里读到的是「刚探过一次」，
+#      12.4 验的就变成了上一组的事（这一条自己就栽过，12.5 同理）。
+GATEWAY_DB="${TMPDB}.never" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+st0 = Store()
+for k in (M.K_LAST,):                      # 显式清空「上次探针」，不靠环境干净
+    st0.meta_set(k, '')
+gw = Gateway(st0, probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')          # 只切模式，一次都不探
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('AGE', st['probe_age'])
+print('STANDING', st['standing'])
+" > /tmp/mode.never.out 2>&1
+grep -qx "STALE True" /tmp/mode.never.out && grep -qx "AGE None" /tmp/mode.never.out \
+  && grep -qx "STANDING False" /tmp/mode.never.out \
+  && ok "12.4 从没探过 = 过期（age=null，auto 不自持）—— 「不知道」不长成「知道而且通」" \
+  || bad "12.4 没探过被当成健康：$(cat /tmp/mode.never.out|tr '\n' ' ')"
+
+# 12.5 manual/off 的自持**不靠探针**：那是设计（执行臂缺席也照常干活），
+#      不许被这一轮的新判据连坐。没有这条，一个「全返回 false」的实现也能过 12.2。
+GATEWAY_DB="${TMPDB}.staleself" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+st0 = Store()
+st0.meta_set(M.K_LAST, '')
+gw = Gateway(st0, probe=lambda: (False, '断了'))
+gw.mode_switch('manual', actor='t')
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+" > /tmp/mode.staleself.out 2>&1
+grep -qx "STALE True" /tmp/mode.staleself.out && grep -qx "STANDING True" /tmp/mode.staleself.out \
+  && ok "12.5 manual 下结论过期也照常自持（自持不来自探针，来自「这模式本来就不依赖上游」）" \
+  || bad "12.5 新判据把 manual 的自持连坐了：$(cat /tmp/mode.staleself.out|tr '\n' ' ')"
+
+# 12.6 库里的探针时间是个脏值 → 当过期（安全侧），但不许让 status() 抛错。
+#      一个脏值把看板打成 500，人就只能去翻库了 —— 那是最不该发生的一种。
+GATEWAY_DB="${TMPDB}.staledirty" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+gw.store.meta_set(M.K_LAST, '{\"ok\": true, \"at\": \"昨天\"}')
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+" > /tmp/mode.staledirty.out 2>&1
+grep -qx "STALE True" /tmp/mode.staledirty.out && grep -qx "STANDING False" /tmp/mode.staledirty.out \
+  && ok "12.6 探针时间是脏值 → 按过期算（安全侧），且 status() 不因此抛错" \
+  || bad "12.6 脏时间把结论判成有效/把看板打崩：$(cat /tmp/mode.staledirty.out|tr '\n' ' ')"
+
+# 12.7 页面这一行必须是活的：过期要看得见。写死一句「通」的话，
+#      运维会以为执行臂刚验过（第 10 组 10.15 抓的是同一类死文案）。
+GATEWAY_DB="${TMPDB}.stalepage" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+from admin.subpages.mode import build
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+raw = json.loads(gw.store.meta_get(M.K_LAST, '{}'))
+raw['at'] = raw['at'] - M.PROBE_STALE_SEC - 60
+gw.store.meta_set(M.K_LAST, json.dumps(raw))
+st = gw.mode.status()
+blks = build({'mode': {'ok': True, 'mode': st}})
+txt = json.dumps(blks, ensure_ascii=False)
+row = [r for b in blks for x in b.get('blocks', []) if x.get('kind') == 'table'
+       for r in x['rows'] if r[0] == '执行臂探针']
+print('HAS_WARN', '探针结论过期' in txt)
+print('ROW_MARKED', bool(row) and '过期' in row[0][1])
+" > /tmp/mode.stalepage.out 2>&1
+grep -qx "HAS_WARN True" /tmp/mode.stalepage.out && grep -qx "ROW_MARKED True" /tmp/mode.stalepage.out \
+  && ok "12.7 管理台把「结论已过期」显式标出来（页面不许比机器乐观）" \
+  || bad "12.7 页面看着一切正常、其实什么都不知道：$(cat /tmp/mode.stalepage.out|tr '\n' ' ')"
 
 echo ""
 echo "=========================================="

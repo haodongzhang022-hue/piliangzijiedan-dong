@@ -96,6 +96,11 @@ K_LAST = "mode.last_probe"     # 上次探针结果（JSON）
 K_TICK = "mode.tick_after"     # 自动探针间隔（秒，跟着状态走）
 K_TICKED = "mode.ticked_at"    # 上次自动探针的时刻（节流用）
 
+#: 探针结论的保质期（秒）。见 `freshness()`：过了这个时长，`last_probe` 是**旧账**。
+#: 取 300 而不是 60：探测本来就是「请求驱动 + 节流」，一个没人访问的网关
+#: 十分钟不探是正常的，不该天天喊旧。喊得太勤的告警等于没有告警。
+PROBE_STALE_SEC = 300.0
+
 
 def trip_after(store=None):
     """连续失败多少次触发自动降级。
@@ -159,6 +164,32 @@ def needs_tick(store, now=None):
     except (TypeError, ValueError):
         last = 0.0
     return (time.time() if now is None else now) - last >= sec
+
+
+def freshness(last, now=None):
+    """上一次探针结论**还算不算数**。
+
+    这件事原先没人管：`status()` 会原样报出最后一次探针的 `ok`，而它可能是
+    三天前的。于是 `standing` 会在 `auto` 下**永远**报 `true` —— 凭一条早就不成立
+    的旧结论。这正是本仓反复踩过的形状：**结论对 ≠ 结论还有效**。
+
+    返回 `{"at", "age", "stale"}`：
+        at     探针时间（float，0 = 从没探过）
+        age    距现在几秒（None = 从没探过）
+        stale  True = 这条结论已经过期，不许拿它说「执行臂现在通」
+
+    **过期只改「现在通不通」的说法，不改「当时降没降」**：那两次连续失败的账
+    是真的，瞒着人只会让人在一条已经不可靠的结论上继续做决定。
+    """
+    at = last.get("at") if isinstance(last, dict) else None
+    try:
+        at = float(at or 0)
+    except (TypeError, ValueError):
+        at = 0.0
+    if at <= 0:
+        return {"at": 0.0, "age": None, "stale": True}
+    age = max(0.0, (time.time() if now is None else now) - at)
+    return {"at": at, "age": age, "stale": age > PROBE_STALE_SEC}
 
 
 def _b(v):
@@ -355,6 +386,9 @@ class ModeRuntime:
         替代那个「先占位」想解决的惊群问题。
         """
         if not may_tick(self.get(), self.store):
+            # 没探就不许让旧结论继续冒充现状：标记**什么时候探的**，
+            # 让 `status()` 自己算出「这条结论过期了没」。这里不改任何判定
+            # 结果，只保证事实不被藏起来。
             return None
         with self._tick_lock:
             # 拿到锁再判一次：排队期间前一个持锁者可能刚探完，这一发就该作废。
@@ -417,6 +451,7 @@ class ModeRuntime:
         manual 下探针失败不该攒计数——否则人在 manual 干活，回头一开 auto
         就被历史欠账立刻弹下来（那种「开了就坏」最难解释）。
         """
+
         with self._lock:
             mode = self.get()
             try:
@@ -502,6 +537,7 @@ class ModeRuntime:
             last = json.loads(self.store.meta_get(K_LAST, "{}") or "{}")
         except Exception:  # noqa: BLE001
             last = {}
+        fresh = freshness(last)
         # `degraded` = 「这是机器降下来的，且**没有被人确认过**」。
         #
         # 两个坑都在这一行里堵：
@@ -528,9 +564,20 @@ class ModeRuntime:
             "trip_after": trip_after(self.store),
             "tick_after": tick_interval(self.store),
             "last_probe": last,
+            # 探针结论的新鲜度（见 `freshness()`）。字段名直接叫 `probe_stale`，
+            # 是为了让人在页面上**先看到「这条结论过期了」**，而不是先看到
+            # 一个 `ok: true`。旧账不标出来，它就会一直冒充现状。
+            "probe_stale": fresh["stale"],
+            "probe_age": fresh["age"],
+            "probe_at": fresh["at"],
             # 「这个模式能不能自己站着」——一句话回答 Issue #37 的核心诉求：
             # 上游不能用的时候，本仓这边还转不转。
-            "standing": mode in SELF_CONTAINED or bool(last.get("ok")),
+            #
+            # `auto` 的自持性**只能**由一条不过期的探针结论支撑：`auto` 等于
+            # 「把派活的活交给执行臂」，而它是否还活着，除了探针没人知道。
+            # 过期还报 true，就是拿旧结论给现状作保。
+            "standing": (mode in SELF_CONTAINED
+                         or (bool(last.get("ok")) and not fresh["stale"])),
             "note": ("auto 依赖外部执行臂；manual/off 自持，执行臂缺席照常可用。"
                      "降级只降不升：恢复要人点头。"),
             # 通知出口的状态。**不带地址**（连脱敏后的也不带）：
