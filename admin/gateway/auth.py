@@ -209,7 +209,9 @@ def signing_status(headers, store=None, method="GET", path="/", body=None,
                     "key_id": parsed["key_id"],
                     "detail": {"hint": "没有库连接，无法验 agent 签名"}}
         agent = store.get_agent(aid)
-        stored = (agent or {}).get("signing_key") or ""
+        # agent 行是**脱敏投影**（`Store._agent_row()` 读出来就摘掉哈希，
+        # 只留 `has_signing_key`），签名密钥要按 id 单独取，别从那一行里拿。
+        stored = store.get_signing_hash(aid) if agent else ""
         if not agent or not stored:
             return {"present": True, "ok": False, "reason": "unknown_key_id",
                     "key_id": parsed["key_id"],

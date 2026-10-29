@@ -679,20 +679,23 @@ class Gateway:
             raise GatewayError("凭据不符", code=401)
 
 
-def _redact_agent(a, store):
+def _redact_agent(a, store=None):
     """把 agent 行里的**哈希**换成「有没有 + 指纹」。
 
     脱敏是**白名单式**的：只摘掉已知的敏感列，其余原样出去。
     黑名单式（「猜哪些是敏感字段」）迟早漏一个新的。
+
+    摘列这一步已经收在 `Store._agent_row()`（读出来就摘，三条返回路径共用），
+    这里只把「有没有」的答案翻译成对外形状 —— 挂在新路径上也不会再漏哈希。
+    `store` 参数留着是为了不惊动既有调用方。
     """
     a = dict(a)
     a.pop("secret", None)          # 明文（本不该在这，兜一层）
     a.pop("signing_key", None)     # 哈希：offline-crack 的对象
     fp = a.pop("secret_fp", "") or ""
-    aid = a.get("agent_id")
     a["credential"] = {
-        "has_secret": bool(store.get_secret_hash(aid)) if aid else False,
-        "has_signing_key": bool(store.get_signing_hash(aid)) if aid else False,
+        "has_secret": bool(a.pop("has_secret", False)),
+        "has_signing_key": bool(a.pop("has_signing_key", False)),
         "secret_fp": fp,
     }
     return a

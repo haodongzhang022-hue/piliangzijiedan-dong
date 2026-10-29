@@ -664,6 +664,32 @@ _leak = [k for k, v in ((b2 or {}).get("agent") or {}).items() if _has_hash(v)]
 check(s2 == 200 and (b2 or {}).get("idempotent") is True and not _leak,
       "12.16 幂等注册不泄凭据哈希（重复注册不该白拿一份爆破对象）",
       f"idempotent={(b2 or {}).get('idempotent')} 泄漏字段={_leak}")
+# 12.16b 脱敏后的 `has_secret` 必须判**这一列是不是一把可用的钥匙**，
+#        不是「这一列是不是非空」。老库里的明文行（早期版本直接存明文）非空、
+#        但拿它做 `X-Agent-Secret` 认证一定失败（`verify_secret` 只认 `salt$sha256`）——
+#        报成「还在」等于把「这把钥匙能不能用」答反了，而 12.16 只看有没有
+#        `$哈希` 形态的值，答反了照样绿。
+#        做法：把库里那行的凭据改回明文，看脱敏字段会不会跟着变。
+_dup_id = ((b2 or {}).get("agent") or {}).get("agent_id") \
+    or ((b or {}).get("agent") or {}).get("agent_id")
+import sqlite3  # 下面要直接改库：脱敏字段的判据得跟着库变
+_con = sqlite3.connect(os.environ["GATEWAY_DB"])
+_row = _con.execute("SELECT agent_id,secret FROM agents WHERE name='dup-probe'").fetchone()
+_con.execute("UPDATE agents SET secret=? WHERE agent_id=?",
+             ("ak_plain_1234567890", _row[0]))
+_con.commit(); _con.close()
+s, b = call("GET", f"/api/v1/agents/{_dup_id}")
+_cred = ((b or {}).get("agent") or {}).get("credential") or {}
+check(s == 200 and _cred.get("has_secret") is False,
+      "12.16b 明文行报 has_secret=false（要问「是不是可用哈希」，不是「非空」）",
+      f"status={s} has_secret={_cred.get('has_secret')!r} body={str(b)[:160]}")
+_con = sqlite3.connect(os.environ["GATEWAY_DB"])
+_con.execute("UPDATE agents SET secret=? WHERE agent_id=?", (_row[1], _row[0]))
+_con.commit(); _con.close()
+s, b = call("GET", f"/api/v1/agents/{_dup_id}")
+check(s == 200 and (((b or {}).get("agent") or {}).get("credential") or {}).get("has_secret") is True,
+      "12.16c 改回哈希后 has_secret 回 true（这条判据跟着库变，不是恒假）",
+      str(((b or {}).get("agent") or {}).get("credential")))
 
 # 12.17 批量报告里 **created 不留明文**，凭据单独一栏。
 #      批量报告会进日志、看板、issue；`created` 是报告不是交付。
