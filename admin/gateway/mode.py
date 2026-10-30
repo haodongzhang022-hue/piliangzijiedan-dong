@@ -44,6 +44,20 @@ Issue #37 那句：「他不能用的时候，也能正常架构师使用。」
 （默认 60 秒，0 = 关掉）。仍然不是「定时器」：没有请求来 = 没有降级判定，
 真无人值守要配 cron 打 `/api/v1/mode/probe`（见 docs/MODE-SWITCH.md §8）。
 
+## 响了要有人听见：通知出口
+
+降级写进审计和看板还不够 —— 审计要人翻、看板要人开，执行臂半夜挂了照样
+挂到第二天早上。所以 `Notifier`（`notify.py`）在**状态真的变**时发一条 webhook：
+
+    auto → manual（自动降级）   发 `mode.trip`
+    重新切回 auto              发 `mode.recover`
+    人工切到 manual / off      发 `mode.stop`（主动停，不是坏了）
+
+三件事刻意如此：**通知失败不改判定**（报警器坏了不等于保护该关掉）、
+**同一次事件不发第二遍**（去重 key = 事件 + 结果模式）、
+**地址脱敏后才落库**（webhook URL 常带 token，而 `/mode` 是 operator 能读的、
+审计是 append-only 的）。没配 `GATEWAY_NOTIFY_URL` 就是不通知，不假装发过。
+
 ## 探针是注入的，不是写死的
 
 `ModeRuntime(probe=fn)`：`fn()` 返回 `(ok: bool, detail: str)`。
@@ -54,6 +68,8 @@ import json
 import os
 import threading
 import time
+
+from . import notify as _notify
 
 #: `auto` 依赖外部执行臂；`manual` / `off` 谁都不依赖。
 MODES = ("auto", "manual", "off")
@@ -80,6 +96,59 @@ K_LAST = "mode.last_probe"     # 上次探针结果（JSON）
 K_TICK = "mode.tick_after"     # 自动探针间隔（秒，跟着状态走）
 K_TICKED = "mode.ticked_at"    # 上次自动探针的时刻（节流用）
 
+#: 探针结论的保质期（秒）。见 `freshness()`：过了这个时长，`last_probe` 是**旧账**。
+#: 取 300 而不是 60：探测本来就是「请求驱动 + 节流」，一个没人访问的网关
+#: 十分钟不探是正常的，不该天天喊旧。喊得太勤的告警等于没有告警。
+PROBE_STALE_SEC = 300.0
+
+
+def _env_int(name):
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def config_source(store=None):
+    """配置**从哪儿来的**。三个开关各说一句，不合成一个 `"env"`。
+
+    这件事原先没人管：`trip_after()` 是「env 优先，其次库」，看起来讲道理，
+    实际效果是**运维在 CLI 上改的值会被一个没人记得的 env 静默盖掉**，
+    而 `--mode-trip-after` 的报告只说了「env 存在时优先」，没说「现在正在被盖」。
+
+    发现它的代价很具体：调阈值调了三次「怎么不生效」，最后才想到 env。
+    这类问题的修法不是「去掉 env 优先级」（部署侧确实需要 env），
+    而是**让覆盖这件事说出来** —— 状态里带一个 `config_source`，
+    值读的是库、而 env 也设着的时候，页面和 CLI 都能直接看见。
+
+    返回 `{键: {"effective", "from", "db", "env", "shadowed"}}`。
+    """
+    out = {}
+    for key, env_name, getter in (
+            (K_TRIP, "GATEWAY_MODE_TRIP_AFTER", trip_after),
+            (K_TICK, "GATEWAY_MODE_TICK_SEC", tick_interval)):
+        dbv = (store.meta_get(key, "") or "").strip() if store is not None else ""
+        envv = (os.environ.get(env_name) or "").strip()
+        if envv:
+            src = "env"
+        elif dbv:
+            src = "db"
+        else:
+            src = "default"
+        out[key] = {
+            "effective": getter(store),
+            "from": src,
+            "db": dbv,
+            "env": envv,
+            # 「库里有值、但被 env 盖着」—— 就是那种调了不生效的情形。
+            "shadowed": bool(dbv and envv and dbv != envv),
+            "env_name": env_name,
+        }
+    return out
+
 
 def trip_after(store=None):
     """连续失败多少次触发自动降级。
@@ -87,6 +156,9 @@ def trip_after(store=None):
     环境变量优先（部署侧能调），其次库里（运维在接口上改的），最后默认 3。
     **不允许 0**：0 或负数等于关掉保护，而「关掉保护」和「保护没触发」长得一样，
     这是最不该静默发生的一种配置。
+
+    env 盖住库里那个值的时候，`config_source()` 会报 `shadowed: true`，
+    状态里也带着 —— 优先级保留，但**不再静默**。
     """
     raw = (os.environ.get("GATEWAY_MODE_TRIP_AFTER") or "").strip()
     if not raw and store is not None:
@@ -145,6 +217,32 @@ def needs_tick(store, now=None):
     return (time.time() if now is None else now) - last >= sec
 
 
+def freshness(last, now=None):
+    """上一次探针结论**还算不算数**。
+
+    这件事原先没人管：`status()` 会原样报出最后一次探针的 `ok`，而它可能是
+    三天前的。于是 `standing` 会在 `auto` 下**永远**报 `true` —— 凭一条早就不成立
+    的旧结论。这正是本仓反复踩过的形状：**结论对 ≠ 结论还有效**。
+
+    返回 `{"at", "age", "stale"}`：
+        at     探针时间（float，0 = 从没探过）
+        age    距现在几秒（None = 从没探过）
+        stale  True = 这条结论已经过期，不许拿它说「执行臂现在通」
+
+    **过期只改「现在通不通」的说法，不改「当时降没降」**：那两次连续失败的账
+    是真的，瞒着人只会让人在一条已经不可靠的结论上继续做决定。
+    """
+    at = last.get("at") if isinstance(last, dict) else None
+    try:
+        at = float(at or 0)
+    except (TypeError, ValueError):
+        at = 0.0
+    if at <= 0:
+        return {"at": 0.0, "age": None, "stale": True}
+    age = max(0.0, (time.time() if now is None else now) - at)
+    return {"at": at, "age": age, "stale": age > PROBE_STALE_SEC}
+
+
 def _b(v):
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
@@ -193,6 +291,18 @@ class ModeRuntime:
         # 跨线程仍会排队，行为不够直白 —— 分开写更清楚。
         self._tick_lock = threading.Lock()
         self._probe = probe or self._default_probe
+        # 通知出口（`notify.py`）：降级/恢复时**状态真的变了**才发一条。
+        # 机制仍在旁路：`emit()` 吞掉一切异常，通知坏了不影响判定。
+        self.notifier = _notify.Notifier(self.store)
+
+    def _notify(self, event, mode_state, detail="", actor="mode"):
+        """发通知的**唯一**入口。吞异常是必须的：这里是主路（判定）调旁路（通知），
+        方向不能反过来 —— 报警器打不通就让 `auto` 不降级，等于把「报警坏了」
+        变成「保护关掉了」。"""
+        try:
+            return self.notifier.emit(event, mode_state, detail=detail, actor=actor)
+        except Exception:  # noqa: BLE001
+            return {"sent": False, "skipped": "notify 自身抛错"}
 
     # ---------------- 状态读写 ----------------
     def get(self):
@@ -219,6 +329,17 @@ class ModeRuntime:
                 self.store.meta_set(K_STREAK, "0")
             self.store.audit(actor or "operator", "mode.switch", m,
                              {"from": before, "to": m, "reason": reason})
+        # 通知只在「自动派单这个能力的状态变了」时发，不是每次切模式都发：
+        # auto → manual/off 是「有人主动把它关了」，auto ← 其他是「恢复了」。
+        # manual ↔ off 之间来回切跟执行臂没关系，不该吵人。
+        if before == m:
+            pass
+        elif m == "auto":
+            self._notify("mode.recover", m, detail=reason or "已切回 auto（有人点头）",
+                         actor=actor or "operator")
+        elif before == "auto":
+            self._notify("mode.stop", m, detail=reason or f"已从 auto 主动切到 {m}",
+                         actor=actor or "operator")
         return self.status()
 
     # ---------------- 探针 ----------------
@@ -316,6 +437,9 @@ class ModeRuntime:
         替代那个「先占位」想解决的惊群问题。
         """
         if not may_tick(self.get(), self.store):
+            # 没探就不许让旧结论继续冒充现状：标记**什么时候探的**，
+            # 让 `status()` 自己算出「这条结论过期了没」。这里不改任何判定
+            # 结果，只保证事实不被藏起来。
             return None
         with self._tick_lock:
             # 拿到锁再判一次：排队期间前一个持锁者可能刚探完，这一发就该作废。
@@ -378,6 +502,7 @@ class ModeRuntime:
         manual 下探针失败不该攒计数——否则人在 manual 干活，回头一开 auto
         就被历史欠账立刻弹下来（那种「开了就坏」最难解释）。
         """
+
         with self._lock:
             mode = self.get()
             try:
@@ -414,6 +539,11 @@ class ModeRuntime:
             self.store.audit("auto-trip", "mode.trip", "manual",
                              {"from": "auto", "to": "manual", "streak": streak,
                               "trip_after": n, "detail": detail})
+            # 降级的**用处**在于让人知道它降了。审计和看板都要人去翻/开，
+            # 所以这一条必须能自己出网（`GATEWAY_NOTIFY_URL`）。
+            self._notify("mode.trip", "manual",
+                         detail=f"执行臂连续 {streak} 次不可用（阈值 {n}）：{detail}",
+                         actor="auto-trip")
             return {"ok": False, "detail": detail, "kind": kind,
                     "mode": "manual", "tripped": True, "streak": streak,
                     "trip_after": n,
@@ -458,6 +588,7 @@ class ModeRuntime:
             last = json.loads(self.store.meta_get(K_LAST, "{}") or "{}")
         except Exception:  # noqa: BLE001
             last = {}
+        fresh = freshness(last)
         # `degraded` = 「这是机器降下来的，且**没有被人确认过**」。
         #
         # 两个坑都在这一行里堵：
@@ -483,10 +614,27 @@ class ModeRuntime:
             "fail_streak": self._streak(),
             "trip_after": trip_after(self.store),
             "tick_after": tick_interval(self.store),
+            # 「这个值是从哪来的」——见 `config_source()`：
+            # env 盖住库里那个值时必须说出来，否则「调了不生效」只能靠猜。
+            "config_source": config_source(self.store),
             "last_probe": last,
+            # 探针结论的新鲜度（见 `freshness()`）。字段名直接叫 `probe_stale`，
+            # 是为了让人在页面上**先看到「这条结论过期了」**，而不是先看到
+            # 一个 `ok: true`。旧账不标出来，它就会一直冒充现状。
+            "probe_stale": fresh["stale"],
+            "probe_age": fresh["age"],
+            "probe_at": fresh["at"],
             # 「这个模式能不能自己站着」——一句话回答 Issue #37 的核心诉求：
             # 上游不能用的时候，本仓这边还转不转。
-            "standing": mode in SELF_CONTAINED or bool(last.get("ok")),
+            #
+            # `auto` 的自持性**只能**由一条不过期的探针结论支撑：`auto` 等于
+            # 「把派活的活交给执行臂」，而它是否还活着，除了探针没人知道。
+            # 过期还报 true，就是拿旧结论给现状作保。
+            "standing": (mode in SELF_CONTAINED
+                         or (bool(last.get("ok")) and not fresh["stale"])),
             "note": ("auto 依赖外部执行臂；manual/off 自持，执行臂缺席照常可用。"
                      "降级只降不升：恢复要人点头。"),
+            # 通知出口的状态。**不带地址**（连脱敏后的也不带）：
+            # 看板要知道的是「降级会不会有人知道」，不是「打哪个 URL」。
+            "notify": self.notifier.status(),
         }

@@ -23,6 +23,52 @@ import json
 import re
 
 
+#: 500 的措辞上限。**内部细节不上链路** —— 但「什么都没说」同样不可接受：
+#: 排障的人手里只有一个 500，他会去翻网关日志；那就得给他一个能翻到的把手，
+#: 所以回一个 `error_id`，原文只落审计（append-only，别人删不掉也不该看得到）。
+INTERNAL_DETAIL_MAX = 300
+
+
+def _internal_error(req, exc):
+    """未预期异常 → 500。**说「有个 id」，不说「是什么栈」。**
+
+    原先这里回的是 `f"{type(e).__name__}: {e}"` —— 一句 `RuntimeError: ...`
+    就把异常消息原样递给了调用方。异常消息里有什么是不确定的：
+    sqlite 的报错会带**库文件路径**，参数校验的报错会带**入参原文**，
+    第三方库的报错会带**它读到的环境变量**。有一条真实路径：把注册请求里
+    `secret` 传错类型，异常消息里就有那个明文 —— 于是「500 页面」成了一条泄漏面。
+
+    现在：响应只给 `error_id`（12 位）+ 一句人话；原文进审计
+    （`gateway.internal_error`）。审计是 operator 才能读的，而且它是 append-only 的
+    —— 泄漏面从「所有能发请求的人」收窄到「能读审计的人」。
+    """
+    import uuid as _uuid
+    eid = _uuid.uuid4().hex[:12]
+    name = type(exc).__name__
+    detail = f"{name}: {exc}"
+    if len(detail) > INTERNAL_DETAIL_MAX:
+        detail = detail[:INTERNAL_DETAIL_MAX] + "…"
+    ctx = req.get("ctx") or {}
+    store = ctx.get("store")
+    if store is not None:
+        try:
+            store.audit((ctx.get("principal") and
+                         getattr(ctx["principal"], "actor", "anonymous"))
+                        or "anonymous", "gateway.internal_error",
+                        req.get("path", ""),
+                        {"error_id": eid, "detail": detail,
+                         "method": req.get("method", "")})
+        except Exception:  # noqa: BLE001
+            pass   # 记不上账也要把 500 发出去：这是两条独立的失败
+    return Response(500, {
+        "ok": False,
+        "error": "网关内部错误（详情已记入审计，凭 error_id 查）",
+        "error_id": eid,
+        "error_type": name,
+        "hint": f"`python3 -m admin.gateway --audit --audit-limit 50` 里找 {eid}",
+    })
+
+
 class Response:
     def __init__(self, status=200, body=None, headers=None):
         self.status = status
@@ -121,8 +167,7 @@ class Router:
                     from .handlers import GatewayError
                     if isinstance(e, GatewayError):
                         return Response(e.code, e.to_dict())
-                    return Response(500, {"ok": False,
-                                          "error": f"{type(e).__name__}: {e}"})
+                    return _internal_error(req, e)
                 if isinstance(out, Response):
                     return out
                 return Response(200, out if out is not None else {})

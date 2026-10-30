@@ -195,3 +195,131 @@ new = ('        return {"ok": True, "checked": 0, "broken_at": None,'
        ' "reason": "", "head": ""}\n') + old
 open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
 PYM
+
+# ---------------------------------------------------------------------------
+# 组 16 的变异：密钥分级与出口脱敏。
+# 这一组的断言全是「某条返回路径**没有**带明文」——而「没带」是最好造假的形状：
+# 一个把输出抹空的实现也能全绿。所以下面每一发都配了反向约束
+# （交付不能丢、人话不能抹），单拆某一侧必须转红。
+# ---------------------------------------------------------------------------
+
+# 16.11 出口脱敏整个不生效（`scrub()` 原样返回）
+mutate "16.11 出口脱敏整个不生效" <<'PYM'
+p = "admin/gateway/redact.py"
+s = open(p, encoding="utf-8").read()
+old = '''    top = max((TIERS.get(a, 0) for a in allow), default=0)
+    if isinstance(obj, dict):'''
+new = '''    return obj
+    top = max((TIERS.get(a, 0) for a in allow), default=0)
+    if isinstance(obj, dict):'''
+if old not in s:
+    raise SystemExit("scrub 入口没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
+# 16.12 注册响应不再把 `agent` 栏过一遍脱敏（回到「报告 = 一把钥匙」）
+mutate "16.12 注册结果栏回到原样" <<'PYM'
+p = "admin/gateway/handlers.py"
+s = open(p, encoding="utf-8").read()
+old = '        return {"ok": True, "agent": _redact_agent(agent), "verdict": verdict,'
+new = '        return {"ok": True, "agent": agent, "verdict": verdict,'
+if old not in s:
+    raise SystemExit("注册返回没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
+# 16.13 盐出接口（`_redact_agent` 不再摘 `_signing_key_salt`）
+mutate "16.13 盐出接口" <<'PYM'
+p = "admin/gateway/handlers.py"
+s = open(p, encoding="utf-8").read()
+old = '    a.pop("_signing_key_salt", None)  # 盐：能拿去复算 HMAC，等于半个密钥\n'
+if old not in s:
+    raise SystemExit("摘盐那一行没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, "", 1))
+PYM
+
+# 16.13b 500 回显异常原文（回到 `f"{type(e).__name__}: {e}"`）
+mutate "16.13b 500 回显异常原文" <<'PYM'
+p = "admin/gateway/router.py"
+s = open(p, encoding="utf-8").read()
+old = '''    return Response(500, {
+        "ok": False,
+        "error": "网关内部错误（详情已记入审计，凭据 error_id 查）",'''
+old2 = '''    return Response(500, {
+        "ok": False,
+        "error": "网关内部错误（详情已记入审计，凭 error_id 查）",'''
+use = old if old in s else old2
+new = '''    return Response(500, {
+        "ok": False,
+        "error": detail,'''
+if use not in s:
+    raise SystemExit("500 响应形状没找到")
+open(p, "w", encoding="utf-8").write(s.replace(use, new, 1))
+PYM
+
+# 16.14 分级只看名字、不看值（于是任何未登记字段都按「人话」放行）
+mutate "16.14 分级不看值" <<'PYM'
+p = "admin/gateway/redact.py"
+s = open(p, encoding="utf-8").read()
+old = '''    if isinstance(value, str):
+        if PLAIN_SECRET_RE.search(value):
+            return "secret"'''
+new = '''    if False:
+        if PLAIN_SECRET_RE.search(value):
+            return "secret"'''
+if old not in s:
+    raise SystemExit("按值判那段没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
+# 16.15 业务层自限拆掉（路由层挡住的那一问，这里必须自己站住）
+mutate "16.15 业务层自限拆掉" <<'PYM'
+p = "admin/gateway/handlers.py"
+s = open(p, encoding="utf-8").read()
+old = '''        if principal is None:
+            return
+        aid = getattr(principal, "agent_id", None)'''
+new = '''        if principal is not None:
+            return
+        aid = getattr(principal, "agent_id", None)'''
+if old not in s:
+    raise SystemExit("_assert_message_owner 入口没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
+# 16.16 CLI 回到「默认打印明文」（`_out()` 不再脱敏）——13c.1/13c.3/13c.6 该转红
+mutate "16.16 CLI 默认打印明文" <<'PYM'
+p = "admin/gateway/__main__.py"
+s = open(p, encoding="utf-8").read()
+old = '''    reveal = _reveal() if allow_secret is None else bool(allow_secret)'''
+new = '''    reveal = True'''
+if old not in s:
+    raise SystemExit("_out 里的 reveal 判据没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
+# 16.17 明文打印不留痕（`cli.secret.reveal` 不落审计）——13c.5 该转红
+mutate "16.17 明文打印不留痕" <<'PYM'
+p = "admin/gateway/__main__.py"
+s = open(p, encoding="utf-8").read()
+old = '''    try:
+        gw.store.audit("cli", "cli.secret.reveal", str(subject),'''
+new = '''    try:
+        return
+        gw.store.audit("cli", "cli.secret.reveal", str(subject),'''
+if old not in s:
+    raise SystemExit("_audit_reveal 的方法体没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM
+
+# 16.18 出口中间件没挂上（`scrub_egress` 不注册）——16.17a 该转红
+mutate "16.18 出口扫描没接上" <<'PYM'
+p = "admin/gateway/api.py"
+s = open(p, encoding="utf-8").read()
+old = '''    @r.middleware
+    def scrub_egress(req, nxt):'''
+new = '''    def scrub_egress(req, nxt):'''
+if old not in s:
+    raise SystemExit("scrub_egress 注册点没找到")
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PYM

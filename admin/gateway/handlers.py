@@ -10,6 +10,7 @@ import time
 from . import auth as _auth  # noqa: E402
 from . import mode as _mode  # noqa: E402
 from . import rules as _rules  # noqa: E402
+from . import redact as _redact  # noqa: E402
 from . import safety as _safety  # noqa: E402
 from .store import Store
 
@@ -166,7 +167,10 @@ class Gateway:
                                         sub.get("match") or {})
             self.store.audit(actor, "agent.subscribe", agent["agent_id"],
                              {"event_type": sub.get("event_type", "*")})
-        return {"ok": True, "agent": agent, "verdict": verdict,
+        # `agent` 这一栏是**注册结果**（进日志/进看板/被贴进 issue 的那一份），
+        # 所以它不带明文；明文只在并行的 `credential` 里出现一次。
+        # 早先两栏共用同一份行，于是「一张注册报告」= 一把钥匙 —— 见 §6。
+        return {"ok": True, "agent": _redact_agent(agent), "verdict": verdict,
                 "credential": _credential_payload(agent)}
 
     def batch_plan(self, requests, dry_run=True, actor="operator"):
@@ -450,7 +454,34 @@ class Gateway:
                          {"mode": self.mode.get(),
                           "reason": "模式为 off：派单停摆（含存量投递）"})
 
-    def pull(self, agent_id, limit=50, secret=None):
+    def _assert_message_owner(self, principal, agent_id):
+        """业务层的自限兜底：**消息属于谁，只有本人能动**。
+
+        路由层已经用 `agent_or_operator` + `self_scoped` 挡过一次（agent 只能动
+        自己那条路径），但那只挡「路径里的 agent_id」。`ack` 的第二问是
+        「这条 **msg_id** 归不归你」—— 那件事路由层看不见，因为它不读消息表。
+
+        所以这里补一层，判据用**认证主体**而不是调用参数：
+        传 `principal=None` 时（CLI 直调 / 老调用方）放行，保持既有语义 ——
+        认证不该在业务层被悄悄发明出来，但**已经有身份时**必须用上。
+
+        为什么 operator 也判：`operator` 能读全部消息（治理面），但
+        「替别的 agent 确认它那句活干完了」是**写别人的账**。能做不等于该做，
+        而且做错了没有任何痕迹能区分「agent 自己确认的」和「operator 代确认的」
+        —— 除非这里就挡掉。要代确认请走 operator 的显式入口（本轮没加，
+        因为还没有真实的用法；加之前先把「代确认」这件事本身设计清楚）。
+        """
+        if principal is None:
+            return
+        aid = getattr(principal, "agent_id", None)
+        if not aid:
+            return          # operator / master / anonymous：不是 agent 平面，不在此判
+        if aid != agent_id:
+            raise GatewayError(
+                f"只能操作自己的消息：路径 agent={agent_id}，当前身份 agent={aid}",
+                code=403, extra={"target": agent_id, "self": aid})
+
+    def pull(self, agent_id, limit=50, secret=None, principal=None):
         """agent 主动拉自己的待投消息（pull 模式，长轮询的简化版）。
 
         `off` 下不投：返回 0 条 + `blocked: true`，不是 404 也不是 423 ——
@@ -458,6 +489,7 @@ class Gateway:
         以为是它自己出错了。
         """
         self._auth(agent_id, secret)
+        self._assert_message_owner(principal, agent_id)
         mode = self.mode.get()
         if mode == "off":
             # 恢复指令按**当前模式**生成：off 下说「切 manual」是对的，
@@ -474,7 +506,7 @@ class Gateway:
         return {"ok": True, "messages": queued, "count": len(queued)}
 
     def ack(self, agent_id, msg_id, ok=True, note="", secret=None,
-            actor="agent"):
+            actor="agent", principal=None):
         """确认消息。**`off` 下不拦**，这是刻意的：
 
         消息是被 `off` 之前拉走的，那时它已经在 agent 手里干活了。
@@ -482,14 +514,27 @@ class Gateway:
         事后谁都说不清哪些做完了 —— 停摆要停的是**新的**活，不是把账搅浑。
         """
         self._auth(agent_id, secret)
+        self._assert_message_owner(principal, agent_id)
         m = self.store.get_message(msg_id)
         if not m or m["agent_id"] != agent_id:
             raise GatewayError("消息不存在或不属于该 agent", code=404)
         st = "acked" if ok else "failed"
         m = self.store.set_message_status(msg_id, st)
+        # 「谁确认的」要能一眼看出是否是本人。
+        #
+        # `on_behalf` 只在**不是消息主人**（operator 代确认）时出现：
+        # 以后要查「这条活到底是谁说干完的」，两句话的修法完全不同 ——
+        # 是 agent 自己确认错了，还是治理面替它按了确认键。
+        # 不记这个字段的话，审计里两条记录长得一模一样（`actor` 分别是
+        # `agent:agt_x` 和 `operator`，但得知道消息归谁才能读出差别）。
+        on_behalf = bool(principal is not None
+                         and getattr(principal, "agent_id", None) is None
+                         and getattr(principal, "level", 0) >= _auth.LEVELS["master"])
         self.store.audit(actor, "message.ack", msg_id,
-                         {"ok": ok, "note": note, "agent_id": agent_id})
-        return {"ok": True, "message": m}
+                         {"ok": ok, "note": note, "agent_id": agent_id,
+                          **({"on_behalf_of": agent_id} if on_behalf else {})})
+        return {"ok": True, "message": m,
+                **({"on_behalf_of": agent_id} if on_behalf else {})}
 
     def messages(self, agent_id=None, status=None, limit=100):
         return {"ok": True, "messages": self.store.list_messages(agent_id, status, limit)}
@@ -529,7 +574,13 @@ class Gateway:
             raise GatewayError(str(e), code=422,
                                extra={"modes": list(_mode.MODES),
                                       "hint": "mode auto|manual|off"})
-        st["probe"] = self.mode.probe(note_only=True)
+        # 这里**不跑探针**。原先跑了一次（`note_only=True`），本意是「顺手告诉你
+        # 执行臂通不通」，代价却比那点方便大：切一次模式就会落一条「刚探过」的
+        # 结论，于是 `standing` / `probe_stale` 被这次顺带动作刷新成「现在的」——
+        # 而没人真的去验过执行臂。这正是 `freshness()` 要防的那种事
+        # （「结论对 ≠ 结论还有效」），不能一边立判据一边自己造假结论。
+        # 要体检有专门的入口：CLI `--mode-probe`、`POST /api/v1/mode/probe`、
+        # 页面「体检一次」、以及请求路径上的 `tick()`。
         return {"ok": True, "mode": st}
 
     def mode_probe(self, actor="operator"):
@@ -618,6 +669,27 @@ class Gateway:
                 "note": ("未设密钥时链用公开常量算：能抓到无意/不会重算的改动，"
                          "抓不到「改完把每行哈希重算一遍」的人。生产环境应当设置。"),
             },
+            # 密钥分级（Issue #37）：**「钥匙现在放在哪一级」要能被读出来**。
+            # 这一栏回答的是管理侧那一问：「模拟的钥匙也不能到处传播」——
+            # 传播面不是靠一句纪律，是靠「哪些出口允许到哪一级」这张表。
+            "key_tiers": {
+                "tiers": dict(_redact.TIERS),
+                "fields": {t: sorted(k for k, v in _redact.FIELD_TIER.items()
+                                     if v == t)
+                           for t in _redact.TIERS},
+                "unregistered": "未登记字段按**值**判：值是明文密钥形状即抹；否则放行",
+                "plaintext_shape": _redact.PLAIN_SECRET_RE.pattern,
+                "exits": {
+                    "http.agent": "public + internal（明文只在签发响应一次）",
+                    "http.batch.created": "public + internal",
+                    "http.batch.credentials": "secret（交付栏，不进日志）",
+                    "cli.default": "public + internal",
+                    "cli.--reveal-secrets": "secret（落一条 cli.secret.reveal 审计）",
+                    "audit": "从不含明文（append-only，删不掉）",
+                },
+                "note": ("明文只存在于「签发的那一次响应」；轮换与吊销都会让上一把"
+                         "当场失效。CLI 默认不打印明文，因为终端会进 shell 历史 / CI 日志。"),
+            },
             # 模式开关的态势：**「开着」和「该开却没开」不能长得一样**。
             # `standing` 回答 Issue #37 那句「他不能用的时候也能正常用」：
             # manual/off 自持，auto 才依赖执行臂。
@@ -679,23 +751,31 @@ class Gateway:
             raise GatewayError("凭据不符", code=401)
 
 
-def _redact_agent(a, store):
-    """把 agent 行里的**哈希**换成「有没有 + 指纹」。
+def _redact_agent(a, store=None, allow=("public", "internal")):
+    """把 agent 行整理成**对外的形状**，再按出口档位过一遍 `redact.scrub()`。
 
-    脱敏是**白名单式**的：只摘掉已知的敏感列，其余原样出去。
-    黑名单式（「猜哪些是敏感字段」）迟早漏一个新的。
+    两道各自独立，因为防的不是同一件事：
+
+    ① 形状：哈希/明文换成「有没有 + 指纹」（`credential` 子对象）。
+       这一步在 `Store._agent_row()` 已经摘过一次，这里再摘是**兜底**——
+       不是不信任它，而是「摘过一次」这件事曾经在幂等注册分支上失效过。
+    ② 档位：`redact.scrub()` 是**白名单**（`FIELD_TIER` 没登记的字段按 secret 处理），
+       默认 `public+internal`。想放明文出去必须显式写 `allow=(..., "secret")`，
+       于是「放宽」在代码里是一处看得见的字样，而不是少了一行 `pop`。
+
+    `store` 参数留着是为了不惊动既有调用方。
     """
     a = dict(a)
     a.pop("secret", None)          # 明文（本不该在这，兜一层）
     a.pop("signing_key", None)     # 哈希：offline-crack 的对象
+    a.pop("_signing_key_salt", None)  # 盐：能拿去复算 HMAC，等于半个密钥
     fp = a.pop("secret_fp", "") or ""
-    aid = a.get("agent_id")
     a["credential"] = {
-        "has_secret": bool(store.get_secret_hash(aid)) if aid else False,
-        "has_signing_key": bool(store.get_signing_hash(aid)) if aid else False,
+        "has_secret": bool(a.pop("has_secret", False)),
+        "has_signing_key": bool(a.pop("has_signing_key", False)),
         "secret_fp": fp,
     }
-    return a
+    return _redact.scrub(a, allow=allow)
 
 
 def _match_payload(match, payload):

@@ -195,12 +195,28 @@ def evaluate(req, rules=None, existing=None):
         limits = dict(limits)
         # 限流：批内超量 → 降级为 pending（不是拒，是等）
         if existing is not None and "max_agents" in limits:
-            n = sum(1 for a in existing if a.get("project") == req.get("project"))
-            if n >= limits["max_agents"]:
+            # 计数口径必须和**幂等键**一致，两者曾经不一致：
+            # 幂等按全局 `name` 判（重跑同一批不该造出重复身份），
+            # 而这里按 `project` 数人头 —— 于是「同名跨项目」的重跑会先被
+            # 判成「已达上限」，再走进幂等分支被报成 `idempotent`。
+            # 两个口径各说各的，`max_agents` 就永远算不准。
+            #
+            # 现在按「**身份**」数：一个 (project, name) 是一个名额。
+            # 同名不同项目本来就该各占一个 —— 它们是两个不同的身份。
+            # 重跑同一批时 (project, name) 全都撞上既有行，不新增名额，
+            # 于是「重放」不会再被上限挡在门外。
+            seen = {(a.get("project"), a.get("name")) for a in existing}
+            n = len(seen)
+            # 幂等重放**不占新名额**：这条请求的 (project, name) 已经在表里了，
+            # 它写下去不会让注册表变大，所以上限对它没有意义。
+            # 不豁免的话，「重跑同一条批量注册」会在注册表刚好满额时被判 degraded，
+            # 报出来的理由是「已达上限」—— 而实际发生的事是「什么都没新增」。
+            already = (req.get("project"), req.get("name")) in seen
+            if n >= limits["max_agents"] and not already:
                 return {
                     "admit": True, "state": "pending", "degraded": True,
                     "rule": r.get("id"),
-                    "reason": f"项目 {req.get('project')} 已达上限 "
+                    "reason": f"注册表已有 {n} 个身份，达上限 "
                               f"{limits['max_agents']}，降级为待验",
                     "limits": limits, "stages": stages,
                     "state_normalized": False,

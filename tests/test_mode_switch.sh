@@ -15,6 +15,8 @@
 #   9 口径一致          off 真的停摆（含存量投递）；reset 之后不再假装「刚降下来」；探针分得清本机
 #  10 挂上去了吗        第 8 组验的是 `tick()` 这个方法；这组验**请求路径真的调了它**，
 #                       且调用点在 signature 之后、authorize 之前（顺序也是行为）
+#  11 响了有人听见吗    降级/恢复真的会自己出网；通知失败不改判定；地址脱敏
+#  12 旧结论不冒充现状  探针结果有保质期：过期的「通」不许给现状作保（结论对 ≠ 还有效）
 # 探针是**注入的**（假探针），所以「降级」可被验证，不用等真故障。
 # 无需网络、无需上游 local-agent。
 # ============================================================
@@ -844,6 +846,477 @@ grep -qx "OFF_PROBE_KIND off" /tmp/mode.offprobe.out \
   && ok "10.18 off 下 cron 打 /mode/probe 也不拨上游，且如实自报 kind=off（不是假装探过）" \
   || bad "10.18 off 下 /mode/probe 仍拨了上游 / 或不说自己为什么没探：$(cat /tmp/mode.offprobe.out|tr '\n' ' ')"
 
+
+echo ""
+# ============================================================
+# 第 11 组：响了要有人听见（降级/恢复的通知出口）
+# ------------------------------------------------------------
+# 第 3 组验的是「降级会不会发生」，第 9/10 组验的是「账记得对不对」。
+# 这一组验的是**第三件事**：降级之后，除了审计和看板，还有没有东西自己出网。
+# 三条纪律各一条断言：真会发 / 发失败不改判定 / 地址不漏。
+# ============================================================
+echo "== 第 11 组：响了要有人听见（通知出口） =="
+
+# 11.1 自动降级**真发**一条 mode.trip（走 probe → 降级这条路，不是手工 emit）
+GATEWAY_DB="${TMPDB}.notifytrip" GATEWAY_NOTIFY_URL="https://hooks.example.com/services/T0/B0/SECRET" \
+GATEWAY_MODE_TRIP_AFTER=2 $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+sent = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (sent.append((u, p)) or (True, 'HTTP 200'))
+gw.mode_switch('auto', actor='t')
+sent.clear()                      # 切 auto 那条（mode.recover）不算这一条
+gw.mode.probe(); gw.mode.probe()  # 到阈值
+print('EVENTS', ','.join(p['event'] for _, p in sent))
+print('COUNT', len(sent))
+print('MODE_IN_PAYLOAD', sent[0][1]['mode'] if sent else '')
+print('MODE', gw.mode.get())
+" > /tmp/mode.n.trip.out 2>&1
+grep -qx "EVENTS mode.trip" /tmp/mode.n.trip.out && grep -qx "COUNT 1" /tmp/mode.n.trip.out \
+  && grep -qx "MODE_IN_PAYLOAD manual" /tmp/mode.n.trip.out \
+  && ok "11.1 自动降级发出一条 mode.trip（走真实降级路径，payload 里带落到的模式）" \
+  || bad "11.1 降级不通知 / 发多了 / payload 不对：$(cat /tmp/mode.n.trip.out|tr '\n' ' ')"
+
+# 11.2 通知失败**不改判定**：sender 抛异常，等级照样降。
+#      反过来（发不出去就不降级）= 把「报警器坏了」变成「保护关掉了」。
+GATEWAY_DB="${TMPDB}.notifyboom" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=2 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+def boom(u, p, t): raise RuntimeError('webhook 挂了')
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = boom
+gw.mode_switch('auto', actor='t')
+gw.mode.probe(); r = gw.mode.probe()
+print('TRIPPED', r['tripped'])
+print('MODE', gw.mode.get())
+print('DEGRADED', gw.mode.status()['degraded'])
+" > /tmp/mode.n.boom.out 2>&1
+grep -qx "TRIPPED True" /tmp/mode.n.boom.out && grep -qx "MODE manual" /tmp/mode.n.boom.out \
+  && grep -qx "DEGRADED True" /tmp/mode.n.boom.out \
+  && ok "11.2 webhook 炸了照样降级（报警器坏了 ≠ 保护该关掉）" \
+  || bad "11.2 通知失败把降级也带崩了：$(cat /tmp/mode.n.boom.out|tr '\n' ' ')"
+
+# 11.3 同一次事件不发第二遍：探针再失败几轮，mode.trip 只发一次
+GATEWAY_DB="${TMPDB}.notifydedup" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=1 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+sent = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (sent.append(p['event']) or (True, 'ok'))
+gw.mode_switch('auto', actor='t')
+for _ in range(5):
+    gw.mode.probe()
+print('EVENTS', ','.join(sent))
+" > /tmp/mode.n.dedup.out 2>&1
+grep -qx "EVENTS mode.recover,mode.trip" /tmp/mode.n.dedup.out \
+  && ok "11.3 同一次事件不发第二遍（切 auto 一条、降级一条；再失败 4 轮不重复）" \
+  || bad "11.3 通知重复刷屏 / 少发了：$(cat /tmp/mode.n.dedup.out|tr '\n' ' ')"
+
+# 11.4 恢复要人点头，且**点头时**才发 mode.recover（不能靠探针自己好）
+GATEWAY_DB="${TMPDB}.notifyrecover" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=1 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+state = {'ok': False}
+sent = []
+gw = Gateway(Store(), probe=lambda: (state['ok'], 'x'))
+gw.mode.notifier._sender = lambda u, p, t: (sent.append(p['event']) or (True, 'ok'))
+gw.mode_switch('auto', actor='t'); sent.clear()
+gw.mode.probe()                      # 降级
+state['ok'] = True
+gw.mode.probe(); gw.mode.probe()     # 探针好了 —— 只降不升，不该发 recover
+print('AFTER_HEAL', gw.mode.get(), ','.join(sent))
+gw.mode_switch('auto', actor='t')    # 人点头
+print('AFTER_ARM', gw.mode.get(), ','.join(sent))
+" > /tmp/mode.n.recover.out 2>&1
+grep -qx "AFTER_HEAL manual mode.trip" /tmp/mode.n.recover.out \
+  && grep -qx "AFTER_ARM auto mode.trip,mode.recover" /tmp/mode.n.recover.out \
+  && ok "11.4 探针自己好了不发 recover；人切回 auto 才发（只降不升，通知也跟着这个口径）" \
+  || bad "11.4 恢复通知的口径不对：$(cat /tmp/mode.n.recover.out|tr '\n' ' ')"
+
+# 11.5 地址脱敏：库和 payload 里都不许出现 webhook 路径上的 token
+GATEWAY_DB="${TMPDB}.notifymask" GATEWAY_NOTIFY_URL="https://hooks.example.com/services/T0/B0/SECRET_TOKEN" \
+$PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+got = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (got.append(p.get('source')) or (True, 'ok'))
+gw.mode_switch('auto', actor='t')
+raw = gw.store.meta_get('notify.last_result', '')
+print('PAYLOAD_SOURCE', got[0] if got else '')
+print('LEAK_PAYLOAD', 'SECRET_TOKEN' in json.dumps(got, ensure_ascii=False))
+print('LEAK_DB', 'SECRET_TOKEN' in raw)
+print('STATUS_LEAK', 'SECRET_TOKEN' in json.dumps(gw.mode.status(), ensure_ascii=False))
+" > /tmp/mode.n.mask.out 2>&1
+grep -qx "PAYLOAD_SOURCE https://hooks.example.com/…" /tmp/mode.n.mask.out \
+  && grep -qx "LEAK_PAYLOAD False" /tmp/mode.n.mask.out \
+  && grep -qx "LEAK_DB False" /tmp/mode.n.mask.out \
+  && grep -qx "STATUS_LEAK False" /tmp/mode.n.mask.out \
+  && ok "11.5 webhook 地址脱敏后才落库：留 scheme+host，path/query 全丢（token 常在 path 上）" \
+  || bad "11.5 地址里的 token 漏了：$(cat /tmp/mode.n.mask.out|tr '\n' ' ')"
+
+# 11.6 **没配就不发**，而且不假装发了 —— 「没装」和「发了但失败」不许长得一样
+GATEWAY_DB="${TMPDB}.notifyoff" env -u GATEWAY_NOTIFY_URL $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+calls = []
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+gw.mode.notifier._sender = lambda u, p, t: (calls.append(u) or (True, 'ok'))
+gw.mode_switch('auto', actor='t')
+r = gw.mode.notifier.emit('mode.trip', 'manual', dedup_key='k-'+str(len(calls)))
+print('CALLS', len(calls))
+print('SENT', r['sent'])
+print('SKIPPED', r['skipped'])
+print('CONFIGURED', gw.mode.status()['notify']['configured'])
+" > /tmp/mode.n.unset.out 2>&1
+grep -qx "CALLS 0" /tmp/mode.n.unset.out && grep -qx "SENT False" /tmp/mode.n.unset.out \
+  && grep -qx "CONFIGURED False" /tmp/mode.n.unset.out \
+  && ok "11.6 没配 GATEWAY_NOTIFY_URL 就一条都不发，且如实说「未配」（不是静默成功）" \
+  || bad "11.6 没配地址却在发 / 或谎报发过了：$(cat /tmp/mode.n.unset.out|tr '\n' ' ')"
+
+# 11.7 发失败**不记去重标记**：对端恢复后这一条还能补上，不能被「发失败」变成「永不补发」
+GATEWAY_DB="${TMPDB}.notifyretry" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.notify import Notifier
+st = Store()
+n = Notifier(st)
+state = {'ok': False}
+n._sender = lambda u, p, t: ((state['ok'], 'HTTP 500' if not state['ok'] else 'HTTP 200'))
+r1 = n.emit('mode.trip', 'manual', dedup_key='same')
+state['ok'] = True
+r2 = n.emit('mode.trip', 'manual', dedup_key='same')
+r3 = n.emit('mode.trip', 'manual', dedup_key='same')
+print('R1', r1['sent'], r1['ok'])
+print('R2', r2['sent'], r2['ok'])
+print('R3', r3['sent'], bool(r3['skipped']))
+" > /tmp/mode.n.retry.out 2>&1
+grep -qx "R1 True False" /tmp/mode.n.retry.out && grep -qx "R2 True True" /tmp/mode.n.retry.out \
+  && grep -qx "R3 False True" /tmp/mode.n.retry.out \
+  && ok "11.7 发失败不占去重位（对端恢复后能补发一次），发成功后才不再重复" \
+  || bad "11.7 去重口位记错了：$(cat /tmp/mode.n.retry.out|tr '\n' ' ')"
+
+# 11.2b 兜底是**两层**，各锁各的：11.2 用「sender 抛错」验的是 `emit()` 内部那层；
+#       这一条把 `notifier.emit` 整个换掉（连 emit 自己的 try 都不存在了），
+#       验的是 `mode._notify()` 那层。少任何一层，「通知失败顶崩降级」就会复现。
+GATEWAY_DB="${TMPDB}.notifylayer" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_MODE_TRIP_AFTER=1 $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (False, '断了'))
+def boom(*a, **k): raise RuntimeError('emit 自己就炸了')
+gw.mode.notifier.emit = boom
+gw.mode_switch('auto', actor='t')
+r = gw.mode.probe()
+print('TRIPPED', r['tripped'])
+print('MODE', gw.mode.get())
+" > /tmp/mode.n.layer.out 2>&1
+grep -qx "TRIPPED True" /tmp/mode.n.layer.out && grep -qx "MODE manual" /tmp/mode.n.layer.out \
+  && ok "11.2b emit 整个抛错时降级仍成立（mode 层 _notify 的兜底也是活的，不只靠 emit 内部）" \
+  || bad "11.2b 只有 emit 内部一层兜底：$(cat /tmp/mode.n.layer.out|tr '\n' ' ')"
+
+# 11.7b 管理台这一行必须是活的：配了说「已配」、没配说「未配」。
+#       写死一行「已配」的话，运维会以为告警通了 —— 这类「页面比机器乐观」
+#       比不显示更糟（第 10 组 10.15 抓的就是同一类死按钮/死文案）。
+GATEWAY_DB="${TMPDB}.notifypage1" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.handlers import Gateway
+from admin.subpages.mode import build
+st = Gateway().mode.status()
+txt = json.dumps(build({'mode': {'ok': True, 'mode': st}}), ensure_ascii=False)
+row = [r for b in build({'mode': {'ok': True, 'mode': st}}) for blk in [b] for b in blk.get('blocks', []) if b.get('kind') == 'table' for r in b['rows'] if r[0] == '降级通知']
+print('HAS_ROW', len(row))
+print('SAYS_CONFIGURED', '已配' in (row[0][1] if row else ''))
+" > /tmp/mode.n.page1.out 2>&1
+GATEWAY_DB="${TMPDB}.notifypage2" env -u GATEWAY_NOTIFY_URL $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.handlers import Gateway
+from admin.subpages.mode import build
+st = Gateway().mode.status()
+row = [r for b in build({'mode': {'ok': True, 'mode': st}}) for blk in [b] for b in blk.get('blocks', []) if b.get('kind') == 'table' for r in b['rows'] if r[0] == '降级通知']
+print('HAS_ROW', len(row))
+print('SAYS_UNSET', '未配' in (row[0][1] if row else ''))
+" > /tmp/mode.n.page2.out 2>&1
+grep -qx "HAS_ROW 1" /tmp/mode.n.page1.out && grep -qx "SAYS_CONFIGURED True" /tmp/mode.n.page1.out \
+  && grep -qx "HAS_ROW 1" /tmp/mode.n.page2.out && grep -qx "SAYS_UNSET True" /tmp/mode.n.page2.out \
+  && ok "11.7b 管理台「降级通知」这一行是活的（配了说已配、没配说未配，不是写死的文案）" \
+  || bad "11.7b 页面那行是写死的/缺失：$(cat /tmp/mode.n.page1.out /tmp/mode.n.page2.out|tr '\n' ' ')"
+
+# 11.11 CLI 的 `--notify-test` 退出码必须跟着 `ok` 走：脚本里
+#       `--notify-test && 开工` 是它的真实用法，通道没通却返回 0，
+#       等于让「通道坏了」长成「通道好了」—— 本仓最反对的一种绿。
+GATEWAY_DB="${TMPDB}.notifycli1" env -u GATEWAY_NOTIFY_URL $PY -m admin.gateway --notify-test >/dev/null 2>&1
+rc_unset=$?
+GATEWAY_DB="${TMPDB}.notifycli2" GATEWAY_NOTIFY_URL="https://hooks.example.com/x" \
+GATEWAY_NOTIFY_DRY=1 $PY -m admin.gateway --notify-test >/dev/null 2>&1
+rc_dry=$?
+[ "$rc_unset" -ne 0 ] && [ "$rc_dry" -eq 0 ] \
+  && ok "11.11 --notify-test 没配时退出码非 0、通时退出码 0（脚本能拿它当判据）" \
+  || bad "11.11 --notify-test 退出码不对：未配=$rc_unset（应非 0）dry=$rc_dry（应为 0）"
+
+# 11.8 通知挂在**真实降级路径**上，不是「notify.py 写对了但没人调」。
+#      这是本仓 §0 那条教训的又一次应用：方法对 ≠ 有人调它。
+grep -q '_notify("mode.trip"' admin/gateway/mode.py \
+  && ok "11.8 降级路径里真的调了通知（不是只把 notifier 造出来）" \
+  || bad "11.8 mode.trip 那条通知没接在降级路径上"
+
+# 11.9 通知压在旁路：mode.py 里调通知必须走 `_notify()`（吞异常的那层），
+#      直接 `self.notifier.emit(` 会让 sender 的异常一路顶到 probe。
+# 判据：`self.notifier.emit(` 只许出现在 `_notify()` 方法体里（缩进 12 空格那行）。
+# 别的方法里出现 = 绕过吞异常的那层。
+stray=$($PY - <<'EOF'
+import re
+src = open('admin/gateway/mode.py', encoding='utf-8').read().splitlines()
+inside = False
+bad = []
+for ln in src:
+    s = ln.strip()
+    if s.startswith('def _notify('):
+        inside = True
+        continue
+    if inside and ln and not ln.startswith('        ') and s:
+        inside = False
+    if 'self.notifier.emit(' in s and not inside:
+        bad.append(s)
+print('STRAY', len(bad))
+if bad:
+    print('WHERE', bad[0])
+EOF
+)
+echo "$stray" | grep -qx "STRAY 0" \
+  && ok "11.9 所有通知都走 _notify()（唯一入口，吞异常）" \
+  || bad "11.9 有地方绕过 _notify() 直接 emit（异常会顶到判定路径）：$(echo "$stray"|tr '\n' ' ')"
+
+echo ""
+# ============================================================
+# 第 12 组：旧结论不许冒充现状（探针结论的保质期）
+# ------------------------------------------------------------
+# 这一组的来历：`standing` 一直是「mode 自持 或 上一次探针 ok」。而上一次探针
+# **可能是三天前**。于是 auto 下哪怕执行臂早就死了，只要三天前通过一次，
+# 页面就一路报 `standing: true` —— 拿一条早就不成立的结论给现状作保。
+#
+# 这类错的形状本仓很熟：**结论对 ≠ 结论还有效**（同 §0 那条「断言正确 ≠ 断言在断言」）。
+# 断言「通的时候 standing 是 true」抓不住它 —— 必须构造**时间**,让两者分歧。
+# ============================================================
+echo "== 第 12 组：旧结论不许冒充现状（探针结论的保质期） =="
+
+# 12.1 刚探完 → 不过期，auto 能自持
+GATEWAY_DB="${TMPDB}.fresh" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+print('AGE_OK', st['probe_age'] is not None and st['probe_age'] < 60)
+" > /tmp/mode.fresh.out 2>&1
+grep -qx "STALE False" /tmp/mode.fresh.out && grep -qx "STANDING True" /tmp/mode.fresh.out \
+  && grep -qx "AGE_OK True" /tmp/mode.fresh.out \
+  && ok "12.1 刚探过：probe_stale=false、auto 能自持（先证明这条判据平时是绿的）" \
+  || bad "12.1 新鲜结论被误判成过期：$(cat /tmp/mode.fresh.out|tr '\n' ' ')"
+
+# 12.2 把探针时间往回拨一小时（= 一小时没人来过）→ 必须过期，且 auto 不再宣称自持
+#     这是 12.1 的反面。两条一起才有鉴别力：只写「过期了 standing 是 false」
+#     的话，一个恒返回 false 的实现也能过。
+GATEWAY_DB="${TMPDB}.stale" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+raw = json.loads(gw.store.meta_get(M.K_LAST, '{}'))
+raw['at'] = raw['at'] - M.PROBE_STALE_SEC - 60      # 拨到保质期之外
+gw.store.meta_set(M.K_LAST, json.dumps(raw))
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+print('AGE_BIG', st['probe_age'] > M.PROBE_STALE_SEC)
+print('KEPT_OK', st['last_probe']['ok'])            # 旧结论本身照留，不许抹掉
+print('MODE', st['mode'])                           # 过期不等于降级：那是另一件事
+" > /tmp/mode.stale.out 2>&1
+grep -qx "STALE True" /tmp/mode.stale.out && grep -qx "STANDING False" /tmp/mode.stale.out \
+  && grep -qx "AGE_BIG True" /tmp/mode.stale.out \
+  && ok "12.2 结论过期后 auto 不再宣称「能否自持=是」（旧结论不许给现状作保）" \
+  || bad "12.2 过期结论仍冒充现状：$(cat /tmp/mode.stale.out|tr '\n' ' ')"
+grep -qx "KEPT_OK True" /tmp/mode.stale.out && grep -qx "MODE auto" /tmp/mode.stale.out \
+  && ok "12.3 过期只改「现在通不通」的说法：旧结论照留、模式不动（过期 ≠ 降级，两件事不许混）" \
+  || bad "12.3 过期把旧账抹了/顺手改了模式：$(cat /tmp/mode.stale.out|tr '\n' ' ')"
+
+# 12.4 从没探过也是「过期」——「不知道」不许长得像「知道而且通」。
+#      **必须用独立库**：切模式会顺手清失败计数并落库，但更关键的是本脚本前面
+#      已经有别的用例往默认库里写过探针结果了 —— 共用库的话这里读到的是「刚探过一次」，
+#      12.4 验的就变成了上一组的事（这一条自己就栽过，12.5 同理）。
+GATEWAY_DB="${TMPDB}.never" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+st0 = Store()
+for k in (M.K_LAST,):                      # 显式清空「上次探针」，不靠环境干净
+    st0.meta_set(k, '')
+gw = Gateway(st0, probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')          # 只切模式，一次都不探
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('AGE', st['probe_age'])
+print('STANDING', st['standing'])
+" > /tmp/mode.never.out 2>&1
+grep -qx "STALE True" /tmp/mode.never.out && grep -qx "AGE None" /tmp/mode.never.out \
+  && grep -qx "STANDING False" /tmp/mode.never.out \
+  && ok "12.4 从没探过 = 过期（age=null，auto 不自持）—— 「不知道」不长成「知道而且通」" \
+  || bad "12.4 没探过被当成健康：$(cat /tmp/mode.never.out|tr '\n' ' ')"
+
+# 12.5 manual/off 的自持**不靠探针**：那是设计（执行臂缺席也照常干活），
+#      不许被这一轮的新判据连坐。没有这条，一个「全返回 false」的实现也能过 12.2。
+GATEWAY_DB="${TMPDB}.staleself" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+st0 = Store()
+st0.meta_set(M.K_LAST, '')
+gw = Gateway(st0, probe=lambda: (False, '断了'))
+gw.mode_switch('manual', actor='t')
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+" > /tmp/mode.staleself.out 2>&1
+grep -qx "STALE True" /tmp/mode.staleself.out && grep -qx "STANDING True" /tmp/mode.staleself.out \
+  && ok "12.5 manual 下结论过期也照常自持（自持不来自探针，来自「这模式本来就不依赖上游」）" \
+  || bad "12.5 新判据把 manual 的自持连坐了：$(cat /tmp/mode.staleself.out|tr '\n' ' ')"
+
+# 12.6 库里的探针时间是个脏值 → 当过期（安全侧），但不许让 status() 抛错。
+#      一个脏值把看板打成 500，人就只能去翻库了 —— 那是最不该发生的一种。
+GATEWAY_DB="${TMPDB}.staledirty" $PY -c "
+import sys; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+gw.store.meta_set(M.K_LAST, '{\"ok\": true, \"at\": \"昨天\"}')
+st = gw.mode.status()
+print('STALE', st['probe_stale'])
+print('STANDING', st['standing'])
+" > /tmp/mode.staledirty.out 2>&1
+grep -qx "STALE True" /tmp/mode.staledirty.out && grep -qx "STANDING False" /tmp/mode.staledirty.out \
+  && ok "12.6 探针时间是脏值 → 按过期算（安全侧），且 status() 不因此抛错" \
+  || bad "12.6 脏时间把结论判成有效/把看板打崩：$(cat /tmp/mode.staledirty.out|tr '\n' ' ')"
+
+# 12.7 页面这一行必须是活的：过期要看得见。写死一句「通」的话，
+#      运维会以为执行臂刚验过（第 10 组 10.15 抓的是同一类死文案）。
+GATEWAY_DB="${TMPDB}.stalepage" $PY -c "
+import sys, json; sys.path.insert(0,'.')
+from admin.gateway.store import Store
+from admin.gateway.handlers import Gateway
+from admin.gateway import mode as M
+from admin.subpages.mode import build
+gw = Gateway(Store(), probe=lambda: (True, '通'))
+gw.mode_switch('auto', actor='t')
+gw.mode.probe()
+raw = json.loads(gw.store.meta_get(M.K_LAST, '{}'))
+raw['at'] = raw['at'] - M.PROBE_STALE_SEC - 60
+gw.store.meta_set(M.K_LAST, json.dumps(raw))
+st = gw.mode.status()
+blks = build({'mode': {'ok': True, 'mode': st}})
+txt = json.dumps(blks, ensure_ascii=False)
+row = [r for b in blks for x in b.get('blocks', []) if x.get('kind') == 'table'
+       for r in x['rows'] if r[0] == '执行臂探针']
+print('HAS_WARN', '探针结论过期' in txt)
+print('ROW_MARKED', bool(row) and '过期' in row[0][1])
+" > /tmp/mode.stalepage.out 2>&1
+grep -qx "HAS_WARN True" /tmp/mode.stalepage.out && grep -qx "ROW_MARKED True" /tmp/mode.stalepage.out \
+  && ok "12.7 管理台把「结论已过期」显式标出来（页面不许比机器乐观）" \
+  || bad "12.7 页面看着一切正常、其实什么都不知道：$(cat /tmp/mode.stalepage.out|tr '\n' ' ')"
+
+# ============================================================
+# 第 13 组：配置从哪来（env 静默盖住库里的值 —— 调了不生效）
+# ------------------------------------------------------------
+# 这一组不是安全，是**稳定性**：一个「改了没反应」的旋钮比没有旋钮更费人。
+# 判据是「必须说出来」，不是「不许覆盖」——部署侧确实需要 env 优先级。
+# ============================================================
+$PY - <<'EOF' > /tmp/mode.cfgsrc.out 2>&1
+import os, sys, json, tempfile
+sys.path.insert(0, os.getcwd())
+from admin.gateway.store import Store
+from admin.gateway import mode as M
+
+def fresh():
+    """每一次都用**新库**：配置项存在 meta 里，共用库会让后一条用例
+    读到前一条写下的值（这一组第一条断言就会绿得毫无意义）。"""
+    d = tempfile.mkdtemp(dir="/tmp")
+    return Store(os.path.join(d, "cfg.sqlite3"))
+
+# 13.1 只有库里有值 → 来源 db，没被盖
+st = fresh(); st.meta_set(M.K_TRIP, "2")
+os.environ.pop("GATEWAY_MODE_TRIP_AFTER", None)
+c = M.config_source(st)[M.K_TRIP]
+print("ONLY_DB", c["effective"], c["from"], c["shadowed"])
+
+# 13.2 库里有值、env 也设着 → **必须报 shadowed**（这是这一组的全部意义）
+os.environ["GATEWAY_MODE_TRIP_AFTER"] = "5"
+c = M.config_source(st)[M.K_TRIP]
+print("SHADOWED", c["effective"], c["from"], c["shadowed"], c["db"], c["env"])
+
+# 13.3 env 与库一致 → 不算「被盖」（报 shadowed 会让人白查一遍）
+os.environ["GATEWAY_MODE_TRIP_AFTER"] = "2"
+c = M.config_source(st)[M.K_TRIP]
+print("SAME", c["effective"], c["from"], c["shadowed"])
+
+# 13.4 都没设 → default
+os.environ.pop("GATEWAY_MODE_TRIP_AFTER", None)
+st2 = fresh()
+c = M.config_source(st2)[M.K_TRIP]
+print("DEFAULT", c["effective"], c["from"], c["shadowed"])
+
+# 13.5 状态里带着这张表（否则只有 CLI 看得到，看板还是瞎的）
+os.environ["GATEWAY_MODE_TRIP_AFTER"] = "7"
+st3 = fresh(); st3.meta_set(M.K_TRIP, "2")
+rt = M.ModeRuntime(st3, probe=lambda: (True, "ok"))
+s = rt.status()
+print("IN_STATUS", s["config_source"][M.K_TRIP]["shadowed"],
+      s["config_source"][M.K_TRIP]["effective"])
+os.environ.pop("GATEWAY_MODE_TRIP_AFTER", None)
+EOF
+
+grep -qx "ONLY_DB 2 db False" /tmp/mode.cfgsrc.out \
+  && ok "13.1 只有库里有值时：来源 db、不算被盖（先证明这条判据平时是绿的）" \
+  || bad "13.1 config_source 基本情形错了：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "SHADOWED 5 env True 2 5" /tmp/mode.cfgsrc.out \
+  && ok "13.2 env 盖住库里的值时报 shadowed（调了不生效，必须说出来）" \
+  || bad "13.2 env 静默盖住了库里的值：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "SAME 2 env False" /tmp/mode.cfgsrc.out \
+  && ok "13.3 env 与库一致时不算被盖（否则人会去查一个不存在的问题）" \
+  || bad "13.3 恒报 shadowed（这条判据没有区分力）：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "DEFAULT 3 default False" /tmp/mode.cfgsrc.out \
+  && ok "13.4 都没设时报 default（不假装「配过」）" \
+  || bad "13.4 默认来源报错了：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "IN_STATUS True 7" /tmp/mode.cfgsrc.out \
+  && ok "13.5 状态里带着 config_source（看板也看得见，不只 CLI）" \
+  || bad "13.5 config_source 没进状态：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+echo ""
 echo "=========================================="
 echo "结果：${pass} 通过 / ${fail} 失败"
 echo "=========================================="

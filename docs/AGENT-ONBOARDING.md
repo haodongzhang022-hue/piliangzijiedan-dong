@@ -112,6 +112,22 @@ curl -s -X POST http://localhost:8091/api/v1/agents \
 }
 ```
 
+注意 `agent` 那一栏**不带明文**（`secret` / `signing_key` 都不在里面）——
+它是「注册结果」，会进日志、看板、被贴进 issue。明文只在 `credential` 这一栏出现一次。
+这是有意的：**报告**和**交付**是两份数据，混成一个数组等于逼每个调用方自己记得删字段。
+
+CLI 上同理：`--register` 默认**不打印**明文，最后多一行
+`secrets_withheld` 告诉你「没给你，要就给 `--reveal-secrets`」。
+要交付给别人时加那个开关，它会落一条 `cli.secret.reveal` 审计 ——
+因为终端里的东西会进 shell 历史、`tee` 出来的文件、CI 日志。
+
+```bash
+python3 -m admin.gateway --register '{"name":"a1","project":"dongjiagoushi","endpoint":"http://h/1"}'
+# → credential.secret 是 ***redacted***，另有一行 secrets_withheld
+python3 -m admin.gateway --register '...' --reveal-secrets
+# → 真给明文，并落一条 cli.secret.reveal 审计
+```
+
 **同名重复注册是幂等的，且不重发凭据**（`credential: null`）。要新密钥就显式轮换：
 
 ```bash
@@ -345,8 +361,15 @@ python3 -m admin.gateway --register-batch "$(cat agents.json)"
 `meta_equals` / `missing_any` / `endpoint_empty`。
 
 `then`：`admit`(bool) + `state`(`active`/`pending`/`retired`)。
-`limits.max_agents`：该项目超上限时**降级为 pending**（不是拒，是等），
+`limits.max_agents`：注册表超上限时**降级为 pending**（不是拒，是等），
 返回里带 `degraded: true`。
+
+**计数口径与幂等键一致**：一个 `(project, name)` 是一个名额。
+同名**换 project** 是另一个身份，照占名额；而**重跑同一批**（同名同 project）
+不占新名额 —— 它不会让注册表变大，所以上限对它没有意义。
+两处口径不一致过一次：幂等按全局 `name` 判、上限按 `project` 数人头，
+于是重放会先被上限判成 `degraded`、再被幂等报成 `idempotent`，
+报告里两句话同时出现，而实际什么都没发生。
 
 **没有任何规则命中 = 默认拒绝**（fail-closed，不 fail-open）。
 
@@ -362,6 +385,17 @@ python3 -m admin.gateway --register-batch "$(cat agents.json)"
    `need` 字段告诉你那条路要什么身份。
 3. **明文只发一次**。库里存的是 `salt$sha256`；要新密钥走 `rotate`。
    同名重复注册是幂等的，且**不会**重发凭据。
+
+明文会从哪些出口出去，一句话说完（细节见 `docs/SECURITY.md` §5.8）：
+
+| 出口 | 有没有明文 |
+|---|---|
+| 注册 / 轮换响应的 `credential` | **有**（只此一次） |
+| 批量响应的 `credentials` | **有**（与 `created` 分开：报告进日志，交付不进） |
+| 详情 / 列表 / 幂等重注册 | 没有（只有 `has_secret` + 指纹） |
+| CLI `--register` / `--rotate` | 没有（要 `--reveal-secrets`，且落审计） |
+| 审计流水 | 从不（append-only，删不掉，所以更不能带钥匙） |
+| 500 响应 | 没有（只给 `error_id`，原文进审计） |
 
 ```bash
 # 注册（operator）→ 拿到 credential（明文只此一次）

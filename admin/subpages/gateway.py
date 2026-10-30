@@ -84,6 +84,15 @@ def build(ctx):
     sec = gw.security_posture()
     posture = [
         kv([
+            # 密钥分级（Issue #37）：**先说「钥匙放在哪一级」**，
+            # 再说「有没有换默认令牌」。顺序是有意的 —— 前者是结构，
+            # 后者是一次性动作；结构错了，换十次令牌也没用。
+            ["密钥分级",
+             " · ".join(f"{t}={len(v)} 个字段"
+                        for t, v in (sec.get("key_tiers") or {}).get("fields", {}).items())
+             or "—"],
+        ]),
+        kv([
             ["凭据存储", sec["credential"]],
             ["operator 令牌仍是内置默认", "是（**必须换掉**）" if sec["operator_token_default"]
              else "否（已自定义）"],
@@ -103,6 +112,12 @@ def build(ctx):
     posture.append(note(
         "密钥只存哈希（`salt$sha256`），明文只在注册/轮换时给一次；"
         "轮换或吊销后旧密钥当场失效。", level="info"))
+    # 「明文会从哪些出口出去」——这句话是给人做判断用的：
+    # 看到「CLI 默认不打印」才知道为什么 `--register` 的输出里没有 secret。
+    posture.append(note(
+        "明文出口只有两处：**签发响应**里的 `credential`，和 CLI 显式加 "
+        "`--reveal-secrets`（会落一条审计）。其余接口、批量报告、审计流水都不带明文。",
+        level="info"))
 
     return [
         section("接入总览", blocks_reg),
