@@ -420,16 +420,24 @@ class Store:
                 d[k] = json.loads(d[k] or ("[]" if k == "caps" else "{}"))
             except Exception:
                 pass
+        # 「这把钥匙还在不在」只在这**一处**答：
+        #   - 列里是哈希才算有：`revoke_secret()` 把两列置成空串，空串也是「非 False」，
+        #     只判 `bool()` 会把「已吊销」报成「还在」；
+        #   - **读出来就摘掉**：这一行会被 `get_agent` / `list_agents` / 幂等注册
+        #     重复使用，逐条路径各摘一次迟早漏一条（幂等分支就漏过）。
+        for _k, _has in (("secret", "has_secret"), ("signing_key", "has_signing_key")):
+            d[_has] = bool(d.get(_k)) and _auth.is_hashed(d[_k])
+            d.pop(_k, None)
         return d
 
-    def get_agent(self, agent_id, with_secret=False):
+    def get_agent(self, agent_id):
+        """单个 agent。**永远不带两把哈希** —— 摘列收在 `_agent_row()` 里，
+        这里不再留 `with_secret` 那种「开关」：一个能关掉脱敏的参数，
+        迟早有人为了图方便打开它。"""
         rows = self._q("SELECT * FROM agents WHERE agent_id=?", (agent_id,))
         if not rows:
             return None
-        d = self._agent_row(rows[0])
-        if not with_secret:
-            d.pop("secret", None)
-        return d
+        return self._agent_row(rows[0])
 
     def find_agent_by_name(self, name, project=None):
         """按名查。给了 project 就精确匹配——但幂等判定的**默认**是不给，
@@ -468,7 +476,9 @@ class Store:
         a = self.get_agent(aid) or {}
         # 盐要**先**从库里那行取（`salt$sha256` 的 `$` 之前），再覆盖成明文 ——
         # 顺序反了就取到明文，`key_id` 里带出去的会是 `gk_` 本身（实跑踩过）。
-        a["_signing_key_salt"] = str(a.get("signing_key") or "").split("$", 1)[0]
+        # 注意：`get_agent()` 给的是**脱敏投影**（`_agent_row()` 已经把哈希摘掉了），
+        # 所以盐不能从 `a["signing_key"]` 拿，得按 id 取库里那一列。
+        a["_signing_key_salt"] = str(self.get_signing_hash(aid) or "").split("$", 1)[0]
         a["secret"] = plain            # 只在这一条返回路径上带明文
         a["signing_key"] = sign_plain  # 同上：签名密钥也只此一次
         return a
@@ -524,7 +534,9 @@ class Store:
         sign_plain = _signing.new_signing_key()
         # 轮换前把旧摘要挪进历史表：客户端拿到新 `gk_` 之前，旧的那把
         # 还应该能验通（否则「按一下 rotate」= 全网 401）。
-        old_hash = (self.get_agent(agent_id) or {}).get("signing_key") or ""
+        # 旧摘要按 id 取库里那一列：`get_agent()` 是脱敏投影，里面已经没有
+        # `signing_key` 了 —— 从那里取会让历史表一直空着，轮换即旧端全掉线。
+        old_hash = self.get_signing_hash(agent_id) or ""
         if old_hash:
             self._x("INSERT OR REPLACE INTO agent_signing_history"
                     "(agent_id,signing_key,retired_at) VALUES(?,?,?)",
@@ -697,6 +709,35 @@ class Store:
                 (k, str(v), now()))
 
     # ---- 俯瞰 ----
+    def credential_form(self):
+        """凭据在库里的**真实**形态：`hashed` / `mixed` / `plaintext` / `none`。
+
+        `security_posture()["credential"]` 是部署方判断「要不要现在轮换」的依据。
+        老库可能留着明文行（早期版本直接存明文），而升级代码不会自动改写历史行 ——
+        这时若照样报 `hashed`，就是本仓最不该出的一类假绿：看着绿、其实没加固。
+
+        判据只看库里那一列的形状（`auth.is_hashed()`），不猜、不推断：
+        一把都没哈希 = `plaintext`，混着 = `mixed`，全都哈希了才算 `hashed`。
+        """
+        # 一条 SQL 数完，不逐行 `get_secret_hash()`：那是 N+1（500 个 agent 就 501 次
+        # 语句），而这个函数挂在 `/security` 上，会被看板反复调。
+        # 判据仍然是 `auth.is_hashed()`（不在 SQL 里重写一遍「什么是哈希」）——
+        # 两处各写一遍形状判断，迟早一边认、一边不认。
+        hashed = plain = 0
+        for r in self._q("SELECT secret FROM agents"):
+            v = r["secret"]
+            if not v:
+                continue
+            if _auth.is_hashed(v):
+                hashed += 1
+            else:
+                plain += 1
+        if not hashed and not plain:
+            return "none"
+        if plain and hashed:
+            return "mixed"
+        return "plaintext" if plain else "hashed"
+
     def overview(self):
         agents = self.list_agents(limit=100000)
         by_state = {}

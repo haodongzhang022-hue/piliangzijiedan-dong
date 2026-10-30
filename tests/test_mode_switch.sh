@@ -568,7 +568,16 @@ def await_tick(gw, timeout=5.0):
 
 
 def fresh(tag):
-    os.environ["GATEWAY_DB"] = f"/tmp/gw_mode.{tag}.sqlite3"
+    # 每条用例一个**本次运行专属**的库：原来写死成 `/tmp/gw_mode.<tag>.sqlite3`，
+    # 上一轮跑剩的文件会让这一轮的第一个 `register()` 走**幂等命中**分支
+    # （`credential: null`），于是「拿 agent 钥匙打 operator 路由」那条用例
+    # 变成拿空凭据打 —— 报出来是 10.2/10.3/10.5/10.6 一起红，
+    # 而真正的错因是「上一轮的库没删」。跨运行泄漏状态 = 不可复现的红。
+    import tempfile
+    _fd, _path = tempfile.mkstemp(prefix=f"gw_mode.{tag}.", suffix=".sqlite3")
+    os.close(_fd)
+    os.unlink(_path)          # 让 Store() 自己建，别留一个空文件
+    os.environ["GATEWAY_DB"] = _path
     gw = Gateway(Store(), probe=lambda: (True, "通"))
     r, gw = build_router(gw)
     # 上一轮每条用例共用同一份「节流闸门」时踩过假绿灯：这里每条显式清干净，
@@ -634,7 +643,9 @@ r, gw = fresh("route_401")
 reg = gw.register({"name": "ag1", "project": "p",
                    "endpoint": "http://ok.example/h"})
 AG = {"X-Agent-Id": reg["agent"]["agent_id"],
-      "X-Agent-Secret": reg["agent"]["secret"]}
+      # 凭据取 `credential`（文档 §4 的正路），不从 `agent` 行里掏明文 ——
+      # `agent` 行是注册表的投影，明文只在 `credential`（且只此一次）。
+      "X-Agent-Secret": reg["credential"]["secret"]}
 gw.store.meta_set(M.K_TICKED, "0")
 r1 = r.dispatch("GET", "/api/v1/mode", {}, None, dict(AG))
 print("DENY", r1.status)
