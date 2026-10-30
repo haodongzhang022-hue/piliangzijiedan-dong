@@ -310,6 +310,36 @@ check(sec.get("credential") == "hashed",
 check(sec.get("operator_token_default") is True,
       "8.2 未换默认令牌时 /security 必须自己招认（不许看着绿）",
       str(sec.get("operator_token_default")))
+
+# 8.1b 凭据形态必须是**库里的真值**，不是一句写死的 `hashed`。
+#      老库（升级前直接存明文）里那几行不会被升级代码自动改写，
+#      这时报 `hashed` 就是「看着绿、其实没加固」 —— 而 /security 正是
+#      部署方判断「要不要现在轮换」的依据。
+#      做法：把一行改回明文，看自报会不会跟着变；再改回来，看它会不会变回去。
+#      只验「默认情况报 hashed」是不够的（写死常量也能过）。
+import sqlite3 as _sq
+_con = _sq.connect(os.environ["GATEWAY_DB"])
+_row = _con.execute("SELECT agent_id,secret FROM agents WHERE state='active' LIMIT 1").fetchone()
+if _row is None:
+    _row = _con.execute("SELECT agent_id,secret FROM agents LIMIT 1").fetchone()
+_orig = _row[1]
+_con.execute("UPDATE agents SET secret=? WHERE agent_id=?", ("ak_plaintext_0011", _row[0]))
+_con.commit(); _con.close()
+s, b = call("GET", "/api/v1/security")
+# 这时库里**混着**明文与哈希 → 正确答案是 `mixed`，不是 `hashed`。
+# 判据取「不再是 hashed」而不是「等于 plaintext」：混着就是混着，
+# 报 plaintext 也不对（会把「只有一行没升级」说成「全都没升级」）。
+_form = (b or {}).get("security", {}).get("credential")
+check(s == 200 and _form == "mixed",
+      "8.1b 有历史明文行时自报 mixed（不写死 hashed）", str(_form))
+
+_con = _sq.connect(os.environ["GATEWAY_DB"])
+_con.execute("UPDATE agents SET secret=? WHERE agent_id=?", (_orig, _row[0]))
+_con.commit(); _con.close()
+s, b = call("GET", "/api/v1/security")
+check((b or {}).get("security", {}).get("credential") == "hashed",
+      "8.1c 改回哈希后自报回 hashed（这条判据会跟着库变，不是恒真）",
+      str((b or {}).get("security", {}).get("credential")))
 check(bool(sec.get("operator_token_advice")),
       "8.3 招认的同时要给补法（否则只是一句抱怨）",
       str(sec.get("operator_token_advice"))[:40])
@@ -613,6 +643,43 @@ check(s == 200 and len(_created2) == 0 and len(_rej2) == 1
 check((b2 or {}).get("summary", {}).get("created") == 0,
       "12.15b 重放的 summary.created 归零（不把既有身份算成新建）",
       f"{(b2 or {}).get('summary')}")
+# 12.16 凭据哈希不许从**任何**响应里漏出去。
+#      `_redact_agent()` 是白名单式脱敏，但它只挂在 `get_agent` / `list_agents` 上。
+#      幂等分支（`register` 命中同名）直接把 `find_agent_by_name()` 读出的**库行**
+#      塞进了响应 —— 那行里是 `salt$sha256(...)`：重复注册一次就白拿一份
+#      离线爆破对象，和列表接口漏哈希是同一个洞。
+#      判据：拿一个已存在的名字再注册一次，响应体里不许出现任何 `$哈希` 形态的值。
+def _has_hash(v):
+    if not isinstance(v, str):
+        return False
+    return len(v.split("$")) == 2 and len(v.split("$")[1]) >= 32
+
+s, b = call("POST", "/api/v1/agents",
+            {"name": "dup-probe", "project": "acme-bot",
+             "endpoint": "https://dup.example.com/cb"})
+s2, b2 = call("POST", "/api/v1/agents",
+              {"name": "dup-probe", "project": "acme-bot",
+               "endpoint": "https://dup.example.com/cb"})
+_leak = [k for k, v in ((b2 or {}).get("agent") or {}).items() if _has_hash(v)]
+check(s2 == 200 and (b2 or {}).get("idempotent") is True and not _leak,
+      "12.16 幂等注册不泄凭据哈希（重复注册不该白拿一份爆破对象）",
+      f"idempotent={(b2 or {}).get('idempotent')} 泄漏字段={_leak}")
+
+# 12.17 批量报告里 **created 不留明文**，凭据单独一栏。
+#      批量报告会进日志、看板、issue；`created` 是报告不是交付。
+#      反过来 `credentials` 必须有——否则这条修复把「只此一次」的交付也弄丢了。
+s, b = call("POST", "/api/v1/agents/batch",
+            {"batch": "cred-split",
+             "agents": [{"name": "cred-split-a", "project": "acme-bot",
+                         "endpoint": "https://cs.example.com/cb"}]})
+_cr = ((b or {}).get("created") or [{}])[0]
+_plain = [k for k in ("secret", "signing_key", "_signing_key_salt") if k in _cr]
+_creds = (b or {}).get("credentials") or []
+check(not _plain and len(_creds) == 1 and _creds[0].get("secret")
+      and _creds[0].get("signing_key"),
+      "12.17 批量 created 不含明文，凭据单独走 credentials（交付没丢）",
+      f"created 明文={_plain} credentials={len(_creds)}")
+
 # 顺手把它们清出注册表，免得后面几组的分母被这两条改掉
 for _a in (_created2 or []):
     call("POST", f"/api/v1/agents/{_a['agent_id']}/retire", {"reason": "test cleanup"})

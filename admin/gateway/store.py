@@ -697,6 +697,35 @@ class Store:
                 (k, str(v), now()))
 
     # ---- 俯瞰 ----
+    def credential_form(self):
+        """凭据在库里的**真实**形态：`hashed` / `mixed` / `plaintext` / `none`。
+
+        `security_posture()["credential"]` 是部署方判断「要不要现在轮换」的依据。
+        老库可能留着明文行（早期版本直接存明文），而升级代码不会自动改写历史行 ——
+        这时若照样报 `hashed`，就是本仓最不该出的一类假绿：看着绿、其实没加固。
+
+        判据只看库里那一列的形状（`auth.is_hashed()`），不猜、不推断：
+        一把都没哈希 = `plaintext`，混着 = `mixed`，全都哈希了才算 `hashed`。
+        """
+        # 一条 SQL 数完，不逐行 `get_secret_hash()`：那是 N+1（500 个 agent 就 501 次
+        # 语句），而这个函数挂在 `/security` 上，会被看板反复调。
+        # 判据仍然是 `auth.is_hashed()`（不在 SQL 里重写一遍「什么是哈希」）——
+        # 两处各写一遍形状判断，迟早一边认、一边不认。
+        hashed = plain = 0
+        for r in self._q("SELECT secret FROM agents"):
+            v = r["secret"]
+            if not v:
+                continue
+            if _auth.is_hashed(v):
+                hashed += 1
+            else:
+                plain += 1
+        if not hashed and not plain:
+            return "none"
+        if plain and hashed:
+            return "mixed"
+        return "plaintext" if plain else "hashed"
+
     def overview(self):
         agents = self.list_agents(limit=100000)
         by_state = {}

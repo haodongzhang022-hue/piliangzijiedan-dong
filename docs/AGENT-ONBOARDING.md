@@ -316,7 +316,10 @@ python3 -m admin.gateway --register-batch "$(cat agents.json)"
    批量里幂等命中的条目落在 **`rejected`**（`rule: idempotent`），**不进** `created`：
    `created` 只数本批真新建的，否则「created: 1」既不在本批次里、也没有新凭据，对不上账；
    也不会顺手改写既有人的 `batch` —— 重放不该把已完成批次的身份挖到新批；
-3. **自定义规则**：写 `rules.json`，用 `--rules` 挂上（见下节）。
+3. **凭据在哪拿**：批量响应的 `created` 是**报告**（不含明文），明文在并行的
+   `credentials` 数组里，按 `agent_id` 对。拆开是因为 `created` 会被贴进日志、
+   看板、issue —— 报告不该顺手带出 500 把钥匙；
+4. **自定义规则**：写 `rules.json`，用 `--rules` 挂上（见下节）。
 
 ---
 

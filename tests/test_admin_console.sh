@@ -256,6 +256,57 @@ print('OK', len(d['nav']), len(seps))
 n=$(run --json | count_rows deliverables)
 [ "$n" -ge 10 ] && ok "4.4 交付物页自证（$n 行，不依赖上游）" || bad "4.4 交付物行数不足（$n）"
 
+# 4.5 页面里的行内 code 必须**真的带内容**。
+#     这是一个「方法对、接线错」的典型：`_md()` 里写 `\x01` 而不是 `\g<1>`，
+#     正则匹配、替换、返回全都是对的，只是把匹配到的那段换成了一个控制字符。
+#     判据不能只测 `_md()` 的返回值长什么样（那能过），要测**渲染出来的 HTML**：
+#     空 `<code></code>` 和含控制字符的 code 都是坏的。
+"$PY" - <<'PY'
+import sys, os, re
+sys.path.insert(0, os.getcwd())
+from admin import console
+
+# 直接验渲染原语：行内 code 的内容要原样保留，且被转义
+out = console._md("设 `GAPD_LOCAL_AGENT=/p` 后重启，尖 `<a>`")
+assert "\x01" not in out, "行内 code 里出现控制字符（替换模板写成了 \\x01 而不是 \\g<1>）"
+m = re.findall(r"<code>(.*?)</code>", out, re.S)
+assert m == ["GAPD_LOCAL_AGENT=/p", "&lt;a&gt;"], f"行内 code 内容丢失: {m}"
+
+# 再验整页：页面里所有 <code> 都得有内容（空 code 等于把文字吃掉了）
+h = console.render_html(console.state())
+bad = [c for c in re.findall(r"<code>(.*?)</code>", h, re.S) if not c.strip()]
+assert not bad, f"页面里有 {len(bad)} 个空 <code>（文字被吃掉）"
+assert "\x01" not in h, "页面里出现控制字符"
+# 反向锁：页面上确实有行内 code（否则「全都没了」也能过）
+assert len(re.findall(r"<code>", h)) >= 5, "页面上行内 code 太少，判据空转"
+print("OK", len(re.findall(r"<code>", h)))
+PY
+[ $? -eq 0 ] && ok "4.5 行内 code 原样保留（不吃文字、不吐控制字符）" || bad "4.5 行内 code 渲染坏了"
+
+# 4.6 `open.webui` 的 port 必须校验：不校验就会拼出 `localhost:abc/`、
+#     `localhost:-1/` 并回 `ok:true` —— 调用方拿着一个打不开的链接，
+#     报告里却写着「成功」。判据要**正反两面**：坏的必须 422，好的必须照旧 200。
+"$PY" - <<'PY' > /tmp/_webui.out 2>&1
+import sys, os
+sys.path.insert(0, os.getcwd())
+os.environ.setdefault("GATEWAY_DB", "/tmp/_console_webui.sqlite3")
+from admin import console
+
+bad = []
+for p in ("abc", -1, 0, 99999, "80a"):
+    r = console.act("open.webui", {"port": p})
+    if r.get("ok") is not False or int(r.get("code") or 0) != 422 or r.get("field") != "port":
+        bad.append((p, r))
+assert not bad, f"坏 port 没被拒: {bad}"
+# 反面：合法 port 必须照旧成功（否则「一概拒绝」也能过上面那条）
+for p, want in (("8080", "http://localhost:8080/"), (8080, "http://localhost:8080/"),
+                (None, "http://localhost:8080/")):
+    r = console.act("open.webui", {} if p is None else {"port": p})
+    assert r.get("ok") is True and r.get("url") == want, (p, r)
+print("OK")
+PY
+[ $? -eq 0 ] && ok "4.6 open.webui 校验 port（坏 port → 422，好 port 照旧成功）" || bad "4.6 port 没校验：$(cat /tmp/_webui.out)"
+
 echo "== 第 5 组：写路径鉴权（Issue #34） =="
 
 # 5.x 起真端口：/api/act 没令牌 → 401；带令牌 → 200；错令牌 → 401。

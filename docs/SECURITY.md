@@ -60,7 +60,9 @@ POST /api/v1/agents/{id}/activate|suspend|retire,
 | 比对 | `hmac.compare_digest` | 常数时间，不喂时序侧信道 |
 | 轮换 | `POST /agents/{id}/rotate`，旧哈希立刻被覆盖 | 轮换后旧凭据**当场**失效（信号灯 9.5） |
 | 吊销 | `POST /agents/{id}/revoke`，哈希置空 | 失窃第一动作；比退役轻（不丢注册表历史） |
-| 幂等重注册 | 同名返回既有 agent，`credential: null` | 明文只签发一次，重跑不会多一把钥匙 |
+| 幂等重注册 | 同名返回既有 agent，`credential: null`，且返回的 `agent` 已脱敏 | 明文只签发一次；**哈希也不回传** —— 否则重复注册一次就白拿一份离线爆破对象 |
+| 批量注册 | `created` 只是报告（无明文），明文在并行的 `credentials` | `created` 会进日志/看板/issue；报告不该顺手带出 500 把钥匙 |
+| 凭据形态自报 | `/security` 的 `credential` 取**库里真值**（`hashed`/`mixed`/`plaintext`/`none`） | 老库可能留着明文行；写死 `hashed` 就是「看着绿、其实没加固」（信号灯 8.1b） |
 | 审计 | 轮换/吊销都记 `before_fp`/`after_fp` | 密钥生命周期可追 |
 
 ## 4. 令牌
