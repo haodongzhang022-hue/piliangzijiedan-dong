@@ -783,6 +783,114 @@ check(_tam.get("ok") is False and _tam.get("reason") == "hash_mismatch"
       "13.6 升级库上**新写的行**被改也能指出来（断点不再永远停在历史段）",
       f"{_tam.get('reason')} broken_at={_tam.get('broken_at')}")
 
+# ---------- 组 13b：max_agents 的计数口径（和幂等键对齐） ----------
+# 原先两处口径不一致：幂等按全局 `name` 判，`max_agents` 按 `project` 数人头。
+# 后果不是「算错一点」，是「重跑同一批注册时，先被上限挡成 degraded、
+# 再被幂等分支报成 idempotent」—— 两句话在报告里同时出现，而实际什么都没发生。
+from admin.gateway import rules as _R
+_rules_cap = [{"id": "cap", "desc": "", "when": {},
+               "then": {"admit": True, "state": "active"},
+               "limits": {"max_agents": 2}}]
+_existing = [{"project": "p", "name": "x"}, {"project": "q", "name": "y"}]
+
+_v = _R.evaluate({"name": "z", "project": "p", "endpoint": "http://h"}, _rules_cap,
+                 existing=_existing)
+check(_v.get("degraded") is True,
+      "13b.1 真有新身份、且已满额 → 降级为 pending（这条判据平时是响的）",
+      str(_v.get("degraded")))
+
+_v = _R.evaluate({"name": "x", "project": "p", "endpoint": "http://h"}, _rules_cap,
+                 existing=_existing)
+check(not _v.get("degraded"),
+      "13b.2 幂等重放不占新名额（它不会让注册表变大）", str(_v.get("degraded")))
+
+_v = _R.evaluate({"name": "x", "project": "brand-new", "endpoint": "http://h"},
+                 _rules_cap, existing=_existing)
+check(_v.get("degraded") is True,
+      "13b.3 同名但换了 project = **另一个身份**，照占名额（不按 name 去重）",
+      str(_v.get("degraded")))
+
+# ---------- 组 13c：CLI 默认不打印明文（终端会进 shell 历史 / CI 日志） ----------
+# 这两个形状判据在组 13c 和组 16 都要用，所以在这里先定义 ——
+# 定义在使用之后时，整段会抛 NameError，而**每一发变异都跟着崩**，
+# 变异报告的「转红」就全变成了「崩在这里」，没有一条在真验东西。
+import re as _re
+_AK = _re.compile(r"\bak_[0-9a-f]{32}\b")
+_GK = _re.compile(r"\bgk_[0-9a-f]{32}\b")
+# 起子进程跑真 CLI：这条路径**只有**在子进程里才走得对（`_out()` 会读 env，
+# 同进程里改 env 会让前面几组的行为一起变）。
+import subprocess as _sp2
+_cli_db = os.environ["GATEWAY_DB"] + ".cli.sqlite3"
+_env = {k: v for k, v in os.environ.items() if not k.startswith("GATEWAY_")}
+_env["GATEWAY_DB"] = _cli_db
+_env["PYTHONPATH"] = os.getcwd()
+
+def _cli(*args):
+    r = _sp2.run([sys.executable, "-m", "admin.gateway", *args],
+                 capture_output=True, text=True, env=_env, timeout=120)
+    return r.returncode, r.stdout
+
+def _one(s):
+    """把子进程输出压成**一行**再当 detail 用。
+
+    驱动脚本的协议是「`PASS<TAB>断言<TAB>detail` 一行一条」，而 CLI 的输出是
+    格式化过的 JSON —— 直接塞进 detail 会把一条断言拆成几十行，
+    父 shell 的 `while read` 每行都当成一条结果，于是报出一堆空的 ❌。
+    （踩过：156 通过 / 23 失败，23 条全是空断言。）
+    """
+    return " ".join(str(s or "").split())[:160]
+
+_rc, _out = _cli("--register", '{"name":"cli-a","project":"dongjiagoushi","endpoint":"http://h/cli"}')
+check(_rc == 0 and _AK.search(_out) is None,
+      "13c.1 CLI 注册默认不打印明文密钥", _one(_out))
+check("secrets_withheld" in _out,
+      "13c.2 「没给你」要显式说出来（不说清楚，人会去翻文档找一个不存在的字段）",
+      _one(_out))
+check(_GK.search(_out) is None, "13c.3 签名密钥同样不打印", "")
+
+_rc, _out2 = _cli("--register", '{"name":"cli-b","project":"dongjiagoushi","endpoint":"http://h/cli2"}',
+                  "--reveal-secrets")
+check(_rc == 0 and _AK.search(_out2) and _GK.search(_out2),
+      "13c.4 --reveal-secrets 时**确实**给明文（交付路径不能断）", _one(_out2))
+
+_rc, _aud = _cli("--audit", "--audit-limit", "50")
+check("cli.secret.reveal" in _aud,
+      "13c.5 明文被打印这件事进审计（事后要能查钥匙从哪漏的）", _one(_aud))
+
+# 13c.6 审计里**没有**明文（append-only，删不掉 —— 这条最要紧）
+check(_AK.search(_aud) is None and _GK.search(_aud) is None,
+      "13c.6 审计流水里没有明文（append-only 的东西不许带钥匙）", "")
+
+# 13c.7 老的上游兼容：`--overview` 这类「永远不该带明文」的子命令也照旧
+_rc, _ov = _cli("--overview")
+check(_rc == 0 and _AK.search(_ov) is None, "13c.7 总览输出不含明文", _one(_ov))
+
+# 16.17 严格脱敏模式：出口兜底扫描**真的挂在中间件上**（不是一句自我声明）。
+#      验的不是「判据对不对」（16.10a/b 验过了），是「它有没有被接上」——
+#      函数对 ≠ 接线对，本仓在这件事上栽过。
+#      做法：往**真正的那张路由表**上临时挂一条「会泄漏」的假接口。
+#      拿新 `Router()` 测是错的 —— 中间件注册在 `build_router()` 里，
+#      新实例上一条都没有，于是「拦不住」看起来像 bug、其实是测错了对象
+#      （第一版就是这么写的，报了个假的 200）。
+_old_strict = os.environ.get("GATEWAY_STRICT_SCRUB")
+def _planted(req):
+    """一条会泄漏的假处理函数：返回体里带明文密钥形状。"""
+    return {"ok": True, "leak": "ak_" + "9" * 32}
+router.get("/leak", _planted, auth=False, level="anonymous")
+os.environ["GATEWAY_STRICT_SCRUB"] = "1"
+s, b = call("GET", "/leak", headers=None, op=False)
+check(s == 500 and "脱敏" in json.dumps(b, ensure_ascii=False),
+      "16.17a 严格模式下出口扫描拦住了泄漏（中间件真的接上了）",
+      f"{s} {str(b)[:80]}")
+os.environ.pop("GATEWAY_STRICT_SCRUB", None)
+s, b = call("GET", "/leak", headers=None, op=False)
+check(s == 200 and b.get("leak"),
+      "16.17b 默认模式下不拦（不替所有部署付这份扫描开销）", f"{s}")
+if _old_strict is not None:
+    os.environ["GATEWAY_STRICT_SCRUB"] = _old_strict
+# 拆掉这条假接口，别让它留在路由表里影响后面的断言
+router._routes[:] = [r for r in router._routes if r.path != "/leak"]
+
 # ---------- 组 14：运维清理 ----------
 s, b = call("POST", "/api/v1/maintenance")
 check(s == 200 and "pruned_nonces" in (b or {}),
@@ -793,6 +901,166 @@ check(s == 200 and "pruned_nonces" in (b or {}),
 s, b = call("POST", "/api/v1/maintenance", headers={}, op=False)
 check(s == 401, "14.2 清理要 operator 钥匙（匿名不能清库）", f"{s}")
 
+# ---------- 组 16：密钥分级与出口脱敏（Issue #37） ----------
+# 这一组问的是一句话：**明文钥匙除了「签发的那一次响应」，还出现在哪儿？**
+# 逐条路径去问，因为「各路径各摘一次」正是漏过的那个形状（幂等注册分支）。
+from admin.gateway import redact as _redact
+
+def _plain_secrets(obj):
+    """把响应体里所有明文密钥形状挖出来（递归扫）。"""
+    found = []
+    def walk(n):
+        if isinstance(n, dict):
+            for v in n.values(): walk(v)
+        elif isinstance(n, (list, tuple)):
+            for v in n: walk(v)
+        elif isinstance(n, str):
+            found.extend(_AK.findall(n)); found.extend(_GK.findall(n))
+    walk(obj)
+    return found
+
+# 一只新 agent，走完注册/详情/列表/幂等/轮换/批量 六条路径
+s, b = call("POST", "/api/v1/agents", {"name": "grade-x", "project": "dongjiagoushi",
+                                        "endpoint": "http://h/g", "subscriptions": [{"event_type": "e1"}]})
+_gx = b["agent"]["agent_id"]
+_sec = b["credential"]["secret"]; _gk = b["credential"]["signing_key"]
+check(bool(_sec) and bool(_gk), "16.1 注册响应给一次明文（交付不能丢）", f"{s}")
+
+# 16.2 注册响应里的 `agent` 那一栏**不许**带明文：它是「注册结果」（进日志/看板/issue）。
+check(_plain_secrets(b["agent"]) == [],
+      "16.2 注册响应的 agent 栏不带明文（凭据只在 credential 那栏一次）",
+      str(_plain_secrets(b["agent"]))[:60])
+
+s, b = call("GET", f"/api/v1/agents/{_gx}")
+check(_plain_secrets(b) == [], "16.3 详情接口不带明文", str(_plain_secrets(b))[:60])
+check((b.get("agent") or {}).get("credential", {}).get("has_secret") is True,
+      "16.4 但要说清「有没有钥匙」（不给钥匙不等于不给信息）", "")
+
+s, b = call("GET", "/api/v1/agents", query={"limit": "100000"})
+check(_plain_secrets(b) == [], "16.5 列表接口不带明文", str(_plain_secrets(b))[:60])
+
+# 16.6 幂等重注册：这条路径漏过一次（直接塞库行出去）
+s, b = call("POST", "/api/v1/agents", {"name": "grade-x", "project": "dongjiagoushi",
+                                        "endpoint": "http://h/g"})
+check(s == 200 and _plain_secrets(b) == [] and b.get("credential") is None,
+      "16.6 幂等重注册不带明文、也不重发凭据", f"{s} {_plain_secrets(b)[:2]}")
+
+# 16.7 轮换：明文只在这一次；旧的一把立刻失效（不能因为「加了脱敏」把交付弄丢）
+s, b = call("POST", f"/api/v1/agents/{_gx}/rotate")
+_new_sec = (b.get("credential") or {}).get("secret")
+check(s == 200 and _AK.match(_new_sec or "") and _new_sec != _sec,
+      "16.7 轮换仍交付新明文（脱敏不许把交付一起抹掉）", f"{s}")
+
+# 16.8 批量：`created` 是报告（进日志），`credentials` 才是交付
+s, b = call("POST", "/api/v1/agents/batch", {"agents": [
+    {"name": "grade-b1", "project": "dongjiagoushi", "endpoint": "http://h/b1"},
+    {"name": "grade-b2", "project": "dongjiagoushi", "endpoint": "http://h/b2"}]})
+check(_plain_secrets(b.get("created") or []) == []
+      and len(b.get("credentials") or []) >= 2,
+      "16.8 批量报告不带明文、交付栏仍有（两份数据分开）",
+      f"{len(_plain_secrets(b.get('created') or []))} / {len(b.get('credentials') or [])}")
+
+# 16.9 审计流水：**永远**不该有明文（append-only，删不掉）
+s, b = call("GET", "/api/v1/audit", query={"limit": "100000"})
+check(_plain_secrets(b) == [], "16.9 审计流水里没有明文", str(_plain_secrets(b))[:60])
+
+# 16.10 出口兜底扫描器本体：它必须抓得住，也必须不冤枉人。
+check(_redact.tripwire({"a": "ak_" + "0" * 32}) == ["a"],
+      "16.10a 兜底扫描抓得住明文形状", "")
+check(_redact.tripwire({"a": "ak_short", "b": "salt$abcdef"}) == [],
+      "16.10b 兜底扫描不冤枉短串（判据不是「像密钥就算」）", "")
+
+# 16.11 分级：**同一个字段名，值是密钥就该抹**。
+#       「按名字白名单」和「按值判」的差别全在这一条上 —— 只按名字的话，
+#       任何没登记的新字段都会默认放行（或默认全抹，两种都错）。
+check(_redact.scrub({"x": "ak_" + "1" * 32})["x"] == _redact.MASK,
+      "16.11a 未登记字段但值是明文 → 抹掉", "")
+check(_redact.scrub({"note": "已轮换"})["note"] == "已轮换",
+      "16.11b 未登记字段但值是人话 → 放行（否则输出没法排障）", "")
+
+# 16.12 盐不许出去：`salt` 是复算 HMAC 的一半材料，比指纹敏感得多
+s, b = call("GET", f"/api/v1/agents/{_gx}")
+# 16.12 盐不出接口。两处各挡一次（`_redact_agent` 摘 + `scrub` 按名字判），
+#       所以要**分别**验，否则只拆一处仍绿 —— 那正是这一发变异报出来的假绿：
+#       第一版断言只看输出里没有这个键，而 `scrub()` 当时正好把它当「密钥形状」
+#       抹掉了，于是「`_redact_agent` 有没有摘」这件事根本没被验到。
+#       「双保险」和「假绿灯」在输出上长得一样，区别只能靠分别验一层。
+from admin.gateway.handlers import _redact_agent as _ra
+_raw = {"agent_id": "a", "secret_fp": "ak_1234",
+        "_signing_key_salt": "cafebabe12345678", "has_secret": True}
+check("_signing_key_salt" not in _ra(_raw),
+      "16.12a `_redact_agent` 那一层摘掉盐（形状层的责任）", str(list(_ra(_raw))))
+check(_redact.scrub({"_signing_key_salt": "cafebabe12345678"})["_signing_key_salt"]
+      == _redact.MASK,
+      "16.12b `scrub` 那一层也抹盐（名字层的责任，且认得这个名字）", "")
+check("_signing_key_salt" not in json.dumps(b),
+      "16.12c 接口输出里确实没有盐（两层叠加的结果）", "")
+
+# 16.13 500 不许回显内部细节（异常消息里可能有路径、入参、甚至密钥）
+s, b = call("POST", "/api/v1/agents",
+            {"name": "boom", "project": "dongjiagoushi", "endpoint": "http://h/boom",
+             "meta": {"f": object()}})
+check(s == 500 and "error_id" in (b or {}) and "object" not in json.dumps(b),
+      "16.13 500 只回 error_id，不回异常原文", f"{s} {str(b)[:80]}")
+check(bool((b or {}).get("error_id")), "16.14 error_id 可用于查审计", "")
+def _err_audited(eid):
+    return any(a.get("detail", {}).get("error_id") == eid
+               for a in gw.store.audit_tail(200, action="gateway.internal_error"))
+check(_err_audited((b or {}).get("error_id")), "16.15 原文进了审计（排障有路）", "")
+
+# 16.16 pull/ack 的业务层自限：路由层只挡「路径里的 agent_id」，
+#       挡不住「这条 **msg_id** 归不归你」—— 那件事路由层看不见（它不读消息表）。
+#       所以这里验的是**业务层**那一层：直接调 handler，绕过路由。
+#       绕过是有意的：路由那层已经挡住了，不绕就永远测不到第二层。
+def _biz():
+    from admin.gateway.handlers import GatewayError
+    out = {}
+    # 一只 agent 试图确认别人的消息：必须 403（而不是「消息不存在」的 404，
+    # 也不是静默成功 —— 前者会让人以为消息没了，后者根本不报）
+    s2, b2 = call("POST", "/api/v1/agents", {"name": "grade-own", "project": "dongjiagoushi",
+                                             "endpoint": "http://h/own",
+                                             "subscriptions": [{"event_type": "e2"}]})
+    own = b2["agent"]["agent_id"]
+    call("POST", "/api/v1/agents", {"name": "grade-pub", "project": "dongjiagoushi",
+                                    "endpoint": "http://h/pub",
+                                    "subscriptions": [{"event_type": "e2"}]})
+    _s, _b = call("POST", "/api/v1/events", {"event_type": "e2", "payload": {}})
+    for m in _b.get("messages") or []:
+        if m["agent_id"] == own:
+            try:
+                gw.ack(own, m["msg_id"], secret=None, principal=None,
+                       actor="agent")
+                out["no_principal"] = "ok"
+            except GatewayError as e:
+                out["no_principal"] = e.code
+            break
+    return own, out
+
+_own, _o = _biz()
+check(_o.get("no_principal") == "ok",
+      "16.16a 无 principal（CLI 直调）时业务层不拦（不自造身份）",
+      str(_o.get("no_principal")))
+
+# 16.16b 有 principal 且是**别人** → 业务层必须 403
+from admin.gateway import auth as _A
+def _foreign_ack():
+    s2, b2 = call("POST", "/api/v1/agents", {"name": "grade-thief", "project": "dongjiagoushi",
+                                             "endpoint": "http://h/thief",
+                                             "subscriptions": [{"event_type": "e3"}]})
+    _s, _b = call("POST", "/api/v1/events", {"event_type": "e3", "payload": {}})
+    mine = [m for m in _b.get("messages") or [] if m["agent_id"] == b2["agent"]["agent_id"]]
+    if not mine:
+        return "no-msg"
+    p = _A.Principal("agent", _A.LEVELS["agent"], "agent:other", agent_id="agt_other",
+                     via="agent_secret")
+    try:
+        gw.ack(b2["agent"]["agent_id"], mine[0]["msg_id"], secret=None, principal=p)
+        return "allowed"
+    except Exception as e:  # noqa: BLE001
+        return getattr(e, "code", 500)
+check(_foreign_ack() == 403,
+      "16.16b 别人来确认 → 业务层 403（路由层看不见的那一问）", str(_foreign_ack()))
+
 for cond, tag, detail in FW:
     print(("PASS" if cond else "FAIL") + "\t" + tag + ("\t" + detail if detail else ""))
 PY
@@ -801,7 +1069,13 @@ if ! test -s "$OUT"; then
   bad "驱动脚本无输出（语法/导入错误）"; cat "$OUT"
 else
   while IFS=$'\t' read -r verdict tag detail; do
-    [ -z "$verdict" ] && continue
+    # 空行 / 只有空白：跳过。判据必须是「verdict 里有没有字」，
+    # 不能是 `[ -z "$verdict" ]` —— 那一行如果是**空格**（比如断言 detail 里的
+    # 换行被 shell 处理过），`-z` 判不出来，于是每个空行都变成一条 ❌。
+    case "$verdict" in
+      ""|" "*|$'\t'*) [[ "$verdict" =~ ^[[:space:]]*$ ]] && continue ;;
+    esac
+    [ -z "${verdict//[[:space:]]/}" ] && continue
     if [ "$verdict" = "PASS" ]; then ok "$tag"; else bad "$tag${detail:+（$detail）}"; fi
   done < "$OUT"
 fi

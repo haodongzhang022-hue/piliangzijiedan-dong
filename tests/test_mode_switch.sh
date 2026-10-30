@@ -1246,6 +1246,76 @@ grep -qx "HAS_WARN True" /tmp/mode.stalepage.out && grep -qx "ROW_MARKED True" /
   && ok "12.7 管理台把「结论已过期」显式标出来（页面不许比机器乐观）" \
   || bad "12.7 页面看着一切正常、其实什么都不知道：$(cat /tmp/mode.stalepage.out|tr '\n' ' ')"
 
+# ============================================================
+# 第 13 组：配置从哪来（env 静默盖住库里的值 —— 调了不生效）
+# ------------------------------------------------------------
+# 这一组不是安全，是**稳定性**：一个「改了没反应」的旋钮比没有旋钮更费人。
+# 判据是「必须说出来」，不是「不许覆盖」——部署侧确实需要 env 优先级。
+# ============================================================
+$PY - <<'EOF' > /tmp/mode.cfgsrc.out 2>&1
+import os, sys, json, tempfile
+sys.path.insert(0, os.getcwd())
+from admin.gateway.store import Store
+from admin.gateway import mode as M
+
+def fresh():
+    """每一次都用**新库**：配置项存在 meta 里，共用库会让后一条用例
+    读到前一条写下的值（这一组第一条断言就会绿得毫无意义）。"""
+    d = tempfile.mkdtemp(dir="/tmp")
+    return Store(os.path.join(d, "cfg.sqlite3"))
+
+# 13.1 只有库里有值 → 来源 db，没被盖
+st = fresh(); st.meta_set(M.K_TRIP, "2")
+os.environ.pop("GATEWAY_MODE_TRIP_AFTER", None)
+c = M.config_source(st)[M.K_TRIP]
+print("ONLY_DB", c["effective"], c["from"], c["shadowed"])
+
+# 13.2 库里有值、env 也设着 → **必须报 shadowed**（这是这一组的全部意义）
+os.environ["GATEWAY_MODE_TRIP_AFTER"] = "5"
+c = M.config_source(st)[M.K_TRIP]
+print("SHADOWED", c["effective"], c["from"], c["shadowed"], c["db"], c["env"])
+
+# 13.3 env 与库一致 → 不算「被盖」（报 shadowed 会让人白查一遍）
+os.environ["GATEWAY_MODE_TRIP_AFTER"] = "2"
+c = M.config_source(st)[M.K_TRIP]
+print("SAME", c["effective"], c["from"], c["shadowed"])
+
+# 13.4 都没设 → default
+os.environ.pop("GATEWAY_MODE_TRIP_AFTER", None)
+st2 = fresh()
+c = M.config_source(st2)[M.K_TRIP]
+print("DEFAULT", c["effective"], c["from"], c["shadowed"])
+
+# 13.5 状态里带着这张表（否则只有 CLI 看得到，看板还是瞎的）
+os.environ["GATEWAY_MODE_TRIP_AFTER"] = "7"
+st3 = fresh(); st3.meta_set(M.K_TRIP, "2")
+rt = M.ModeRuntime(st3, probe=lambda: (True, "ok"))
+s = rt.status()
+print("IN_STATUS", s["config_source"][M.K_TRIP]["shadowed"],
+      s["config_source"][M.K_TRIP]["effective"])
+os.environ.pop("GATEWAY_MODE_TRIP_AFTER", None)
+EOF
+
+grep -qx "ONLY_DB 2 db False" /tmp/mode.cfgsrc.out \
+  && ok "13.1 只有库里有值时：来源 db、不算被盖（先证明这条判据平时是绿的）" \
+  || bad "13.1 config_source 基本情形错了：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "SHADOWED 5 env True 2 5" /tmp/mode.cfgsrc.out \
+  && ok "13.2 env 盖住库里的值时报 shadowed（调了不生效，必须说出来）" \
+  || bad "13.2 env 静默盖住了库里的值：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "SAME 2 env False" /tmp/mode.cfgsrc.out \
+  && ok "13.3 env 与库一致时不算被盖（否则人会去查一个不存在的问题）" \
+  || bad "13.3 恒报 shadowed（这条判据没有区分力）：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "DEFAULT 3 default False" /tmp/mode.cfgsrc.out \
+  && ok "13.4 都没设时报 default（不假装「配过」）" \
+  || bad "13.4 默认来源报错了：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
+grep -qx "IN_STATUS True 7" /tmp/mode.cfgsrc.out \
+  && ok "13.5 状态里带着 config_source（看板也看得见，不只 CLI）" \
+  || bad "13.5 config_source 没进状态：$(tr '\n' ' ' < /tmp/mode.cfgsrc.out)"
+
 echo ""
 echo "=========================================="
 echo "结果：${pass} 通过 / ${fail} 失败"

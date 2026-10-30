@@ -102,12 +102,63 @@ K_TICKED = "mode.ticked_at"    # 上次自动探针的时刻（节流用）
 PROBE_STALE_SEC = 300.0
 
 
+def _env_int(name):
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def config_source(store=None):
+    """配置**从哪儿来的**。三个开关各说一句，不合成一个 `"env"`。
+
+    这件事原先没人管：`trip_after()` 是「env 优先，其次库」，看起来讲道理，
+    实际效果是**运维在 CLI 上改的值会被一个没人记得的 env 静默盖掉**，
+    而 `--mode-trip-after` 的报告只说了「env 存在时优先」，没说「现在正在被盖」。
+
+    发现它的代价很具体：调阈值调了三次「怎么不生效」，最后才想到 env。
+    这类问题的修法不是「去掉 env 优先级」（部署侧确实需要 env），
+    而是**让覆盖这件事说出来** —— 状态里带一个 `config_source`，
+    值读的是库、而 env 也设着的时候，页面和 CLI 都能直接看见。
+
+    返回 `{键: {"effective", "from", "db", "env", "shadowed"}}`。
+    """
+    out = {}
+    for key, env_name, getter in (
+            (K_TRIP, "GATEWAY_MODE_TRIP_AFTER", trip_after),
+            (K_TICK, "GATEWAY_MODE_TICK_SEC", tick_interval)):
+        dbv = (store.meta_get(key, "") or "").strip() if store is not None else ""
+        envv = (os.environ.get(env_name) or "").strip()
+        if envv:
+            src = "env"
+        elif dbv:
+            src = "db"
+        else:
+            src = "default"
+        out[key] = {
+            "effective": getter(store),
+            "from": src,
+            "db": dbv,
+            "env": envv,
+            # 「库里有值、但被 env 盖着」—— 就是那种调了不生效的情形。
+            "shadowed": bool(dbv and envv and dbv != envv),
+            "env_name": env_name,
+        }
+    return out
+
+
 def trip_after(store=None):
     """连续失败多少次触发自动降级。
 
     环境变量优先（部署侧能调），其次库里（运维在接口上改的），最后默认 3。
     **不允许 0**：0 或负数等于关掉保护，而「关掉保护」和「保护没触发」长得一样，
     这是最不该静默发生的一种配置。
+
+    env 盖住库里那个值的时候，`config_source()` 会报 `shadowed: true`，
+    状态里也带着 —— 优先级保留，但**不再静默**。
     """
     raw = (os.environ.get("GATEWAY_MODE_TRIP_AFTER") or "").strip()
     if not raw and store is not None:
@@ -563,6 +614,9 @@ class ModeRuntime:
             "fail_streak": self._streak(),
             "trip_after": trip_after(self.store),
             "tick_after": tick_interval(self.store),
+            # 「这个值是从哪来的」——见 `config_source()`：
+            # env 盖住库里那个值时必须说出来，否则「调了不生效」只能靠猜。
+            "config_source": config_source(self.store),
             "last_probe": last,
             # 探针结论的新鲜度（见 `freshness()`）。字段名直接叫 `probe_stale`，
             # 是为了让人在页面上**先看到「这条结论过期了」**，而不是先看到

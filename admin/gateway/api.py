@@ -38,6 +38,7 @@ import uuid
 
 from . import auth as _auth
 from . import mode as _mode
+from . import redact as _redact
 from . import rules as _rules
 from . import signing as _signing
 from .signing import SCHEME_V1, build_auth  # noqa: F401
@@ -173,6 +174,10 @@ def build_router(gateway=None):
         p = _auth.detect(req["headers"], store=gw.store)
         req["ctx"]["principal"] = p
         req["ctx"]["level"] = p.level
+        # 把库递到 ctx 里：`router._internal_error()` 是**最后一道**兜底，
+        # 它拿不到 Gateway 实例，只能靠这里递下去 —— 否则 500 的原文就无处可落，
+        # 要么丢掉（排障无门），要么回给调用方（泄漏面）。
+        req["ctx"]["store"] = gw.store
         # 兼容旧字段：业务层（handlers）过去用 ctx["agent_id"]/["secret"]，
         # 这里只在「agent 身份」时才填，别把 operator 的令牌当 agent 密钥递下去。
         if p.cred_kind == "agent":
@@ -375,6 +380,33 @@ def build_router(gateway=None):
         return resp
 
     @r.middleware
+    def scrub_egress(req, nxt):
+        """出口兜底扫描：`GATEWAY_STRICT_SCRUB=1` 时，响应体里**不许有明文密钥形状**。
+
+        它是最后一道，不是第一道。正常路径都不该需要它 —— 留着是因为
+        「正常路径」这个假设错过一次（幂等注册分支漏摘哈希）。
+        常态不扫：它要遍历整个响应体，热路径上不该付这份钱。
+        """
+        resp = nxt()
+        if not _redact.strict():
+            return resp
+        try:
+            hits = _redact.tripwire(resp.body)
+        except Exception:  # noqa: BLE001
+            return resp      # 扫描器自己坏了，不该把一次正常响应变成 500
+        if hits:
+            gw.store.audit(_actor(req), "gateway.scrub.violation", req["path"],
+                           {"fields": hits[:10], "count": len(hits),
+                            "note": "严格模式下响应体里出现了明文密钥形状"})
+            return Response(500, {
+                "ok": False,
+                "error": "响应脱敏自检未通过（详情已记入审计）",
+                "fields": hits[:10],
+                "hint": "这是网关自身的缺陷：某条返回路径漏了 redact.scrub()",
+            })
+        return resp
+
+    @r.middleware
     def error_shape(req, nxt):
         """统一形状：**失败一定带 `ok:false` + `error`**。
 
@@ -521,13 +553,15 @@ def build_router(gateway=None):
         q = req["query"]
         return gw.pull(req["params"]["agent_id"],
                        limit=_int_q(q, "limit", 50),
-                       secret=req["ctx"].get("secret"))
+                       secret=req["ctx"].get("secret"),
+                       principal=req["ctx"].get("principal"))
 
     def h_ack(req):
         body = req["body"] or {}
         return gw.ack(req["params"]["agent_id"], req["params"]["msg_id"],
                       ok=body.get("ok", True), note=body.get("note", ""),
-                      secret=req["ctx"].get("secret"), actor=_actor(req))
+                      secret=req["ctx"].get("secret"), actor=_actor(req),
+                      principal=req["ctx"].get("principal"))
 
     def h_messages(req):
         q = req["query"]

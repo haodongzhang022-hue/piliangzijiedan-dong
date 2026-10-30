@@ -10,12 +10,62 @@ import sys
 import time
 
 from . import mode as _mode
+from . import redact as _redact
 from .api import build_router
 from .handlers import Gateway, GatewayError
 from .store import Store
 
 
-def _out(obj):
+#: 明文密钥在 CLI 输出里要不要露出来。
+#:
+#: **默认不露**。理由不是「终端里没人看」，而是终端里的东西会去别的地方：
+#: CI 日志、`tee` 出来的文件、截图、粘贴进 issue。一把钥匙只要落过一次锚点，
+#: 它就再也不是「只在这一次响应里」了 —— 而注册/轮换的整套纪律（明文只给一次、
+#: 库里只有哈希）正是建立在「只此一次」上的。
+#:
+#: 真需要交付给别人时显式加 `--reveal-secrets`，那一下是**人的决定**，
+#: 并且会落一条审计（`cli.secret.reveal`）。默认不打，是让「习惯」和「纪律」同向。
+ENV_REVEAL = "GATEWAY_CLI_REVEAL_SECRETS"
+
+
+def _reveal():
+    return str(os.environ.get(ENV_REVEAL) or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _audit_reveal(gw, what, subject=""):
+    """明文被打印到终端时记一笔。**不记内容，只记这件事发生了。**
+
+    为什么值得一条审计：明文「只此一次」的纪律靠两件事撑着 ——
+    ① 库里只有哈希；② 明文只在签发响应里出现过。
+    第 ② 条在 CLI 上一旦被 `tee` 出去就不再是「一次」了。所以这个动作要留痕：
+    事后要查「这把钥匙是什么时候、从哪个入口漏出去的」，这是唯一能查的地方。
+    """
+    try:
+        gw.store.audit("cli", "cli.secret.reveal", str(subject),
+                       {"what": what, "via": "--reveal-secrets",
+                        "note": "明文打印到终端（会进 shell 历史 / CI 日志）"})
+    except Exception:  # noqa: BLE001
+        pass  # 记不上账不该让「已经打印出去的东西」报错——账是补的，不是门的条件
+
+
+def _out(obj, allow_secret=None):
+    """打印结果。`allow_secret=None` → 跟随 `--reveal-secrets` / env。
+
+    `allow_secret=False` 用于「这份输出**永远**不该带明文」的子命令
+    （总览、列表、审计）—— 那些路径上没有「需要交付钥匙」的正当理由。
+    """
+    reveal = _reveal() if allow_secret is None else bool(allow_secret)
+    if not reveal:
+        scrubbed = _redact.scrub(obj, allow=("public", "internal"))
+        # 「没给你」必须说出来。悄悄少给一个字段，人会以为「网关没这个概念」，
+        # 然后去翻文档找那个不存在的字段 —— 比多一行提示更费人。
+        if scrubbed != obj:
+            if isinstance(scrubbed, dict):
+                scrubbed["secrets_withheld"] = (
+                    "明文密钥未打印（终端/CI 日志会留档）。要交付给别人时加 "
+                    "--reveal-secrets（会落一条审计）。")
+        obj = scrubbed
     print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
 
 
@@ -63,6 +113,9 @@ def main(argv=None):
                     help="看通知出口状态（配没配、上次发什么了）")
     ap.add_argument("--notify-test", action="store_true",
                     help="真发一条测试通知到 GATEWAY_NOTIFY_URL（不配则不发，如实说）")
+    ap.add_argument("--reveal-secrets", action="store_true",
+                    help="在输出里打印明文密钥（注册/轮换交付用；默认不打印，"
+                         "因为终端与 CI 日志会留档）")
     ap.add_argument("--sign-request", action="store_true",
                     help="给 CLI 的写动作带一条 requests 签名头（配合 --signing-key）")
     # ---- 第二道：请求签名（Issue #34 之后那轮） ----
@@ -80,6 +133,8 @@ def main(argv=None):
                     help="验一条签名头（要 --signing-key 或 env）")
     args = ap.parse_args(argv)
 
+    if args.reveal_secrets:
+        os.environ[ENV_REVEAL] = "1"
     if args.db:
         os.environ["GATEWAY_DB"] = args.db
     if args.signing_key and not os.environ.get("GATEWAY_OPERATOR_SIGNING_KEY"):
@@ -140,10 +195,16 @@ def main(argv=None):
         elif args.audit:
             _out(gw.audit_tail(args.audit_limit))
         elif args.register:
-            _out(gw.register(json.loads(args.register)))
+            out = gw.register(json.loads(args.register))
+            if _reveal():
+                _audit_reveal(gw, "register", (out.get("agent") or {}).get("agent_id"))
+            _out(out)
         elif args.register_batch:
-            _out(gw.register_batch(json.loads(args.register_batch),
-                                   dry_run=args.dry_run))
+            out = gw.register_batch(json.loads(args.register_batch),
+                                    dry_run=args.dry_run)
+            if _reveal() and (out.get("credentials") or []):
+                _audit_reveal(gw, "register.batch", out.get("batch", ""))
+            _out(out)
         elif args.trigger:
             spec = json.loads(args.trigger)
             _out(gw.trigger(spec.get("event_type"), spec.get("payload") or {}))
@@ -187,16 +248,32 @@ def main(argv=None):
             eff = _mode.trip_after(gw.store)
             gw.store.audit("cli", "mode.trip_after", "",
                            {"raw": args.mode_trip_after, "effective": eff})
+            src = _mode.config_source(gw.store)[_mode.K_TRIP]
             _out({"ok": True, "trip_after": eff,
                   "requested": args.mode_trip_after,
                   "corrected": eff != args.mode_trip_after,
-                  "note": ("0 / 负数等于关掉保护，会被纠正成 3"
-                           if eff != args.mode_trip_after else
-                           "env GATEWAY_MODE_TRIP_AFTER 存在时优先于库里的值")})
+                  # 「写进去了不等于生效了」。env 盖着的时候必须当场说 ——
+                  # 否则运维会以为阈值调好了，然后对着一个不降级的网关查半天。
+                  "effective_from": src["from"],
+                  "shadowed_by_env": src["shadowed"],
+                  # 先说「这次写进去的值生效了没」，再说「有没有被 env 盖着」——
+                  # 两件事都会让 `trip_after != requested`，混成一句就会归错因
+                  # （本轮第一版就把「0 被纠正成 3」报成了「被 env 盖着」）。
+                  "note": "；".join(
+                      [x for x in (
+                          ("0 / 负数等于关掉保护，会被纠正成 "
+                           f"{eff}") if eff != args.mode_trip_after else "",
+                          (f"⚠️ 环境变量 {src['env_name']}={src['env']} "
+                           f"盖住库里的值，生效的是 {eff}") if src["shadowed"] else "",
+                          "" if src["shadowed"] else f"已生效（来源 {src['from']}）",
+                      ) if x])})
         elif args.security:
             _out({"ok": True, "security": gw.security_posture()})
         elif args.rotate:
-            _out(gw.rotate_secret(args.rotate, actor="operator"))
+            out = gw.rotate_secret(args.rotate, actor="operator")
+            if _reveal():
+                _audit_reveal(gw, "rotate", args.rotate)
+            _out(out)
         elif args.revoke:
             _out(gw.revoke_secret(args.revoke, reason=args.reason, actor="operator"))
         elif args.endpoints:
