@@ -493,6 +493,105 @@ def build_router(gateway=None):
                                  dry_run=bool(body.get("dry_run")),
                                  batch=body.get("batch"))
 
+    def _acting_agent(req):
+        """这次领单/结单**以谁的账**来做。
+
+        两种来源，都要求「本人证据」，不接受自报：
+
+        ① 认证主体本身就是 agent（最常见）；
+        ② 主体是 operator/master，**但同时带了有效的 agent 凭据**
+           （`X-Agent-Id` + `X-Agent-Secret` 验得过）。
+
+        为什么必须有第 ② 条：一个常驻客户端通常**同时**持有 operator 钥匙
+        （建单/看池）和自己的 `ak_`（领活）。`authenticate` 按「最高权限优先」
+        只认 operator，于是那条合法的领单会被判成「operator 代领」→ 403。
+        那是把「客户端手里有两把钥匙」误报成「越权」，对接方会去查一个不存在的
+        权限问题。所以这里补一条：**带了验得过的 agent 凭据，就按那个 agent 记账**
+        ——这不是降级，也不是代领，他手里确实有那把钥匙。
+
+        operator 单独来（没带 agent 凭据）仍然 403：租约、回收、审计都按
+        「谁拿着」算账，治理面代领会让每一笔账都对不上人。
+        """
+        p = req["ctx"].get("principal")
+        aid = getattr(p, "agent_id", None)
+        if aid:
+            return aid, req["ctx"].get("secret"), getattr(p, "via", "")
+        h = req["headers"] or {}
+        aid = h.get("X-Agent-Id") or ""
+        sec = h.get("X-Agent-Secret") or ""
+        if aid and sec:
+            stored = gw.store.get_secret_hash(aid)
+            if stored and _auth.verify_secret(sec, stored):
+                # 审计口径跟着变：这一笔记到 `agent:<id>` 头上，不是 operator。
+                return aid, sec, "agent_secret_with_operator"
+        return None, None, ""
+
+    # ---------------- 工单池（Issue #45） ----------------
+    def h_work_create(req):
+        return gw.work_create(req["body"] or {}, actor=_actor(req))
+
+    def h_work_list(req):
+        q = req["query"]
+        handoff = q.get("handoff")
+        if handoff is not None:
+            handoff = str(handoff).strip().lower() not in ("0", "false", "no", "")
+        return gw.work_list(state=q.get("state"), project=q.get("project"),
+                            holder=q.get("holder"), handoff=handoff,
+                            limit=_int_q(q, "limit", 200))
+
+    def h_work_get(req):
+        return gw.work_get(req["params"]["work_id"])
+
+    def h_work_claim(req):
+        # 身份取自**认证主体**（或验得过的 agent 凭据），不取 body：
+        # `claimed_by` 要是自报的，两个人可以同时声称自己是同一个 agent，
+        # 原子性就白做了。
+        aid, sec, via = _acting_agent(req)
+        if not aid:
+            raise GatewayError(
+                "领单要 agent 身份（注册时签发的那把 ak_）",
+                code=403,
+                extra={"hint": ("operator 钥匙代表治理方，不代表某个干活的人；"
+                                "租约、回收、审计都按『谁拿着』算账，代领会让每一笔账"
+                                "都对不上人。两条正当做法：① 只带自己的 ak_"
+                                "（X-Agent-Id + X-Agent-Secret）② 两把钥匙都带 —— "
+                                "验得过的那把 agent 凭据说了算。")})
+        return gw.work_claim(aid, req["body"] or {},
+                             actor=f"agent:{aid}" if via else _actor(req),
+                             secret=sec)
+
+    def h_work_finish(req):
+        aid, sec, via = _acting_agent(req)
+        # 治理面（operator / master）允许代结（`force`），但那次结单在审计里
+        # 带 `force: true` 且 actor 是 operator —— 「谁按的确认键」能查出来。
+        force = aid is None
+        return gw.work_finish(req["params"]["work_id"], req["body"] or {},
+                              agent_id=aid,
+                              actor=f"agent:{aid}" if via else _actor(req),
+                              force=force, secret=sec)
+
+    def h_work_renew(req):
+        aid, sec, _via = _acting_agent(req)
+        return gw.work_renew(req["params"]["work_id"], req["body"] or {},
+                             agent_id=aid, force=aid is None, secret=sec)
+
+    def h_work_handoff(req):
+        body = req["body"] or {}
+        return gw.work_handoff(req["params"]["work_id"],
+                               on=bool(body.get("handoff", True)),
+                               actor=_actor(req))
+
+    def h_work_cancel(req):
+        body = req["body"] or {}
+        return gw.work_cancel(req["params"]["work_id"],
+                             reason=body.get("reason", ""), actor=_actor(req))
+
+    def h_work_stats(req):
+        return gw.work_stats()
+
+    def h_work_reclaim(req):
+        return gw.work_reclaim(actor=_actor(req))
+
     # ---------------- 生命周期 ----------------
     def h_list_agents(req):
         q = req["query"]
@@ -676,5 +775,35 @@ def build_router(gateway=None):
            "拉取待投消息（只能拉自己的）", "agent_or_operator", method="get")
     _gated(f"{API_PREFIX}/agents/{{agent_id}}/messages/{{msg_id}}/ack", h_ack,
            "确认消息（只能确认自己的）", "agent_or_operator")
+
+    # ---------------- 工单池（Issue #45：外部调度方按同一套协议领活） ----------------
+    # 读要 operator：池子里的标题/项目本身就是「谁在做什么」的地图（与 §6 同判据）。
+    # 领/结要 agent：**干活的人是 agent，不是治理方** —— 租约、回收、审计都按
+    # 「谁拿着」算账，代领会让每一笔账都对不上人。
+    _gated(f"{API_PREFIX}/work", h_work_create,
+           "建单（往池子里放活；默认不托管给人，handoff=true 才让 AI 领）",
+           "operator")
+    _gated(f"{API_PREFIX}/work", h_work_list, "工单池（按优先级降序）",
+           "operator", method="get")
+    _gated(f"{API_PREFIX}/work/stats", h_work_stats,
+           "接单池概况（积压/在做/托管存量）", "operator", method="get")
+    _gated(f"{API_PREFIX}/work/reclaim", h_work_reclaim,
+           "回收租约到期的单（占坑不干活自动回池；超次数判 failed）",
+           "operator")
+    _gated(f"{API_PREFIX}/work/claim", h_work_claim,
+           "领一张单（原子；默认只领显式托管单；一次一张不瞬发）",
+           "agent_or_operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}", h_work_get, "单张工单详情",
+           "operator", method="get")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/finish", h_work_finish,
+           "回传结果（只有持有人能结；治理面代结会记 force）",
+           "agent_or_operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/renew", h_work_renew,
+           "续租（心跳；干得比租约长必须续，否则单子会被回收给别人）",
+           "agent_or_operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/handoff", h_work_handoff,
+           "托管/收回托管（决定 AI 能不能领这张单）", "operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/cancel", h_work_cancel,
+           "取消（终态；已结的单不能再取消）", "operator")
 
     return r, gw

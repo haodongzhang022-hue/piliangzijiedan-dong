@@ -103,6 +103,25 @@ main:
             python3 -m admin.gateway --overview | head -20
             python3 -m admin.gateway --endpoints | head -30
 
+    - name: work pool signal lights
+      docker:
+        image: python:3.11
+      stages:
+        - name: work pool test
+          # 信号灯：建单/优先级调度/**并发原子领取**/租约回收/结单归属/权限/模式一致。
+          # 第 3 组是**真开线程抢单**（12 线程抢 26 张），第 9 组会把状态守卫拆掉重跑
+          # ——拆掉后必须撞出重复领取，否则说明断言没在断言。
+          # 完全自持，不依赖上游 local-agent，纯标准库。
+          script: |
+            set -e
+            echo "==== 接单池信号灯 ===="
+            bash tests/test_work_pool.sh
+            echo ""
+            echo "==== 接单池 CLI 可跑性 ===="
+            export GATEWAY_DB=/tmp/gw_work_ci.sqlite3
+            python3 -m admin.gateway --work-create '{"title":"ci 建单","priority":80,"handoff":true}' | head -6
+            python3 -m admin.gateway --work-stats | head -12
+
     - name: agent signing signal lights
       docker:
         image: python:3.11

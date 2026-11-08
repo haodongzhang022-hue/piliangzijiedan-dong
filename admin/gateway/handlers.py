@@ -628,6 +628,171 @@ class Gateway:
         st["probe"] = self.mode.probe(note_only=True)
         return {"ok": True, "mode": st}
 
+    # ---------------- 工单池（Issue #45：外部调度方领活） ----------------
+    def work_create(self, body, actor="operator"):
+        """建单。**建单是治理面动作**（operator）：往池子里放活等于派活。
+
+        建单会发一条 `work.created` 事件 —— 订阅了它的执行方（游戏 / 中控 /
+        NPC 调度器）能立刻知道「有活进来了」，不必轮询。事件是**旁路**：
+        `trigger()` 自己兜住了模式与异常，发不出去不影响单子已经建成。
+        """
+        body = dict(body or {})
+        title = str(body.get("title") or "").strip()
+        if not title:
+            raise GatewayError("缺 title（工单得有个名字，否则审计里全是空串）",
+                               code=422, extra={"field": "title"})
+        pr = body.get("priority", 50)
+        try:
+            pr = int(pr)
+        except (TypeError, ValueError):
+            raise GatewayError(f"priority 必须是整数，收到 {pr!r}", code=422,
+                               extra={"field": "priority"})
+        item = self.store.create_work(
+            title=title, payload=body.get("payload") or {}, priority=pr,
+            project=body.get("project") or "", tags=body.get("tags") or [],
+            handoff=bool(body.get("handoff")))
+        self.store.audit(actor, "work.create", item["work_id"],
+                         {"title": title, "priority": pr,
+                          "handoff": item["handoff"],
+                          "project": item["project"]})
+        ev = self._emit_work_event("work.created", item)
+        return {"ok": True, "work": item, "event": ev}
+
+    def _emit_work_event(self, event_type, item):
+        """工单事件回流：**只发不含敏感字段的投影**。
+
+        payload 里是任务内容，可能是「谁的料、什么参数」——把它原样扇给所有
+        订阅方，等于让任何一个接入方读全量任务。所以这里只发 id/标题/优先级/
+        状态这层「有活」的信号；要细节的人自己 `GET /work/{id}`（那要 operator
+        或者自己领到）。这条边界与 §6「读别人的消息体=治理面」是同一个判据。
+        """
+        brief = {k: item.get(k) for k in
+                 ("work_id", "title", "priority", "state", "project",
+                  "handoff", "attempts")}
+        try:
+            return self.trigger(event_type, brief, actor="work")
+        except Exception as e:  # noqa: BLE001
+            # 事件是旁路：发不出去不该让「单子已经建成」这件事回滚。
+            # 但也不静默 —— 记一笔，否则「订阅方没收到」会变成查不出的悬案。
+            self.store.audit("work", "work.event.failed", item.get("work_id", ""),
+                             {"event": event_type, "error": f"{type(e).__name__}: {e}"})
+            return {"ok": False, "error": str(e), "event_type": event_type}
+
+    def work_list(self, **kw):
+        limit = kw.pop("limit", 200)
+        items = self.store.list_work(limit=limit, **kw)
+        return {"ok": True, "work": items, "count": len(items),
+                "stats": self.store.work_stats()}
+
+    def work_get(self, work_id):
+        item = self.store.get_work(work_id)
+        if item is None:
+            raise GatewayError("工单不存在", code=404)
+        return {"ok": True, "work": item}
+
+    def work_claim(self, agent_id, body=None, actor=None, secret=None):
+        """**领取**：本仓库这一侧的核心动作。
+
+        三条硬约束都在这一个方法里，且都写在代码里（不只是文档）：
+
+        ① 原子性：交给 `store.claim_work()` 的带守卫 UPDATE，不做「先查后写」。
+        ② 默认不抢人的单：`only_handoff=True`（默认），只碰**显式托管**过的单；
+           要碰人的单必须显式传 `only_handoff=false`，那一下是人的决定。
+        ③ 不瞬发：不做「一建就发」或「本方法内部连领 N 张」——一次调用最多一张，
+           节拍由调用方拿（游戏主循环 / NPC 的 tick），网关不替它定速。
+        """
+        body = dict(body or {})
+        # 凭据要**真验**：路由层的 `authenticate` 只认「带了两把」，不验对不对；
+        # 验密码这一步一直归业务层（见 `_auth()` 的注释）。漏了它，
+        # 「拿错密钥也能领单」——而那正是「谁拿着这张单」的账要记的东西。
+        self._auth(agent_id, secret)
+        # `off` 与 trigger/pull 同一个口径：停摆就是**现在别动**。
+        # 只拦 claim 不拦 finish —— 手上的活停下不结账，账就搅浑了
+        # （和 `ack` 在 off 下照收是同一条理由）。
+        if self.mode.get() == "off":
+            self.store.audit(f"agent:{agent_id}", "work.claim.blocked", "",
+                             {"mode": "off", "reason": "模式为 off：派单整体停摆"})
+            return {"ok": True, "work": None, "count": 0, "blocked": True,
+                    "mode": "off",
+                    "note": ("当前模式 off：派单停摆，不领新单。"
+                             "要干活切 manual（人开车），要自动切 auto。"),
+                    "stats": self.store.work_stats()}
+        only_handoff = body.get("only_handoff", True)
+        if isinstance(only_handoff, str):
+            only_handoff = only_handoff.strip().lower() not in ("0", "false", "no", "off")
+        out = self.store.claim_work(
+            agent_id,
+            lease_sec=body.get("lease_sec") or 300,
+            project=body.get("project") or None,
+            only_handoff=bool(only_handoff),
+            priority_min=(int(body["priority_min"])
+                          if body.get("priority_min") is not None else None))
+        item = out.get("item")
+        if item is None:
+            return {"ok": True, "work": None, "count": 0,
+                    "reason": out.get("reason", "empty"),
+                    "note": ("队列空" if out.get("reason") == "empty"
+                             else "并发争抢没抢到（别人先拿到了，不是出错）"),
+                    "stats": self.store.work_stats()}
+        ev = self._emit_work_event("work.claimed", item)
+        return {"ok": True, "work": item, "count": 1, "event": ev,
+                "lease": {"until": item["lease_until"],
+                          "sec": max(0, round(item["lease_until"] - time.time()))}}
+
+    def work_finish(self, work_id, body=None, agent_id=None, actor=None,
+                    force=False, secret=None):
+        body = dict(body or {})
+        self._auth(agent_id, secret)
+        item, err = self.store.finish_work(
+            work_id, ok=bool(body.get("ok", True)),
+            result=body.get("result") or "",
+            fail_reason=body.get("fail_reason") or "",
+            agent_id=agent_id, force=force)
+        if err:
+            # 409：状态不对 / 不是持有人 —— 「冲突」而不是「参数错」。
+            raise GatewayError(err, code=409,
+                               extra={"work_id": work_id,
+                                      "hint": "结单要持有人；治理面代结需 operator 钥匙"})
+        ev = self._emit_work_event(
+            "work.done" if item["state"] == "done" else "work.failed", item)
+        return {"ok": True, "work": item, "event": ev}
+
+    def work_renew(self, work_id, body=None, agent_id=None, force=False,
+                   secret=None):
+        body = dict(body or {})
+        self._auth(agent_id, secret)
+        item, err = self.store.renew_work(
+            work_id, agent_id=agent_id,
+            lease_sec=body.get("lease_sec") or 300, force=force)
+        if err:
+            raise GatewayError(err, code=409, extra={"work_id": work_id})
+        return {"ok": True, "work": item,
+                "lease": {"until": item["lease_until"],
+                          "sec": max(0, round(item["lease_until"] - time.time()))}}
+
+    def work_handoff(self, work_id, on=True, actor="operator"):
+        item, err = self.store.set_handoff(work_id, on=on, actor=actor)
+        if err:
+            raise GatewayError(err, code=409, extra={"work_id": work_id})
+        return {"ok": True, "work": item}
+
+    def work_cancel(self, work_id, reason="", actor="operator"):
+        item, err = self.store.cancel_work(work_id, reason=reason, actor=actor)
+        if err:
+            raise GatewayError(err, code=409, extra={"work_id": work_id})
+        return {"ok": True, "work": item}
+
+    def work_reclaim(self, actor="operator"):
+        out = self.store.reclaim_expired()
+        return {"ok": True, "reclaimed": out, "count": len(out),
+                "stats": self.store.work_stats()}
+
+    def work_stats(self):
+        return {"ok": True, "stats": self.store.work_stats(),
+                "modes": ["queued", "claimed", "done", "failed", "cancelled"],
+                "note": ("queued_handoff = 显式托管给 AI 的存量；"
+                         "queued_human = 人的单（AI 默认不碰）。")}
+
     def security_posture(self):
         """安全态势：让「现在到底安不安全」可被机器判，而不是靠读文档。
 

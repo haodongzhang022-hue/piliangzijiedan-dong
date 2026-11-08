@@ -210,6 +210,53 @@ class AgentClient:
         """安全态势：凭据存储形态 / 令牌是否还是默认值 / 限流额度。要 operator。"""
         return self._call("GET", "/security")
 
+    # ---- 接单池（Issue #45） ----
+    # 游戏 / NPC / 中控都能调这几个。**领单要 agent 身份**：租约与账都按
+    # 「谁拿着」算，operator 代领会让每一笔账都对不上人（网关会 403）。
+    def post_job(self, title, priority=50, payload=None, handoff=False,
+                 project="", tags=None):
+        """建单（要 operator 令牌）。`handoff=True` 才是「显式托管给 AI」。"""
+        return self._call("POST", "/work", {
+            "title": title, "priority": priority, "payload": payload or {},
+            "handoff": handoff, "project": project, "tags": tags or []})
+
+    def jobs(self, state=None, limit=50):
+        """看池子（要 operator 令牌）。"""
+        q = f"?limit={limit}" + (f"&state={state}" if state else "")
+        return self._call("GET", "/work" + q)
+
+    def claim(self, lease_sec=300, only_handoff=True, project=None,
+              priority_min=None):
+        """**领一张**。返回 `{"ok","work","reason"}`。
+
+        `reason` 的两种「没领到」要分开处理：
+          `empty`     → 池子空，收工
+          `contended` → 刚被别人抢走，**接着试**
+
+        把争抢当没活，会让流水线在高峰期自己降速 —— 这是最容易写错的一处。
+        """
+        body = {"lease_sec": lease_sec, "only_handoff": only_handoff}
+        if project:
+            body["project"] = project
+        if priority_min is not None:
+            body["priority_min"] = priority_min
+        return self._call("POST", "/work/claim", body)
+
+    def renew(self, work_id, lease_sec=300):
+        """续租：活干得比租约长必须续，否则单子会被回收给别人。"""
+        return self._call("POST", f"/work/{work_id}/renew",
+                          {"lease_sec": lease_sec})
+
+    def finish(self, work_id, ok=True, result="", fail_reason=""):
+        """结单。只有持有人能结（治理面代结会记 force）。"""
+        return self._call("POST", f"/work/{work_id}/finish",
+                          {"ok": ok, "result": result,
+                           "fail_reason": fail_reason})
+
+    def handoff(self, work_id, on=True):
+        """托管开关（要 operator 令牌）。"""
+        return self._call("POST", f"/work/{work_id}/handoff", {"handoff": on})
+
     # ---- 消息 ----
     def pull(self, limit=50):
         out = self._call("GET", f"/agents/{self.agent_id}/messages?limit={limit}")
@@ -245,6 +292,12 @@ def main():
                     help="agent 自签用的盐（在 credential.key_id 的 @ 后面）")
     ap.add_argument("--agency-key-id", default="",
                     help="agent 自签时把注册响应里的 credential.key_id 整串填进来")
+    ap.add_argument("--work-once", action="store_true",
+                    help="领一张托管单、假装干完、结单（接单池闭环演示）")
+    ap.add_argument("--work-loop", type=float, default=0,
+                    help="节拍（秒）：循环领单干活，0=不循环")
+    ap.add_argument("--post-job", default="",
+                    help="先建一张托管单（要 operator 令牌），再领")
     ap.add_argument("--sign", action="store_true",
                     help="开启请求签名（配 --operator-signing-key 或 agent 自己的 "
                          "gk_ + key_id；网关开 GATEWAY_REQUIRE_SIGNING=1 时必须）")
@@ -287,6 +340,39 @@ def main():
         if state == "pending":
             print("当前为待验态，尝试自激活（若部署方有闸门则需等待审批）…")
             print("激活结果：", cli.activate())
+
+    # ---- 接单池演示（Issue #45）----
+    if args.post_job:
+        out = cli.post_job(args.post_job, priority=70, handoff=True)
+        print("建单：", out.get("work", {}).get("title"), out.get("work", {}).get("state"))
+
+    if args.work_once or args.work_loop > 0:
+        def do_one():
+            out = cli.claim(lease_sec=120)
+            if not out.get("work"):
+                print("  没领到：", out.get("reason"))
+                return False
+            job = out["work"]
+            print(f"  ← 领到 [{job['priority']}] {job['title']} "
+                  f"（租约剩 {out.get('lease', {}).get('sec')}s）")
+            # 干得比租约长的项目在这里续一下：
+            #   cli.renew(job["work_id"], lease_sec=120)
+            print("    干活…", json.dumps(job.get("payload") or {},
+                                          ensure_ascii=False)[:80])
+            print("  结单：", cli.finish(job["work_id"], ok=True,
+                                          result="example-client").get("ok"))
+            return True
+
+        if args.work_loop > 0:
+            print(f"接单循环：每 {args.work_loop}s 一拍（Ctrl-C 结束）")
+            try:
+                while True:
+                    do_one()
+                    time.sleep(args.work_loop)
+            except KeyboardInterrupt:
+                print("停止。")
+        else:
+            do_one()
 
     rounds = 0
     while True:

@@ -269,6 +269,19 @@ curl -s -X POST http://localhost:8091/api/v1/events \
 | DELETE | `/agents/{id}/subscriptions` | `agent_or_operator` | 删除订阅 |
 | GET | `/agents/{id}/messages` | `agent_or_operator` | **拉取自己的待投消息** |
 | POST | `/agents/{id}/messages/{mid}/ack` | `agent_or_operator` | 确认消息 |
+| POST | `/work` | `operator` | 建单（`title`/`priority`/`payload`/`handoff`） |
+| GET | `/work` | `operator` | 工单队列（priority 降序、同优先级按创建序） |
+| GET | `/work/stats` | `operator` | 接单池概况（积压 / 在做 / 托管存量） |
+| GET | `/work/{id}` | `operator` | 单张工单 |
+| POST | `/work/claim` | `agent_or_operator`（**但要 agent 身份**） | 领一张（原子；默认只领托管单） |
+| POST | `/work/{id}/renew` | `agent_or_operator` | 续租（干得比租约长必须续） |
+| POST | `/work/{id}/finish` | `agent_or_operator` | 结单（只有持有人能结） |
+| POST | `/work/{id}/handoff` | `operator` | 托管 / 收回托管 |
+| POST | `/work/{id}/cancel` | `operator` | 取消（终态） |
+| POST | `/work/reclaim` | `operator` | 回收租约到期的单 |
+
+工单池的协议细节、三条硬约束、以及**游戏侧该写什么**，见
+[WORK-POOL.md](WORK-POOL.md)。一句话：网关管「活的账」，游戏管「人和画面」。
 
 `level` 的含义：
 

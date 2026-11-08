@@ -23,7 +23,25 @@
    开/关/自动降级/人工接管都在这里；降级真的发生时**自己出网告警**，
    不等人打开页面。上游挂了照常能用（`manual` 是完整闭环，不是残废状态）。
    见 [docs/MODE-SWITCH.md](docs/MODE-SWITCH.md)。
-7. **三道闸门之后还有两道**：请求签名/防重放（`signing.py`）、
+7. **接单池**：`admin/gateway/store.py` + `handlers.py` —— 外部调度方（游戏 /
+   中控 / NPC 编排器）按一份协议领活。三条硬约束都落在代码里：
+   **原子领取**（一条带状态守卫的 UPDATE，结构性不可能两人拿到同一张）、
+   **默认不抢人的单**（只碰 `handoff=true` 的显式托管单）、
+   **不瞬发**（一次调用一张，节拍在调用方）。另有租约 + 续租 + 到期回收、
+   优先级降序调度、结单归属。见 [docs/WORK-POOL.md](docs/WORK-POOL.md)
+   （含「哪些是网关该做的、哪些是游戏内该做的」分界清单）。
+
+```bash
+python3 -m admin.gateway --work-create '{"title":"挖矿","priority":80,"handoff":true}'
+python3 -m admin.gateway --work-stats            # 积压 / 在做 / 托管存量
+python3 -m admin.gateway --work                   # 队列（priority 降序）
+python3 -m admin.gateway --work-claim agt_xxx     # 本地排查用（必须点名是谁在领）
+```
+
+   游戏侧只有一个循环：`claim → 干活 → renew（活长时）→ finish`。
+   示例客户端：`python3 docs/examples/agent_client.py --post-job 挖矿 --work-once`
+
+8. **三道闸门之后还有两道**：请求签名/防重放（`signing.py`）、
    回调地址 SSRF 前置闸门（`safety.py`）、审计哈希链（`store.audit_verify()`）。
 
 ## Agent 网关（解耦方向）

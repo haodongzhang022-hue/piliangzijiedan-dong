@@ -7,6 +7,7 @@
 #   agent gateway   接入网关（注册/准入/触发/消息/鉴权）
 #   agent signing   请求签名与防重放（HMAC + nonce + 时钟窗）
 #   mode switch     模式开关与降级回路（Issue #37；附变异验证）
+#   work pool       接单池（原子领取 / 优先级调度 / 租约回收 / 托管开关）
 #   branch conv     分支收束（默认分支落点 / 独有内容 / PR 合并真相；需要远端）
 #   repro scripts   上游差距 D 复现脚本（需要上游 local-agent）
 #
@@ -76,6 +77,7 @@ run_suite "Agent 网关信号灯（gateway）" bash tests/test_agent_gateway.sh
 run_suite "请求签名信号灯（signing + 防重放）" bash tests/test_agent_signing.sh
 run_suite "模式开关信号灯（自动派单开关 + 降级回路）" bash tests/test_mode_switch.sh
 run_suite "模式开关变异验证（断言在不在断言）" bash tests/.mode_mutations.sh
+run_suite "接单池信号灯（原子领取 + 优先级调度 + 租约回收）" bash tests/test_work_pool.sh
 run_suite "分支收束信号灯（默认分支落点 + 分支独有内容 + PR 合并真相）" bash tests/test_branch_convergence.sh
 
 # ---------- 3. 上游复现脚本（有上游才跑） ----------
