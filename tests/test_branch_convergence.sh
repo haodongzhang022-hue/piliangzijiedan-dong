@@ -171,14 +171,33 @@ fi
 #     所以它过得了 4.1 还是能「看着像没干活」。要回答「代码走到哪」，看提交身份：
 #     默认分支头 == 主干头 → 合并真的落到了默认分支。
 #     这条对**任何检出**都成立（比的是远端两个 ref，不碰工作区），所以不需要分支开关。
-# 4.2 说的是「合并落点」：$TRUNK 是仓库**默认分支**时，这条才有意义；
-# 拿非默认分支当 $TRUNK 跑，「头相等」就成了同一个 ref 跟自己比 —— 又是恒绿。
-if [ -n "$DEF_BRANCH_SHA" ] && [ "$(git rev-parse "$REMOTE/$TRUNK")" = "$DEF_BRANCH_SHA" ]; then
-  same_head "$REMOTE/$TRUNK" "$TRUNK_SHA" \
-    && ok "4.2 默认分支 $REMOTE/$TRUNK 头 == 主干头（合并落点就在默认分支上）" \
-    || bad "4.2 默认分支头 ${DEF_SHA:0:7} ≠ 主干头 ${TRUNK_SHA:0:7} —— 合并落在了别的分支上，没落到默认分支（Issue #29 的真病根）"
+# 4.2 说的是「合并落点」：**仓库实际的默认分支**（refs/heads/<DEF_NAME>）
+#     和**我们认定的主干**（$TRUNK）是不是同一颗头。
+#
+# 这一版修的是上一版的恒真断言：旧写法是
+#     same_head "$REMOTE/$TRUNK" "$TRUNK_SHA"
+# 而 TRUNK_SHA 就是 `rev-parse "$REMOTE/$TRUNK"` —— 两边同一个 ref，
+# 换个变量名骗过了眼睛。它永远绿，勾的是「函数对 ≠ 接线对」这条老账
+# （前三种形状：读返回值 / 没走路由 / 令牌与库；这一种：参数两边同源）。
+#
+# 现在两边**必须是不同的名字**：左边默认分支按 DEF_NAME 拼，右边按 $TRUNK 拼。
+# 名字相同（默认分支就是主干）时「落点」这个问题无从谈起 → SKIP，不冒充答案。
+if [ -z "$DEF_NAME" ]; then
+  bad "4.2 判断不了默认分支是谁 —— 落点无从核对，不算通过"
+elif [ "$DEF_NAME" = "$TRUNK" ]; then
+  echo "  ⏭  4.2 SKIP：仓库默认分支就是 $TRUNK，落点只有一处，比不出「合到别处」"
 else
-  echo "  ⏭  4.2 SKIP：$REMOTE/$TRUNK 不是仓库默认分支（默认是 $REMOTE/${DEF_NAME:-?}），拿它验「落点」等于自己跟自己比"
+  # 4.2d 鉴别力自检：判据作用在夹具上（default=b / trunk=main，两头确实不同）
+  #      不能只在「本仓恰好相同」时出绿 —— 那和恒真是同一条输出。
+  same_head "b" "main" "$FIX/work" \
+    && bad "4.2d 落点判据对夹具里已知不同的两头（b / main）给「相同」—— 判据没有鉴别力" \
+    || ok "4.2d 落点判据有鉴别力（夹具 b ≠ main，判据给「不同」）"
+  same_head "main" "main" "$FIX/work" \
+    && ok "4.2d 落点判据不假阳性（同一头判「相同」）" \
+    || bad "4.2d 同一头被判「不同」—— 会把每次正常收束都报成落点丢失"
+  same_head "$REMOTE/$DEF_NAME" "$REMOTE/$TRUNK" \
+    && ok "4.2 默认分支 $REMOTE/$DEF_NAME 头 == 主干 $REMOTE/$TRUNK 头（合并落点就在默认分支上）" \
+    || bad "4.2 默认分支 $REMOTE/$DEF_NAME@$(git rev-parse --short "$REMOTE/$DEF_NAME") ≠ 主干 $REMOTE/$TRUNK@${TRUNK_SHA:0:7} —— 合并落在了别的分支上，没落到默认分支（Issue #29 的真病根）"
 fi
 
 # 4.2b 判据要有鉴别力：把 4.1/4.2 用到的两个判据作用在**已知答案的夹具**上。
