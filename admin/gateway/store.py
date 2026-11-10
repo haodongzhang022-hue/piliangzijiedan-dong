@@ -779,8 +779,7 @@ class Store:
         return [self._work_row(r) for r in self._q(sql, args)]
 
     def claim_work(self, agent_id, *, lease_sec=300, project=None,
-                   only_handoff=True, priority_min=None, max_attempts=3,
-                   reclaim=True):
+                   only_handoff=True, priority_min=None, reclaim=True):
         """**原子领取**：一张单只可能被一个人拿到。
 
         为什么不是「先 SELECT 再 UPDATE」：那是 TOCTOU —— 两个调用方同时读到
@@ -865,13 +864,23 @@ class Store:
             return None, f"这张单在 {item['claimed_by']} 手上，你不是持有人"
         lease = max(30, min(int(lease_sec or 300), 86400))
         t = now()
-        self._x("UPDATE work_items SET lease_until=?,updated_at=?"
-                " WHERE work_id=? AND state='claimed'",
-                (t + lease, t, work_id))
+        sql = ("UPDATE work_items SET lease_until=?,updated_at=?"
+               " WHERE work_id=? AND state='claimed'")
+        args = [t + lease, t, work_id]
+        if agent_id and not force:
+            # 上面的持有人判断是「读」的，这条 UPDATE 是「写」的 —— 中间隔着
+            # 租约回收（单子回到 queued、被别人领走）。只判状态的话，
+            # A 的写会落到 B 手上那张**状态仍是 claimed** 的单上。
+            # 所以把持有人也写进守卫里，让「还是不是我」由同一条语句定。
+            sql += " AND claimed_by=?"
+            args.append(agent_id)
+        cur = self._x(sql, tuple(args))
+        if cur.rowcount != 1:
+            return None, f"这张单已不在 {agent_id} 手上（租约被回收或被别人领走）"
         return self.get_work(work_id), None
 
     def finish_work(self, work_id, *, ok=True, result="", fail_reason="",
-                    agent_id=None, force=False, max_attempts=3):
+                    agent_id=None, force=False):
         """回传结果。**只有持有人 / 治理面（force）能结单** ——
         「别人替你把活结了」在账上要看得出来。"""
         item = self.get_work(work_id)
@@ -883,11 +892,19 @@ class Store:
             return None, f"这张单在 {item['claimed_by']} 手上，你不是持有人"
         st = "done" if ok else "failed"
         t = now()
-        self._x("UPDATE work_items SET state=?,result=?,fail_reason=?,"
-                "finished_at=?,updated_at=?,lease_until=0 WHERE work_id=?"
-                " AND state='claimed'",
-                (st, str(result or "")[:2000], str(fail_reason or "")[:500], t, t,
-                 work_id))
+        sql = ("UPDATE work_items SET state=?,result=?,fail_reason=?,"
+               "finished_at=?,updated_at=?,lease_until=0 WHERE work_id=?"
+               " AND state='claimed'")
+        args = [st, str(result or "")[:2000], str(fail_reason or "")[:500], t, t,
+                work_id]
+        if agent_id and not force:
+            # 同 renew_work：状态守卫挡不住「回收后又被别人领走」——
+            # 那张单的状态依然是 claimed，只是持有人换了。
+            sql += " AND claimed_by=?"
+            args.append(agent_id)
+        cur = self._x(sql, tuple(args))
+        if cur.rowcount != 1:
+            return None, f"这张单已不在 {agent_id} 手上（租约被回收或被别人领走）"
         self.audit(f"agent:{agent_id}" if agent_id else "system", "work.finish",
                    work_id, {"state": st, "result": str(result or "")[:200],
                              "force": bool(force)})
@@ -918,14 +935,14 @@ class Store:
                                                    "from": item["state"]})
         return self.get_work(work_id), None
 
-    def reclaim_expired(self, now_ts=None):
+    def reclaim_expired(self, now_ts=None, max_attempts=3):
         """租约到期回收：**占着不干活**的单要能自动回到池子里。
 
         为什么必须有这条：领单是「我先拿着」，而拿着的人可能崩了 / 断线 / 被
         限流卡住。没有回收，一张单会被一个已经不存在的人永久锁死，
         池子看起来有活、实际谁都不干 —— 那是最难查的一类「停摆」。
 
-        回收不是无限重试：`attempts` 到阈值（默认 3）就判 `failed`，
+        回收不是无限重试：`attempts` 到阈值（`max_attempts`，默认 3）就判 `failed`，
         否则一张永远做不完的单会在池子里转到天荒地老，把「有问题」伪装成「在排队」。
         """
         t = now_ts if now_ts is not None else now()
@@ -934,7 +951,7 @@ class Store:
         out = []
         for r in rows:
             item = self._work_row(r)
-            if item["attempts"] >= 3:
+            if item["attempts"] >= max(1, int(max_attempts or 3)):
                 self._x("UPDATE work_items SET state='failed',fail_reason=?,"
                         "finished_at=?,updated_at=?,lease_until=0"
                         " WHERE work_id=? AND state='claimed'",

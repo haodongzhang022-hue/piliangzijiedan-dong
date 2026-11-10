@@ -511,20 +511,36 @@ def build_router(gateway=None):
 
         operator 单独来（没带 agent 凭据）仍然 403：租约、回收、审计都按
         「谁拿着」算账，治理面代领会让每一笔账都对不上人。
+
+        **带了但验不过**的 agent 凭据是第三种情况，不是前两种的任何一种：
+        它不是治理面，也没有身份。返回「查无此人」会让结单侧把 `force` 算成真，
+        于是认不出的身份被静默记成「operator 代结」。所以这里直接 403 ——
+        「认不出」就明说认不出，别替它找个身份。
         """
         p = req["ctx"].get("principal")
         aid = getattr(p, "agent_id", None)
         if aid:
             return aid, req["ctx"].get("secret"), getattr(p, "via", "")
         h = req["headers"] or {}
-        aid = h.get("X-Agent-Id") or ""
+        aid = (h.get("X-Agent-Id") or "").strip()
         sec = h.get("X-Agent-Secret") or ""
-        if aid and sec:
-            stored = gw.store.get_secret_hash(aid)
-            if stored and _auth.verify_secret(sec, stored):
-                # 审计口径跟着变：这一笔记到 `agent:<id>` 头上，不是 operator。
-                return aid, sec, "agent_secret_with_operator"
-        return None, None, ""
+        if not (aid and sec):
+            # **完全没带** agent 凭据：这是治理面在操作，`force` 生效。
+            return None, None, ""
+        stored = gw.store.get_secret_hash(aid)
+        if not (stored and _auth.verify_secret(sec, stored)):
+            # **带了但验不过**：这不是「治理面」，也不是某个 agent ——
+            # 静默当 operator 会让「认不出的身份」在结单侧被记成 `force: true`，
+            # 于是同一把错凭据打 claim 是 403、打 finish 是 200。
+            # 认不出就明说认不出，别替它找个身份。
+            raise GatewayError(
+                "agent 凭据验不过（X-Agent-Id / X-Agent-Secret 对不上）",
+                code=403,
+                extra={"agent_id": aid,
+                       "hint": ("带了 agent 凭据就必须验得过；要按治理面操作，"
+                                "请**不要**带 X-Agent-Id / X-Agent-Secret。")})
+        # 审计口径跟着变：这一笔记到 `agent:<id>` 头上，不是 operator。
+        return aid, sec, "agent_secret_with_operator"
 
     # ---------------- 工单池（Issue #45） ----------------
     def h_work_create(req):

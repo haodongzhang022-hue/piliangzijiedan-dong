@@ -73,6 +73,12 @@ UPDATE work_items SET state='claimed', claimed_by=?, lease_until=?
 信号灯 9.1 会把守卫拆掉重跑一遍并发 —— 拆掉后立刻撞出几十次重复领取，
 说明这条断言真的在断言（不是「写了行注释就算防住了」）。
 
+**回账侧同一条约束**：`finish` / `renew` 的 UPDATE 在 `force=False` 时也带
+`AND claimed_by=?`。只判 `state='claimed'` 是不够的 —— `get_work()` 判过持有人之后、
+这条 UPDATE 之前，单子可能被租约回收再被别人领走，此时状态**仍是** `claimed`，
+只是持有人换了；只判状态的守卫会照样 `rowcount=1`，把别人手上的单结掉。
+判据同样是 `rowcount`，不是「我刚刚查过」。
+
 ### ② 默认不抢人的单：`handoff`
 
 - 建单默认 `handoff=false` = **人的单**；
@@ -103,7 +109,7 @@ UPDATE work_items SET state='claimed', claimed_by=?, lease_until=?
 规则：
 
 - `lease_sec`（默认 300，上限 86400）到期即回收，单子回 `queued`；
-- **回收有次数上限**（`attempts >= 3` 判 `failed`）—— 不无限转，
+- **回收有次数上限**（`attempts >= max_attempts`，默认 3，判 `failed`）—— 不无限转，
   否则「有问题的单」会伪装成「在排队」；
 - 干得比租约长 → **必须续租**（`/renew`）。不续就是「我把活让出去了」，
   别人领走之后你还在干，两边都在花钱。
@@ -129,6 +135,10 @@ UPDATE work_items SET state='claimed', claimed_by=?, lease_until=?
 | POST | `/api/v1/work/{id}/cancel` | operator | 取消（终态） |
 | POST | `/api/v1/work/reclaim` | operator | 回收租约到期的单 |
 
+参数错误是 **422 + `field`**，不是 500：`priority_min` / `lease_sec` / `priority`
+这类数字字段传了非整数，会被解析成 `GatewayError(code=422, field=...)`，
+调用方看到的是「你哪个参数写错了」，不是一个需要拿去查 bug 的 `error_id`。
+
 **为什么领单要 agent 身份、不要 operator 代领**：
 租约、回收、审计全都按「**谁拿着**」算账。operator 代表治理方，不代表某个干活的人；
 代领的回单一多，「这张单到底是谁做的」就查不出来了。
@@ -141,6 +151,13 @@ UPDATE work_items SET state='claimed', claimed_by=?, lease_until=?
 - 带了**验得过**的 `X-Agent-Id` + `X-Agent-Secret` → 按那个 agent 记账（`claimed_by` 是它）；
 - 只带 operator → 403（代领的口子不开）；
 - operator + **验不过**的 agent 凭据 → 403（不许蒙）。
+
+这条 403 在 `claim` / `renew` / `finish` 三条路上**口径一致**。
+尤其是结单：把它静默当成「治理面代结」会让一把错凭据在 `claim` 吃 403、
+在 `finish` 吃 200，而且审计里记成 `force: true` ——
+「认不出的身份」被写成了「operator 按的确认键」。认不出就明说认不出。
+
+要按治理面操作，就**不要**带 `X-Agent-Id` / `X-Agent-Secret`。
 
 这不是「降级」，也不是「代领」——他手里确实有那把钥匙。审计里 `actor` 会是
 `agent:<id>`，不是 `operator`，所以「谁做的」查得出来。

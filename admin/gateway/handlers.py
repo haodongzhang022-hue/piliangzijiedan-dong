@@ -74,6 +74,32 @@ class GatewayError(Exception):
         return d
 
 
+def _int_field(body, name, default=None, lo=None, hi=None):
+    """把请求里的数字字段解析成 int，解析不了就是 4xx 而不是 500。
+
+    `int("abc")` 抛 `ValueError`，落到最外层会被包成「网关内部错误 + error_id」——
+    调用方拿到的是一个 bug 报告编号，而不是「你这个参数写错了」。
+    """
+    raw = body.get(name)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise GatewayError(f"{name} 必须是整数，收到 {raw!r}", code=422,
+                           extra={"field": name})
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise GatewayError(f"{name} 必须是整数，收到 {raw!r}", code=422,
+                           extra={"field": name})
+    if lo is not None and val < lo:
+        raise GatewayError(f"{name} 不能小于 {lo}，收到 {val}", code=422,
+                           extra={"field": name})
+    if hi is not None and val > hi:
+        raise GatewayError(f"{name} 不能大于 {hi}，收到 {val}", code=422,
+                           extra={"field": name})
+    return val
+
+
 class Gateway:
     """网关业务门面。一个进程一个实例（持 Store）。"""
 
@@ -722,11 +748,10 @@ class Gateway:
             only_handoff = only_handoff.strip().lower() not in ("0", "false", "no", "off")
         out = self.store.claim_work(
             agent_id,
-            lease_sec=body.get("lease_sec") or 300,
+            lease_sec=_int_field(body, "lease_sec", 300, lo=30, hi=86400),
             project=body.get("project") or None,
             only_handoff=bool(only_handoff),
-            priority_min=(int(body["priority_min"])
-                          if body.get("priority_min") is not None else None))
+            priority_min=_int_field(body, "priority_min"))
         item = out.get("item")
         if item is None:
             return {"ok": True, "work": None, "count": 0,
@@ -763,7 +788,8 @@ class Gateway:
         self._auth(agent_id, secret)
         item, err = self.store.renew_work(
             work_id, agent_id=agent_id,
-            lease_sec=body.get("lease_sec") or 300, force=force)
+            lease_sec=_int_field(body, "lease_sec", 300, lo=30, hi=86400),
+            force=force)
         if err:
             raise GatewayError(err, code=409, extra={"work_id": work_id})
         return {"ok": True, "work": item,

@@ -296,6 +296,37 @@ BAD = dict(DUAL, **{"X-Agent-Secret": "ak_" + "0" * 32})
 s, b = call("POST", "/api/v1/work/claim", {}, BAD)
 check(s == 403, "7.7 operator + **验不过**的 agent 凭据 → 403（不许蒙）", f"{s}")
 
+# 7.8 operator 钥匙 + 验不过的 agent 凭据打**结单**，口径必须与 7.7 一致：
+#     认不出的身份不能被静默当成「治理面代结」（那会让同一把错凭据
+#     在 claim 是 403、在 finish 是 200）。
+call("POST", "/api/v1/work", {"title": "坏凭据结单", "priority": 190,
+                              "handoff": True})
+bad_fin = (call("POST", "/api/v1/work/claim", {}, DUAL)[1].get("work") or {}).get(
+    "work_id")
+s, b = call("POST", f"/api/v1/work/{bad_fin}/finish", {"ok": True}, BAD)
+check(s == 403, "7.8 坏凭据结单也是 403（不静默降级成 operator 代结）",
+      f"{s} {b.get('error')}")
+s, b = call("POST", f"/api/v1/work/{bad_fin}/renew", {"lease_sec": 600}, BAD)
+check(s == 403, "7.9 坏凭据续租也是 403", f"{s} {b.get('error')}")
+check((gw.store.get_work(bad_fin) or {}).get("state") == "claimed",
+      "7.10 403 之后单子没被动过（不是「先改了再报错」）",
+      str((gw.store.get_work(bad_fin) or {}).get("state")))
+call("POST", f"/api/v1/work/{bad_fin}/finish", {"ok": True, "result": "ok"},
+     DUAL)
+
+# 7.11 参数非法是 4xx，不是 500：`int("abc")` 落到最外层会变成
+#      「网关内部错误 + error_id」，调用方拿着一个 bug 编号去查自己的笔误。
+s, b = call("POST", "/api/v1/work/claim", {"priority_min": "abc"}, hdr(A1, S1))
+check(s == 422 and b.get("field") == "priority_min",
+      "7.11 priority_min 非整数 → 422（不是 500 + error_id）",
+      f"{s} {b.get('error')}")
+s, b = call("POST", "/api/v1/work/claim", {"lease_sec": "abc"}, hdr(A1, S1))
+check(s == 422 and b.get("field") == "lease_sec",
+      "7.12 lease_sec 非整数 → 422", f"{s} {b.get('error')}")
+s, b = call("POST", f"/api/v1/work/{bad_fin}/renew", {"lease_sec": "abc"},
+            hdr(A1, S1))
+check(s == 422, "7.13 续租 lease_sec 非整数 → 422", f"{s} {b.get('error')}")
+
 # ---------- 组 8：模式一致 ----------
 gw.mode.switch("off", actor="test")
 s, b = call("POST", "/api/v1/work/claim", {"only_handoff": False}, hdr(A1, S1))
@@ -311,6 +342,38 @@ check(s == 200 and b["work"]["state"] == "done",
       "8.2 off 下**照旧能结单**（手上的活不结账，账就搅浑了）", f"{s}")
 gw.mode.switch("manual", actor="test")
 gw.store.audit("agent:t", "work.claim.blocked", "", {})   # 留个痕不影响断言
+
+# ---------- 组 8.5：回账侧不能结别人的单 ----------
+# 组 3 锁的是「领」，这一组锁「回账」：get_work() 判过持有人之后、UPDATE 之前，
+# 单子被租约回收再被 B 领走 —— 状态仍是 claimed，只是持有人换了。
+# 只判状态的守卫在这里会 rowcount=1，把 **B 手上的单**结掉并写入 A 的结果。
+late = gw.store.create_work(title="回账窗口", handoff=True)
+gw.store._x("UPDATE work_items SET state='claimed',claimed_by=?,lease_until=?"
+            " WHERE work_id=?", (A1, time.time() + 600, late["work_id"]))
+gw.store._x("UPDATE work_items SET claimed_by=?,lease_until=?"
+            " WHERE work_id=?", (A2, time.time() + 600, late["work_id"]))
+got, err = gw.store.finish_work(late["work_id"], ok=True, result="A 的结果",
+                                agent_id=A1)
+now_state = gw.store.get_work(late["work_id"])
+check(got is None and now_state["state"] == "claimed"
+      and now_state["claimed_by"] == A2 and not now_state["result"],
+      "8.5 交单前被换人 → A 结不了（不把 B 手上的单结掉）",
+      f"err={err} state={now_state['state']} holder={now_state['claimed_by']}")
+got, err = gw.store.renew_work(late["work_id"], agent_id=A1, lease_sec=3600)
+check(got is None
+      and gw.store.get_work(late["work_id"])["lease_until"] < time.time() + 900,
+      "8.6 交单前被换人 → A 续不了租（不能把 B 的租约改成 3600）",
+      f"err={err}")
+got, err = gw.store.finish_work(late["work_id"], ok=True, result="B 的结果",
+                                agent_id=A2)
+check(got is not None and got["state"] == "done", "8.7 真正持有人照常能结",
+      f"err={err}")
+stale = gw.store.create_work(title="代结仍要能", handoff=True)
+gw.store._x("UPDATE work_items SET state='claimed',claimed_by=? WHERE work_id=?",
+            (A1, stale["work_id"]))
+got, err = gw.store.finish_work(stale["work_id"], ok=True, result="代结", force=True)
+check(got is not None and got["state"] == "done",
+      "8.8 force=True 不受持有人守卫影响（治理面代结还在）", f"err={err}")
 
 for cond, tag, detail in FW:
     print(("PASS" if cond else "FAIL") + "\t" + tag + ("\t" + detail if detail else ""))
@@ -427,6 +490,31 @@ else
   bad "9.3 回收变异没体现出来：$(cat "$MUT3.out")"
 fi
 rm -f "$MUT3"* "$MUT3.out"
+
+# 9.4 把 finish 的持有人守卫拆掉 → 上面 8.5 那个窗口必须真的把别人的单结掉。
+#     没有这条，8.5 只是「写了行断言」，不能说明守卫在拦东西。
+MUT4="$(mktemp -u /tmp/gw_mut4.XXXXXX.sqlite3)"
+GATEWAY_DB="$MUT4" "$PY" - > "$MUT4.out" 2>&1 <<'PY'
+import os, sys, time
+sys.path.insert(0, os.getcwd())
+from admin.gateway.store import Store
+st = Store(os.environ["GATEWAY_DB"])
+wid = st.create_work(title="守卫变异", handoff=True)["work_id"]
+st._x("UPDATE work_items SET state='claimed',claimed_by=?,lease_until=?"
+      " WHERE work_id=?", ("A", time.time() + 600, wid))
+st._x("UPDATE work_items SET claimed_by=? WHERE work_id=?", ("B", wid))
+# 变异：守卫只剩状态（这正是修复前的写法）
+st._x("UPDATE work_items SET state='done',result=?,lease_until=0"
+      " WHERE work_id=? AND state='claimed'", ("A的结果", wid))
+after = st.get_work(wid)
+print("BROKEN_GUARD", after["state"], after["claimed_by"], after["result"])
+PY
+if grep -q "BROKEN_GUARD done B A的结果" "$MUT4.out"; then
+  ok "9.4 拆掉持有人守卫 → 别人的单被结掉（8.5/8.6 有鉴别力）"
+else
+  bad "9.4 变异版没体现出来：$(tail -3 "$MUT4.out")"
+fi
+rm -f "$MUT4"* "$MUT4.out"
 
 echo
 echo "==== 结果：✅ $pass / ❌ $fail ===="
