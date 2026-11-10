@@ -157,10 +157,14 @@ $:
 # 原来只挂了 `main.push`，于是「在分支上改代码」这件事在 CI 上是**看不见**的：
 # `fed3302`（PR #47 的修复提交）推上去之后没有任何构建记录，
 # PR 页面显示的 success 是上一次（`74d3339`）留下的 ——
-# 也就是本仓 repeatedly 说过的那个形状：**绿灯是旧的，但它长得像现在的**。
+# 也就是本仓反复说过的那条：**绿灯是旧的，但它长得像现在的**。
 # 这里补一条通配 push：分支上也要跑，PR 才有「这次」的证据。
-# （PR 事件本身不依赖本文件配置，平台会拿 PR head 跑 `main.push` 那套；
-#  但**只在 branch push 时**验证，是本文件能给的最小保证。）
+#
+# 但**分支上不跑「分支收束」**：那一套问的是「主干收到合并了吗」，
+# 而在途分支的存在本身就是它 4.3 的红（实测：`auto/work-pool-7415`
+# 一带独有内容、PR 还开着，4.3 就报「真丢了」）。跑到别人分支上去问
+# 「你有没有合进主干」，答案必然是「还没有」—— 那不是红，那是**时机未到**。
+# 判据换成本支自己的那半：除它以外的全部信号灯。
 "**":
   push:
     - name: branch self check
@@ -168,4 +172,16 @@ $:
         image: python:3.11
       stages:
         - name: branch test
-          script: bash tests/test_all.sh
+          script: |
+            set -e
+            # 分支上跑「除分支收束外的全部」：新增红必须当场看见。
+            for t in test_admin_console test_agent_contract test_agent_gateway \
+                     test_agent_signing test_mode_switch .mode_mutations \
+                     test_work_pool; do
+              echo "==== $t ===="
+              bash "tests/$t.sh"
+            done
+            echo ""
+            echo "注：分支收束（test_branch_convergence.sh）在分支上不跑 ——"
+            echo "它会如实报「这个分支还没合进主干」，那是时机未到，不是红。"
+            echo "它归 main 与 PR 合流后那一轮管。"
