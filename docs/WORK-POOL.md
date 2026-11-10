@@ -19,6 +19,46 @@
 账本放游戏里迟早要重写（并发、租约、审计、幂等这些和渲染无关的事会互相拖累）；
 画面放网关里则永远做不好（它不是游戏引擎）。
 
+### 0.1 「你那边的开发」和「我这边的收尾」怎么配合（#45 要的那份对齐）
+
+你在 #45 里说「我们本地也在开发，是一个游戏的开发，试图用这部分功能做适配」。
+那就得说清一件事：**两边的「接单」不是一个东西，不能各自实现一遍。**
+
+```
+你的游戏                    本仓网关
+─────────                  ─────────
+需求单 / 玩家点的活
+   │ ① POST /work              ← 你建单（带 handoff=true 才让 AI 领）
+   │                        [ 池子：优先级 / 原子领取 / 租约 / 回收 / 审计 ]
+   │ ② POST /work/claim       ← 你领单（一次一张，节拍你定）
+   │ ③ 你的 NPC 干活          ← 表现、寻路、对话、AI 编排全在你那边
+   │ ④ renew / finish        ← 活比租约长就续租；干完回传 ok/failed
+   ▼
+你的编年史 / UI             [ 事件回流 work.created/claimed/done/failed（旁路）]
+```
+
+两边各自**只做自己那半句**，中间只靠这一份协议（4 个动作 + 1 个可选订阅）：
+
+| 动作 | 谁发起 | 你那边要写的 | 网关保证的 |
+|---|---|---|---|
+| 建单 `POST /work` | 游戏服务端（**不要放客户端**） | 把你的需求单转成 `title/priority/payload` | 优先级真的决定先后；默认不托管给人 |
+| 领单 `POST /work/claim` | 游戏主循环 / NPC tick | 一次一张，`empty` 才收工，`contended` 接着试 | 一张单**结构上**不可能两人拿到 |
+| 续租 `POST /work/{id}/renew` | 你干得比租约长的时候 | 顺手调一次，不用另起线程 | 续不上会明确告诉你（持有人变了，409） |
+| 结单 `POST /work/{id}/finish` | 干完 / 失败 | 回 `ok` + `result` 摘要 | 只有持有人能结；治理面代结带 `force` 痕 |
+
+**三条别做**（做了就等于把账本复制了一份，两边迟早对不上）：
+
+- 别在自己那边再维护一张「谁在干哪张」的表 —— 那就是第二个事实源。
+- 别用事件当唯一真相 —— 事件是旁路（模式 `off`、订阅不匹配都会收不到）。
+  要判断「现在有什么活」，查 `GET /work`。
+- 别把 `operator` 钥匙塞进游戏客户端。它代表治理方（能建单、能看全池、
+  能取消别人的单）；客户端只该拿自己的 `ak_`（能领、能续、能结自己的）。
+
+**你要的那份「AI 协作」在网关只落成一个字段：`claimed_by`。**
+谁领的、谁续的、谁结的、谁占坑没干（被回收），全按这个字段记账 ——
+所以 NPC 之间怎么分工（一个 NPC 一个凭据 / 一个调度器对内分发）是你的自由，
+但**别让两个 NPC 共用一个 `ak_`**，否则「这张单到底是谁做的」当场就查不出来了。
+
 ---
 
 ## 1. 接线图
@@ -57,7 +97,7 @@
 
 ## 2. 三个硬约束（这就是「双主防护」的代码形态）
 
-### ① 原子性：一张单**不可能**被两个人拿到
+### ① 原子性：一张单**不可能**被两个人拿到（领单与回账侧同一条约束）
 
 领单不是「先查再写」，而是**一条带状态守卫的 UPDATE**：
 
@@ -109,8 +149,13 @@ UPDATE work_items SET state='claimed', claimed_by=?, lease_until=?
 规则：
 
 - `lease_sec`（默认 300，上限 86400）到期即回收，单子回 `queued`；
-- **回收有次数上限**（`attempts >= max_attempts`，默认 3，判 `failed`）—— 不无限转，
-  否则「有问题的单」会伪装成「在排队」；
+- **租约和重试上限是「这张单」的属性，不是池子的属性**：建单时给
+  `lease_sec` / `max_attempts`，领单沿用它（领单时也能临时改租约）。
+  原来这两个参数在 `claim_work` / `reclaim_expired` 的签名里躺着、实现里却写死常量，
+  于是一张「两小时的活」只能拿到 5 分钟租约，被回收三次判死 ——
+  那看起来像「这活有问题」，实际是「节拍配错了」；
+- **回收有次数上限**（`attempts >= max_attempts`，默认 3 → 判 `failed`）——
+  不无限转，否则「有问题的单」会伪装成「在排队」；
 - 干得比租约长 → **必须续租**（`/renew`）。不续就是「我把活让出去了」，
   别人领走之后你还在干，两边都在花钱。
 
@@ -124,16 +169,31 @@ UPDATE work_items SET state='claimed', claimed_by=?, lease_until=?
 
 | 方法 | 路径 | 要谁的钥匙 | 干嘛 |
 |---|---|---|---|
-| POST | `/api/v1/work` | operator | 建单（`title`/`priority`/`payload`/`handoff`/`project`/`tags`） |
-| GET | `/api/v1/work` | operator | 队列（按 priority 降序、同优先级按创建序） |
-| GET | `/api/v1/work/stats` | operator | 积压/在做/托管存量 |
-| GET | `/api/v1/work/{id}` | operator | 单张详情 |
+| POST | `/api/v1/work` | operator | 建单（`title`/`priority`/`payload`/`handoff`/`project`/`tags`/`lease_sec`/`max_attempts`） |
+| GET | `/api/v1/work` | operator | 队列（按 priority 降序、同优先级按创建序）；支持 `state`/`handoff`/`holder`/`project`/`limit`；**不含 payload** |
+| GET | `/api/v1/work/stats` | operator | 积压/在做/托管存量/下一张到期 |
+| GET | `/api/v1/work/{id}` | operator | 单张详情（payload 默认不给，`?include=payload` 才给且落审计） |
 | POST | `/api/v1/work/claim` | **agent** | 领一张（原子 / 默认只领托管单 / 一次一张） |
 | POST | `/api/v1/work/{id}/renew` | agent（持有人） | 续租 |
 | POST | `/api/v1/work/{id}/finish` | agent（持有人） | 结单（`ok`/`result`/`fail_reason`） |
 | POST | `/api/v1/work/{id}/handoff` | operator | 托管 / 收回托管 |
 | POST | `/api/v1/work/{id}/cancel` | operator | 取消（终态） |
 | POST | `/api/v1/work/reclaim` | operator | 回收租约到期的单 |
+
+**三条口径（这一轮补齐的，都是「看起来能用、其实答错」那种）**：
+
+1. **目录 ≠ 内容。** `GET /work` 回答「池子里有什么」，**不返回 `payload`**。
+   要看某张单具体要干什么，`GET /work/{id}?include=payload` —— 那要 operator
+   钥匙，而且每次读都落一条 `work.read.payload` 审计。领单那条路会给
+   `payload`（干活的人必须知道要干什么），这是唯一的内容出口。
+2. **筛选是显式的。** `?handoff=1` 筛托管单，`?handoff=0` 筛人的单，
+   `?handoff=` / 不传 / `?handoff=all` 是**不筛**。空串不是 false ——
+   上一版把空串当 false，于是「筛托管单」的调用拿到的是全池。
+3. **名字以本节与 `GET /api/v1/meta` 为准。** 订阅是 **PUT**
+   `/agents/{agent_id}/subscriptions`（不是 POST）；改托管是
+   POST `/work/{id}/handoff`（不是再 POST 一次 `/work`）。
+   文档里写的名字若在本仓不存在，是文档错了 —— 现在这批已经对齐，
+   并且有一条信号灯（10.1）盯着「每条注册的路由都能撞到自己」。
 
 参数错误是 **422 + `field`**，不是 500：`priority_min` / `lease_sec` / `priority`
 这类数字字段传了非整数，会被解析成 `GatewayError(code=422, field=...)`，
@@ -150,7 +210,14 @@ UPDATE work_items SET state='claimed', claimed_by=?, lease_until=?
 
 - 带了**验得过**的 `X-Agent-Id` + `X-Agent-Secret` → 按那个 agent 记账（`claimed_by` 是它）；
 - 只带 operator → 403（代领的口子不开）；
-- operator + **验不过**的 agent 凭据 → 403（不许蒙）。
+- operator + **验不过**的 agent 凭据 → **403（不许蒙）**。
+
+这条 403 在 `claim` / `renew` / `finish` 三条路上**口径一致**。
+尤其是结单：把它静默当成「治理面代结」会让一把错凭据在 `claim` 吃 403、
+在 `finish` 吃 200，而且审计里记成 `force: true` ——
+「认不出的身份」被写成了「operator 按的确认键」。认不出就明说认不出。
+
+要按治理面操作，就**不要**带 `X-Agent-Id` / `X-Agent-Secret`。
 
 这条 403 在 `claim` / `renew` / `finish` 三条路上**口径一致**。
 尤其是结单：把它静默当成「治理面代结」会让一把错凭据在 `claim` 吃 403、
@@ -232,7 +299,16 @@ def npc_tick(cli, npc):
 - [x] `off` 模式一致（不领新单，但手上的活照旧能结）
 - [x] CLI（`--work-create/--work/--work-claim/--work-finish/--work-reclaim`）
 - [x] 管理台「接单池」页（谁先干、谁在干、谁能抢）
-- [x] 信号灯 `tests/test_work_pool.sh`（39 条 + 3 条变异验证）
+- [x] 信号灯 `tests/test_work_pool.sh`（87 条 + 8 条变异验证）
+- [x] **目录 vs 内容**：`GET /work` 不含 `payload`，要内容得 `?include=payload` 并留审计
+- [x] **路由唯一性自检**：每条注册的路由都得「撞到自己」（上一版 `GET /work` 挂了两条，
+      后者永远不被命中，筛选条件被静默丢弃）
+- [x] **租约 / 重试上限按单**（建单时定，领单沿用；不再写死 300 与 3）
+- [x] **`scope` 与「谁按的键」分开**：`force` 只由「这次有没有 agent 身份」决定，
+      不由客户端能自报的 `X-Actor` 头决定；治理面代结另落 `work.finish.behalf` 审计
+- [x] **续租 / 结单走写事务**：判「持有人是我」和写「租约延长」在同一个事务里，
+      跨 HTTP 的窗口踩不到（否则会出现「一张单两个持有人」）
+- [x] `work_id` 用整颗 uuid4（64 bit 在生日界下不够——它是领取方的幂等键）
 
 ### 游戏侧（要你那边做，本仓不碰）
 
@@ -266,3 +342,24 @@ def npc_tick(cli, npc):
 - **不做跨网关同步**：一个网关一个库。多服部署就是多个库，别指望它自己合。
 - **不做 payload 校验**：网关不解析 `payload` 的语义，也不校验它。
   「这个活参数对不对」是你的语言、你的规则。
+- **不做「谁该干哪张」**（再说一遍，因为这是最容易被要求的一条）：网关只按
+  priority 出队。技能匹配、NPC 状态、负载均衡都在你的调度器里 —— 它知道，
+  网关不知道也不该知道。
+- **不做审批流**：建单即入池（带 `handoff` 或不带）。要人先审再放，
+  在你的服务端做——那一步属于「你的业务规则」，闸门放进池子里只会变成
+  一个没人敢删的分支。
+
+## 9. 这一轮从「接口在但答错」里抓到的东西（口径，给后来的人省时间）
+
+这四条的形态一样：**东西跑得通、返回 200、日志干净 —— 但答案是错的。**
+
+| 形状 | 具体是什么 | 判据为什么抓不到 |
+|---|---|---|
+| 同名路由遮蔽 | `GET /work` 注册了两条（目录 + 列表），后者永不命中 | `--endpoints` 里两条**都列得出来**；只有真带筛选参数调一次才看得见 |
+| 空串当 false | `?handoff=` 被解析成「筛人的单」 | 单张查询看不出差别，要**两种筛选各调一次**比对 |
+| 参数躺着不生效 | `lease_sec` / `max_attempts` 在签名里、实现里写死 | 单测「传进去不报错」就绿了；要看**落库的值** |
+| 一个字段两件事 | `actor` 同时当「账记给谁」和「谁按的键」 | 正常路径全绿，只有 `X-Actor: operator` 这一种组合暴露 |
+
+**共同的修法只有一条：判据要落在「对外可观察的结果」上** ——
+不是「字段存在」，不是「函数被调用」，而是「这一次调用返回的东西对不对」。
+现在每一条都有一条信号灯 + 一发改了实现就转红的变异（见 `tests/test_work_pool.sh` 组 99）。

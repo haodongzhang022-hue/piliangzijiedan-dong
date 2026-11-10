@@ -147,6 +147,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     lease_until  REAL NOT NULL DEFAULT 0,      -- 租约到期：到期即回收（防占坑不干活）
     attempts     INTEGER NOT NULL DEFAULT 0,   -- 被领过几次（含回收）
     handoff      INTEGER NOT NULL DEFAULT 0,   -- 1 = 显式托管给 AI（默认不碰人的单）
+    config       TEXT NOT NULL DEFAULT '{}',   -- 这张单自己的节拍/租约（建单时定，领单时沿用）
     result       TEXT NOT NULL DEFAULT '',     -- 回传摘要（不存大块产物）
     fail_reason  TEXT NOT NULL DEFAULT '',
     created_at   REAL NOT NULL,
@@ -227,7 +228,18 @@ def now():
 
 
 def new_id(prefix):
-    return f"{prefix}_{uuid.uuid4().hex[:16]}"
+    """`<前缀>_<32 位 hex>`（整颗 uuid4，不截断）。
+
+    原来是 `uuid4().hex[:16]` —— 只有 64 bit，而且**取的是 uuid4 的前 16 位**。
+    RFC 4122 把 version/variant 那几个比特放在第 13 / 17 位，前 16 位里
+    `hex[12]` 恒为 `4`、`hex[16]` 恒为 8/9/a/b —— 也就是说它比「64 bit 随机」
+    还要再少几个比特。
+
+    对 `msg_id` 这没什么（不该撞），但 `work_id` 是**领取方的幂等键**：
+    同一张单被判成两张，代价是同一批料扣两次。所以这里一次改齐，
+    不留「这个 id 短点没关系」的分支。
+    """
+    return f"{prefix}_{uuid.uuid4().hex}"
 
 
 class Store:
@@ -727,21 +739,35 @@ class Store:
     WORK_STATES = ("queued", "claimed", "done", "failed", "cancelled")
 
     def create_work(self, *, title, payload=None, priority=50, project="",
-                    tags=None, handoff=False):
+                    tags=None, handoff=False, lease_sec=None, max_attempts=None,
+                    config=None):
         """建一张单。`handoff=True` 才是「显式托管给 AI」——
-        默认 `False`，因为**人的单不该被自动领走**（Issue #45 的双主防护之一）。"""
+        默认 `False`，因为**人的单不该被自动领走**（Issue #45 的双主防护之一）。
+
+        `lease_sec` / `max_attempts` 是**这张单自己的**节拍与重试上限，
+        写入 `config` 列。原来这两个参数在 `claim_work()` / `reclaim_expired()`
+        的签名里躺着，但领取和回收时各自都写死了常量 —— 于是
+        「一张要干两小时的单」只能被反复回收，第 3 次就被判 failed。
+        现在：**建单的人定这张单要多久、能重几次**；没给就按全局默认。
+        """
         wid = new_id("wrk")
         t = now()
         pr = int(priority)
+        cfg = dict(config or {})
+        if lease_sec is not None:
+            cfg["lease_sec"] = int(lease_sec)
+        if max_attempts is not None:
+            cfg["max_attempts"] = int(max_attempts)
         self._x("INSERT INTO work_items(work_id,title,payload,priority,state,"
-                "project,tags,claimed_by,lease_until,attempts,handoff,result,"
-                "fail_reason,created_at,updated_at,finished_at)"
-                " VALUES(?,?,?,?,?,?,?,'',0,0,?,?,?,?,?,0)",
+                "project,tags,claimed_by,lease_until,attempts,handoff,config,"
+                "result,fail_reason,created_at,updated_at,finished_at)"
+                " VALUES(?,?,?,?,?,?,?,'',0,0,?,?,?,?,?,?,0)",
                 (wid, str(title or ""), json.dumps(payload or {}, ensure_ascii=False,
                                                    default=str),
                  pr, "queued", str(project or ""),
                  json.dumps(list(tags or []), ensure_ascii=False),
-                 1 if handoff else 0, "", "", t, t))
+                 1 if handoff else 0, json.dumps(cfg, ensure_ascii=False),
+                 "", "", t, t))
         return self.get_work(wid)
 
     @staticmethod
@@ -749,13 +775,41 @@ class Store:
         if r is None:
             return None
         d = dict(r)
-        for k, empty in (("payload", "{}"), ("tags", "[]")):
+        for k, empty in (("payload", "{}"), ("tags", "[]"), ("config", "{}")):
             try:
-                d[k] = json.loads(d[k] or empty)
+                d[k] = json.loads(d.get(k) or empty)
             except Exception:  # noqa: BLE001
                 pass
         d["handoff"] = bool(d.get("handoff"))
         return d
+
+    #: 工单的**对外投影白名单**。`payload` 不在里面 ——
+    #: 它是任务内容（谁的料、什么参数），只该给「能干活的人」看，
+    #: 不能顺手塞进「池子里有什么」的目录。两条读法因此分开：
+    #:   `get_work()`        内部用（含 payload），给领取/结单/审计
+    #:   `get_work_scoped()` 对外用（按 allow 决定有没有 payload）
+    WORK_PUBLIC = ("work_id", "title", "priority", "state", "project", "tags",
+                   "handoff", "claimed_by", "lease_until", "attempts", "config",
+                   "created_at", "updated_at", "finished_at", "fail_reason")
+
+    def get_work_scoped(self, work_id, allow=()):
+        """对外读一张单。`allow` 里写 `payload` / `result` 才给。
+
+        默认不给：`GET /work/{id}` 是 operator 能读的，而 payload 是
+        「这活具体要干什么」——和 §6「读别人的消息体=治理面」同一个判据，
+        只不过这里连治理面也默认不给，要看得显式要。
+        唯一的例外是**持有人自己**（他正在干这件事，payload 本来就在他手上）。
+        """
+        item = self.get_work(work_id)
+        if item is None:
+            return None
+        return self._project_work(item, allow)
+
+    @classmethod
+    def _project_work(cls, item, allow=()):
+        keep = set(cls.WORK_PUBLIC) | (set(allow) & {"payload", "result"})
+        out = {k: v for k, v in item.items() if k in keep}
+        return out
 
     def get_work(self, work_id):
         rows = self._q("SELECT * FROM work_items WHERE work_id=?", (work_id,))
@@ -778,6 +832,65 @@ class Store:
         args.append(limit)
         return [self._work_row(r) for r in self._q(sql, args)]
 
+    @staticmethod
+    def _work_lease(item, lease_sec=None):
+        """这张单该给多长租约：**单上写的优先**，其次调用方/默认。
+
+        为什么单上的优先：一张「挖矿」（几秒）和一张「修城墙」（两小时）
+        用同一个租约，前者白占、后者反复被回收。租约是**这张单**的属性，
+        不是池子的属性。
+        """
+        cfg = (item or {}).get("config") or {}
+        raw = cfg.get("lease_sec")
+        if raw is None:
+            raw = lease_sec
+        try:
+            return max(30, min(int(raw or 300), 86400))
+        except (TypeError, ValueError):
+            return 300
+
+    @staticmethod
+    def _work_max_attempts(item, default=3):
+        cfg = (item or {}).get("config") or {}
+        try:
+            return max(1, int(cfg.get("max_attempts") or default))
+        except (TypeError, ValueError):
+            return default
+
+    def _work_tx(self, fn, retries=8):
+        """在一个 `BEGIN IMMEDIATE` 写事务里跑 `fn(conn)`，失败就重来。
+
+        **为什么读也在事务里**：`renew_work` / `finish_work` 原来的写法是
+        「先 `get_work()` 判状态和持有人 → 再 UPDATE」。两步之间有窗口，
+        而跨 HTTP 的窗口是**能被踩到的**：A 的租约刚好过期、回收方把单转给 B、
+        这时 A 的 renew 读到的是「claimed 且持有人是 A」——它读的时候确实是。
+        于是 A 把自己续活了，而单在 B 手上：一张单两个持有人，两边都在付钱。
+
+        这和 `claim_work` 里防的是同一个 bug 的同一种形状，只是它在别的三个方法里。
+        修法也一样：**判据和写入必须在同一条语句/同一个事务里**。
+        """
+        import sqlite3 as _sq
+        with self._lock:
+            for _ in range(retries):
+                conn = self._conn
+                try:
+                    if conn.in_transaction:
+                        conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                except _sq.OperationalError:
+                    continue          # 别的写事务正拿着锁：让一轮，不排队等死
+                try:
+                    out = fn(conn)
+                    conn.commit()
+                    return out
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
+        return None
+
     def claim_work(self, agent_id, *, lease_sec=300, project=None,
                    only_handoff=True, priority_min=None, reclaim=True):
         """**原子领取**：一张单只可能被一个人拿到。
@@ -797,7 +910,11 @@ class Store:
         """
         if reclaim:
             self.reclaim_expired()
-        lease = max(30, min(int(lease_sec or 300), 86400))
+        # 让轮次数与「撞了换下一张」分开计数：原来两个原因共用 8 次预算，
+        # 于是「别的写事务正持锁」这种**必然发生**的情况也会把预算吃光，
+        # 最后返回 `contended` —— 而真实原因是「池子里还有活，只是这次没拿到锁」。
+        # 并发信号灯就是这么红的：12 线程抢 28 张，2 张被让轮吃掉。
+        lock_misses = 0
         with self._lock:
             for _ in range(8):        # 撞了（rowcount=0）就换下一张，最多换 8 次
                 sql = ("SELECT * FROM work_items WHERE state='queued'")
@@ -815,14 +932,26 @@ class Store:
                     if conn.in_transaction:   # 上一次没走干净的写事务，先落掉
                         conn.commit()
                     conn.execute("BEGIN IMMEDIATE")
+
                 except sqlite3.OperationalError:
-                    continue          # 别的写事务正拿着锁：让一轮，不排队等死
+                    # 别的写事务正拿着锁：让一轮，不排队等死。
+                    # 但要让**看得见**的次数，且不占「撞了换下一张」的预算 ——
+                    # 否则「池子里有活」会被报成「争抢没抢到」。
+                    lock_misses += 1
+                    if lock_misses > 64:
+                        return {"ok": True, "item": None, "reason": "busy",
+                                "note": "写锁一直被占着（不是没活，也不是被抢输）"}
+                    time.sleep(0.001 * min(lock_misses, 20))
+                    continue
                 try:
                     row = conn.execute(sql, args).fetchone()
                     if row is None:
                         conn.commit()
                         return {"ok": True, "item": None, "reason": "empty"}
                     wid = row["work_id"]
+                    item = self._work_row(row)
+                    # 租约按**这张单**的节拍算（单上没写才用调用方给的/默认）
+                    lease = self._work_lease(item, lease_sec)
                     t = now()
                     cur = conn.execute(
                         "UPDATE work_items SET state='claimed',claimed_by=?,"
@@ -848,91 +977,172 @@ class Store:
                 return {"ok": True, "item": item}
             return {"ok": True, "item": None, "reason": "contended"}
 
-    def renew_work(self, work_id, *, agent_id=None, lease_sec=300, force=False):
+    def renew_work(self, work_id, *, scope_agent=None, lease_sec=300,
+                   force=False, auditor=None, agent_id=None):
         """续租（心跳）。**手上活干得比租约长时必须续** —— 否则你还在做，
         单子已经被回收给别人了，于是两个人都在干同一件事（真正的双重开销）。
 
         续租只延 **claimed** 的单：已结的单不能被「续活」，
         那等于给账本上的完成状态开后门。
+
+        **判据和写入在同一个事务里**（见 `_work_tx`）：先读到「持有人是我」、
+        再写「租约延长」，两步之间的窗口足够让回收方把单转给别人 ——
+        那时我还以为自己续上了。现在守卫写在 UPDATE 的 WHERE 里，
+        `rowcount` 说了算。
+
+        守卫有**两段**，缺一不可：
+            AND state='claimed'      —— 挡「已经结单 / 已取消」
+            AND claimed_by=?         —— 挡「状态还是 claimed，但持有人换了」
+        只写第一段的话，回收后被别人领走的那张单**状态依然是 claimed**，
+        我的写会照样 `rowcount=1`，把别人的租约改掉。
         """
-        item = self.get_work(work_id)
-        if item is None:
-            return None, "工单不存在"
-        if item["state"] != "claimed":
-            return None, f"工单当前状态 {item['state']}，不能续租（只有 claimed 能续）"
-        if agent_id and item["claimed_by"] != agent_id and not force:
-            return None, f"这张单在 {item['claimed_by']} 手上，你不是持有人"
-        lease = max(30, min(int(lease_sec or 300), 86400))
-        t = now()
-        sql = ("UPDATE work_items SET lease_until=?,updated_at=?"
-               " WHERE work_id=? AND state='claimed'")
-        args = [t + lease, t, work_id]
-        if agent_id and not force:
-            # 上面的持有人判断是「读」的，这条 UPDATE 是「写」的 —— 中间隔着
-            # 租约回收（单子回到 queued、被别人领走）。只判状态的话，
-            # A 的写会落到 B 手上那张**状态仍是 claimed** 的单上。
-            # 所以把持有人也写进守卫里，让「还是不是我」由同一条语句定。
-            sql += " AND claimed_by=?"
-            args.append(agent_id)
-        cur = self._x(sql, tuple(args))
-        if cur.rowcount != 1:
-            return None, f"这张单已不在 {agent_id} 手上（租约被回收或被别人领走）"
+        scope_agent = scope_agent or agent_id     # 兼容旧调用方（CLI/测试）
+        state = {}
+
+        def op(conn):
+            row = conn.execute("SELECT * FROM work_items WHERE work_id=?",
+                               (work_id,)).fetchone()
+            if row is None:
+                state["err"] = "工单不存在"
+                return None
+            item = self._work_row(row)
+            if item["state"] != "claimed":
+                state["err"] = (f"工单当前状态 {item['state']}，不能续租"
+                                "（只有 claimed 能续）")
+                return None
+            if scope_agent and item["claimed_by"] != scope_agent and not force:
+                state["err"] = f"这张单在 {item['claimed_by']} 手上，你不是持有人"
+                return None
+            lz = self._work_lease(item, lease_sec)
+            t = now()
+            cur = conn.execute(
+                "UPDATE work_items SET lease_until=?,updated_at=?"
+                " WHERE work_id=? AND state='claimed'"
+                + ("" if (force or not scope_agent) else " AND claimed_by=?"),
+                (t + lz, t, work_id) if (force or not scope_agent)
+                else (t + lz, t, work_id, scope_agent))
+            if cur.rowcount != 1:
+                state["err"] = ("续租落空：这一瞬单子的持有人变了"
+                                "（租约刚过期被回收给别人了）")
+                return None
+            state["lease"] = lz
+            return True
+
+        if self._work_tx(op) is None:
+            return None, state.get("err") or "续租失败（写事务没拿到锁，稍后重试）"
+        self.audit(auditor or (f"agent:{scope_agent}" if scope_agent else "system"),
+                   "work.renew", work_id,
+                   {"lease_sec": state.get("lease"), "force": bool(force)})
         return self.get_work(work_id), None
 
     def finish_work(self, work_id, *, ok=True, result="", fail_reason="",
-                    agent_id=None, force=False):
+                    scope_agent=None, force=False, auditor=None, agent_id=None):
         """回传结果。**只有持有人 / 治理面（force）能结单** ——
-        「别人替你把活结了」在账上要看得出来。"""
-        item = self.get_work(work_id)
-        if item is None:
-            return None, "工单不存在"
-        if item["state"] != "claimed":
-            return None, f"工单当前状态 {item['state']}，不能结单（只有 claimed 能结）"
-        if agent_id and item["claimed_by"] != agent_id and not force:
-            return None, f"这张单在 {item['claimed_by']} 手上，你不是持有人"
+        「别人替你把活结了」在账上要看得出来。
+
+        与 `renew_work` 同样的理由走写事务：判「持有人是我」和写「done」
+        不能是两条语句，否则「我刚被回收、但我结单成功」会让账本上出现
+        一张被 A 结单、同时又被 B 干着的单。守卫同样两段
+        （`state='claimed'` + `claimed_by=?`）—— 只判状态挡不住「换人」。
+        """
+        scope_agent = scope_agent or agent_id     # 兼容旧调用方（CLI/测试）
         st = "done" if ok else "failed"
-        t = now()
-        sql = ("UPDATE work_items SET state=?,result=?,fail_reason=?,"
-               "finished_at=?,updated_at=?,lease_until=0 WHERE work_id=?"
-               " AND state='claimed'")
-        args = [st, str(result or "")[:2000], str(fail_reason or "")[:500], t, t,
-                work_id]
-        if agent_id and not force:
-            # 同 renew_work：状态守卫挡不住「回收后又被别人领走」——
-            # 那张单的状态依然是 claimed，只是持有人换了。
-            sql += " AND claimed_by=?"
-            args.append(agent_id)
-        cur = self._x(sql, tuple(args))
-        if cur.rowcount != 1:
-            return None, f"这张单已不在 {agent_id} 手上（租约被回收或被别人领走）"
-        self.audit(f"agent:{agent_id}" if agent_id else "system", "work.finish",
-                   work_id, {"state": st, "result": str(result or "")[:200],
-                             "force": bool(force)})
+        out = {}
+
+        def op(conn):
+            row = conn.execute("SELECT * FROM work_items WHERE work_id=?",
+                               (work_id,)).fetchone()
+            if row is None:
+                out["err"] = "工单不存在"
+                return None
+            item = self._work_row(row)
+            if item["state"] != "claimed":
+                out["err"] = (f"工单当前状态 {item['state']}，不能结单"
+                              "（只有 claimed 能结）")
+                return None
+            if scope_agent and item["claimed_by"] != scope_agent and not force:
+                out["err"] = f"这张单在 {item['claimed_by']} 手上，你不是持有人"
+                return None
+            t = now()
+            cur = conn.execute(
+                "UPDATE work_items SET state=?,result=?,fail_reason=?,"
+                "finished_at=?,updated_at=?,lease_until=0"
+                " WHERE work_id=? AND state='claimed'"
+                + ("" if (force or not scope_agent) else " AND claimed_by=?"),
+                (st, str(result or "")[:2000], str(fail_reason or "")[:500], t, t,
+                 work_id) if (force or not scope_agent)
+                else (st, str(result or "")[:2000], str(fail_reason or "")[:500],
+                      t, t, work_id, scope_agent))
+            if cur.rowcount != 1:
+                out["err"] = ("结单落空：这一瞬单子的持有人变了"
+                              "（租约刚过期被回收给别人了）")
+                return None
+            return True
+
+        if self._work_tx(op) is None:
+            return None, out.get("err") or "结单失败（写事务没拿到锁，稍后重试）"
+        self.audit(auditor or (f"agent:{scope_agent}" if scope_agent else "system"),
+                   "work.finish", work_id,
+                   {"state": st, "result": str(result or "")[:200],
+                    "force": bool(force)})
         return self.get_work(work_id), None
 
     def set_handoff(self, work_id, on=True, actor="operator"):
-        """托管开关：**只有显式托管过的单，AI 才会去领**（默认不抢人的单）。"""
-        item = self.get_work(work_id)
-        if item is None:
-            return None, "工单不存在"
-        if item["state"] in ("done", "cancelled"):
-            return None, f"终态（{item['state']}）不能再改托管"
-        self._x("UPDATE work_items SET handoff=?,updated_at=? WHERE work_id=?",
-                (1 if on else 0, now(), work_id))
+        """托管开关：**只有显式托管过的单，AI 才会去领**（默认不抢人的单）。
+
+        同样走写事务：判「不是终态」和写 `handoff` 之间如果被 cancel 插进来，
+        就会出现「已取消的单被重新托管」——账上看着像还能干，实际没了。
+        """
+        err = {}
+
+        def op(conn):
+            row = conn.execute("SELECT * FROM work_items WHERE work_id=?",
+                               (work_id,)).fetchone()
+            if row is None:
+                err["m"] = "工单不存在"
+                return None
+            item = self._work_row(row)
+            if item["state"] in ("done", "cancelled"):
+                err["m"] = f"终态（{item['state']}）不能再改托管"
+                return None
+            conn.execute("UPDATE work_items SET handoff=?,updated_at=?"
+                         " WHERE work_id=? AND state NOT IN ('done','cancelled')",
+                         (1 if on else 0, now(), work_id))
+            return True
+
+        if self._work_tx(op) is None:
+            return None, err.get("m") or "改托管失败（写事务没拿到锁，稍后重试）"
         self.audit(actor, "work.handoff", work_id, {"on": bool(on)})
         return self.get_work(work_id), None
 
     def cancel_work(self, work_id, reason="", actor="operator"):
-        item = self.get_work(work_id)
-        if item is None:
-            return None, "工单不存在"
-        if item["state"] in ("done", "cancelled"):
-            return None, f"终态（{item['state']}）不能取消"
-        self._x("UPDATE work_items SET state='cancelled',fail_reason=?,"
-                "finished_at=?,updated_at=? WHERE work_id=?",
-                (str(reason or "")[:500], now(), now(), work_id))
-        self.audit(actor, "work.cancel", work_id, {"reason": reason,
-                                                   "from": item["state"]})
+        """取消 = 终态。**手上的单也能取消** —— 但取消一个 claimed 的单，
+        等于把「正在干活的人」的活抽走，所以审计里记下它原来在谁手上。"""
+        err, src = {}, {}
+
+        def op(conn):
+            row = conn.execute("SELECT * FROM work_items WHERE work_id=?",
+                               (work_id,)).fetchone()
+            if row is None:
+                err["m"] = "工单不存在"
+                return None
+            item = self._work_row(row)
+            if item["state"] in ("done", "cancelled"):
+                err["m"] = f"终态（{item['state']}）不能取消"
+                return None
+            src["state"], src["holder"] = item["state"], item["claimed_by"]
+            t = now()
+            conn.execute("UPDATE work_items SET state='cancelled',fail_reason=?,"
+                         "finished_at=?,updated_at=?,lease_until=0"
+                         " WHERE work_id=? AND state NOT IN ('done','cancelled')",
+                         (str(reason or "")[:500], t, t, work_id))
+            return True
+
+        if self._work_tx(op) is None:
+            return None, err.get("m") or "取消失败（写事务没拿到锁，稍后重试）"
+        self.audit(actor, "work.cancel", work_id,
+                   {"reason": reason, "from": src.get("state"),
+                    "holder": src.get("holder")})
         return self.get_work(work_id), None
 
     def reclaim_expired(self, now_ts=None, max_attempts=3):
@@ -942,27 +1152,39 @@ class Store:
         限流卡住。没有回收，一张单会被一个已经不存在的人永久锁死，
         池子看起来有活、实际谁都不干 —— 那是最难查的一类「停摆」。
 
-        回收不是无限重试：`attempts` 到阈值（`max_attempts`，默认 3）就判 `failed`，
+        回收不是无限重试：`attempts` 到**这张单自己的**阈值
+        （建单时 `max_attempts`，没写才用 `max_attempts` 参数兜底 3）就判 `failed`，
         否则一张永远做不完的单会在池子里转到天荒地老，把「有问题」伪装成「在排队」。
+
+        每条 UPDATE 都带 `state='claimed' AND lease_until=?`（原始到期时间）作守卫：
+        回收和「持有人刚好续租」是两条并发路，守卫保证**只有真的那条过期记录**
+        被回收 —— 否则会出现「刚续上又被回收」。
         """
         t = now_ts if now_ts is not None else now()
         rows = self._q("SELECT * FROM work_items WHERE state='claimed'"
                        " AND lease_until>0 AND lease_until<?", (t,))
+
         out = []
         for r in rows:
             item = self._work_row(r)
-            if item["attempts"] >= max(1, int(max_attempts or 3)):
-                self._x("UPDATE work_items SET state='failed',fail_reason=?,"
-                        "finished_at=?,updated_at=?,lease_until=0"
-                        " WHERE work_id=? AND state='claimed'",
-                        (f"租约到期 {item['attempts']} 次，判定放弃（持有人 "
-                         f"{item['claimed_by']}）", t, t, item["work_id"]))
+            if item["attempts"] >= self._work_max_attempts(item):
+                cur = self._x(
+                    "UPDATE work_items SET state='failed',fail_reason=?,"
+                    "finished_at=?,updated_at=?,lease_until=0"
+                    " WHERE work_id=? AND state='claimed' AND lease_until=?",
+                    (f"租约到期 {item['attempts']} 次，判定放弃（持有人 "
+                     f"{item['claimed_by']}）", t, t, item["work_id"],
+                     item["lease_until"]))
                 st = "failed"
             else:
-                self._x("UPDATE work_items SET state='queued',claimed_by='',"
-                        "lease_until=0,updated_at=? WHERE work_id=?"
-                        " AND state='claimed'", (t, item["work_id"]))
+                cur = self._x(
+                    "UPDATE work_items SET state='queued',claimed_by='',"
+                    "lease_until=0,updated_at=?"
+                    " WHERE work_id=? AND state='claimed' AND lease_until=?",
+                    (t, item["work_id"], item["lease_until"]))
                 st = "queued"
+            if cur.rowcount != 1:
+                continue      # 这一瞬被续租 / 被结单了：不是该回收的单，不碰
             self.audit("system", "work.reclaim", item["work_id"],
                        {"holder": item["claimed_by"], "to": st,
                         "attempts": item["attempts"]})
@@ -982,6 +1204,9 @@ class Store:
         oldest = self._q("SELECT MIN(created_at) AS at FROM work_items"
                          " WHERE state='queued'")
         at = oldest[0]["at"] if oldest else None
+        exp = self._q("SELECT MIN(lease_until) AS at FROM work_items"
+                      " WHERE state='claimed' AND lease_until>0")
+        next_expiry = (round(exp[0]["at"] - t, 1) if exp and exp[0]["at"] else None)
         handoff_q = self._q("SELECT COUNT(*) AS n FROM work_items"
                             " WHERE state='queued' AND handoff=1")
         human_q = self._q("SELECT COUNT(*) AS n FROM work_items"
@@ -993,6 +1218,9 @@ class Store:
             "queued_handoff": handoff_q[0]["n"] if handoff_q else 0,
             "queued_human": human_q[0]["n"] if human_q else 0,
             "oldest_queued_age": (round(t - at, 1) if at else None),
+            # 租约剩最少的那张 —— 判断「有没有人马上要被回收」只看这个，
+            # 不看平均（平均会把「一张快到期」和「十张都还早」抹成同一个数）
+            "next_lease_expiry": next_expiry,
         }
 
     # ---- nonce（防重放） ----

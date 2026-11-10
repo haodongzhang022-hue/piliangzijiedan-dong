@@ -29,7 +29,9 @@
    **默认不抢人的单**（只碰 `handoff=true` 的显式托管单）、
    **不瞬发**（一次调用一张，节拍在调用方）。另有租约 + 续租 + 到期回收、
    优先级降序调度、结单归属。见 [docs/WORK-POOL.md](docs/WORK-POOL.md)
-   （含「哪些是网关该做的、哪些是游戏内该做的」分界清单）。
+   （含「哪些是网关该做的、哪些是游戏内该做的」分界清单与对接图）。
+   **目录 ≠ 内容**：`GET /work` 不给 `payload`，要内容得 `?include=payload`
+   并落审计；租约与重试上限是**这张单**的属性（建单时定）。
 
 ```bash
 python3 -m admin.gateway --work-create '{"title":"挖矿","priority":80,"handoff":true}'

@@ -265,19 +265,27 @@ curl -s -X POST http://localhost:8091/api/v1/events \
 | POST | `/agents/{id}/activate` | `agent_or_operator` | 激活 |
 | POST | `/agents/{id}/suspend` | `agent_or_operator` | 暂停 |
 | POST | `/agents/{id}/retire` | `agent_or_operator` | 退役（清理订阅） |
-| POST | `/agents/{id}/subscriptions` | `agent_or_operator` | 新增/覆盖订阅 |
+| PUT | `/agents/{id}/subscriptions` | `agent_or_operator` | 新增/覆盖订阅（**PUT，不是 POST**） |
 | DELETE | `/agents/{id}/subscriptions` | `agent_or_operator` | 删除订阅 |
 | GET | `/agents/{id}/messages` | `agent_or_operator` | **拉取自己的待投消息** |
 | POST | `/agents/{id}/messages/{mid}/ack` | `agent_or_operator` | 确认消息 |
-| POST | `/work` | `operator` | 建单（`title`/`priority`/`payload`/`handoff`） |
-| GET | `/work` | `operator` | 工单队列（priority 降序、同优先级按创建序） |
+| POST | `/work` | `operator` | 建单（`title`/`priority`/`payload`/`handoff`/`lease_sec`/`max_attempts`） |
+| GET | `/work` | `operator` | 工单目录（priority 降序；`state`/`handoff`/`holder`/`project`/`limit`；**不含 payload**）+ 真实路由名 |
 | GET | `/work/stats` | `operator` | 接单池概况（积压 / 在做 / 托管存量） |
-| GET | `/work/{id}` | `operator` | 单张工单 |
+| GET | `/work/{id}` | `operator` | 单张工单（payload 默认不给；`?include=payload` 才给且落审计） |
 | POST | `/work/claim` | `agent_or_operator`（**但要 agent 身份**） | 领一张（原子；默认只领托管单） |
 | POST | `/work/{id}/renew` | `agent_or_operator` | 续租（干得比租约长必须续） |
 | POST | `/work/{id}/finish` | `agent_or_operator` | 结单（只有持有人能结） |
 | POST | `/work/{id}/handoff` | `operator` | 托管 / 收回托管 |
 | POST | `/work/{id}/cancel` | `operator` | 取消（终态） |
+
+**路由名以这张表与 `GET /api/v1/meta` 为准，不以任何一页文档的散文为准。**
+本仓真出过一次「文档写的名字路由不存在」：订阅读写成 `POST /agents/{id}/subscriptions`
+（实际是 **PUT**），改托管写成再 POST 一次 `/work`（实际是 `/work/{id}/handoff`）。
+照文档写会撞 405 或把「改单」当成「建单」—— 而且两种都不报错到该报的地方。
+现在有两条兜底：`GET /work` 的返回里带 `docs` 段（把真实名字列出来），
+以及一条信号灯（`tests/test_work_pool.sh` 10.1）检查**每一条注册的路由都能撞到自己**
+（同名路由遮蔽会让新路由永远不被命中，而 `--endpoints` 里它照样列得出来）。
 | POST | `/work/reclaim` | `operator` | 回收租约到期的单 |
 
 工单池的协议细节、三条硬约束、以及**游戏侧该写什么**，见
