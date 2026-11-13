@@ -493,6 +493,184 @@ def build_router(gateway=None):
                                  dry_run=bool(body.get("dry_run")),
                                  batch=body.get("batch"))
 
+    def _acting_agent(req):
+        """这次领单/结单**以谁的账**来做，以及**谁按的这个键**。
+
+        返回 `(scope_agent, secret, audited_as, rejected)`。两个值刻意分开：
+
+            scope_agent  `claimed_by` 记谁 —— "这张单是谁干的"
+            audited_as   审计 actor 记谁 —— "谁按的这个键"
+
+        上一版只返回一个，于是 `X-Actor: operator` 能改 `claimed_by` 的判据：
+        agent 带一个头就能结掉别人手上的单（`force` 的判定看的是它为 None）。
+        **一个字段同时承担两件事，迟早会有一处按错的理解接上。**
+
+        两种来源，都要求「本人证据」，不接受自报：
+
+        ① 认证主体本身就是 agent（最常见）；
+        ② 主体是 operator/master，**但同时带了 agent 凭据**
+           （`X-Agent-Id` + `X-Agent-Secret`）。原来这里是「验得过就按 agent 记账」，
+           验不过就静默落回 operator → 于是 `force=True`，**代理面代结的口子
+           被"写错密钥"打开了**。现在验不过一律拒（401），不落回。
+
+        operator 单独来（没带 agent 凭据）时 `scope_agent=None` ——
+        领单要拒（403），结单可以（但记 force + behalf 审计）。
+
+        **「带了但验不过」是第三种情况**，不是前两种的任何一种：它既不是治理面，
+        也没有身份。返回「查无此人」会让结单侧把 `force` 算成真，于是认不出的身份
+        被静默记成「operator 代结」，而同一把错凭据在 `claim` 是 403、在 `finish` 是 200。
+        所以这里直接 401 ——「认不出」就明说认不出，别替它找个身份。
+        """
+        p = req["ctx"].get("principal")
+        aid = getattr(p, "agent_id", None)
+        if aid:
+            return aid, req["ctx"].get("secret"), getattr(p, "actor", f"agent:{aid}"), None
+        h = req["headers"] or {}
+        said = (h.get("X-Agent-Id") or "").strip()
+        sec = h.get("X-Agent-Secret") or ""
+        actor = _actor(req)
+        if said or sec:
+            if not (said and sec):
+                return None, None, actor, (
+                    "带了 X-Agent-Id 却没带 X-Agent-Secret（或反之）——"
+                    "要么两把都带，要么都不带：半把钥匙没法验，"
+                    "而「验不过就当 operator」正是上一版的口子。")
+            stored = gw.store.get_secret_hash(said)
+            if not stored or not _auth.verify_secret(sec, stored):
+                return None, None, actor, "X-Agent-Secret 与 X-Agent-Id 不匹配"
+            return said, sec, f"agent:{said}", None
+        return None, None, actor, None
+
+    # ---------------- 工单池（Issue #45） ----------------
+    def h_work_create(req):
+        return gw.work_create(req["body"] or {}, actor=_actor(req),
+                              auditor=_actor(req))
+
+    def h_work_list(req):
+        q = req["query"]
+        handoff = q.get("handoff")
+        if handoff is not None:
+            # 空串**不是** false：`?handoff=` 与 `?handoff=0` 看着像一回事，
+            # 但前者是「这个筛选没给值」。上一版把空串当 false，
+            # 于是 `?handoff=1` 之外的所有写法都在筛「人的单」——
+            # 而调用方以为自己筛的是「托管单」。这里只认显式的真假值。
+            raw = str(handoff).strip().lower()
+            if raw in ("", "all", "any"):
+                handoff = None
+            else:
+                handoff = raw not in ("0", "false", "no", "off")
+        return gw.work_list(state=q.get("state"), project=q.get("project"),
+                            holder=q.get("holder"), handoff=handoff,
+                            limit=_int_q(q, "limit", 200))
+
+    def h_work_get(req):
+        # payload 是任务内容，默认不出。要看要显式 `?include=payload`，
+        # 且**落一条审计** —— 「有人翻了这张单的内容」这件事本身要留下痕迹。
+        q = req["query"]
+        want = str(q.get("include") or "").strip().lower()
+        allow = ("payload", "result") if want in ("payload", "result", "all") else ()
+        if allow:
+            gw.store.audit(_actor(req), "work.read.payload",
+                           req["params"]["work_id"], {"include": want})
+        return gw.work_get(req["params"]["work_id"], allow=allow)
+
+    def h_work_claim(req):
+        # 身份取自**认证主体**（或验得过的 agent 凭据），不取 body：
+        # `claimed_by` 要是自报的，两个人可以同时声称自己是同一个 agent，
+        # 原子性就白做了。
+        aid, sec, audited, deny = _acting_agent(req)
+        if deny:
+            raise GatewayError(deny, code=401,
+                               extra={"hint": "agent 凭据要么两把都带且验得过，"
+                                              "要么就只带 operator 钥匙"})
+        if not aid:
+            raise GatewayError(
+                "领单要 agent 身份（注册时签发的那把 ak_）",
+                code=403,
+                extra={"hint": ("operator 钥匙代表治理方，不代表某个干活的人；"
+                                "租约、回收、审计都按『谁拿着』算账，代领会让每一笔账"
+                                "都对不上人。两条正当做法：① 只带自己的 ak_"
+                                "（X-Agent-Id + X-Agent-Secret）② 两把钥匙都带 —— "
+                                "验得过的那把 agent 凭据说了算。")})
+        return gw.work_claim(aid, req["body"] or {}, actor=audited, secret=sec)
+
+    def h_work_finish(req):
+        aid, sec, audited, deny = _acting_agent(req)
+        if deny:
+            raise GatewayError(deny, code=401,
+                               extra={"hint": "验不过的凭据不许落回治理面代结"})
+        # `force` **只**由「这次有没有 agent 身份」决定，不由 `actor` 决定 ——
+        # 后者是客户端能自报的（`X-Actor` 头），拿它当权限判据等于没判。
+        return gw.work_finish(req["params"]["work_id"], req["body"] or {},
+                              scope_agent=aid, auditor=audited,
+                              force=aid is None, secret=sec)
+
+    def h_work_renew(req):
+        aid, sec, audited, deny = _acting_agent(req)
+        if deny:
+            raise GatewayError(deny, code=401,
+                               extra={"hint": "验不过的凭据不许落回治理面"})
+        return gw.work_renew(req["params"]["work_id"], req["body"] or {},
+                             scope_agent=aid, force=aid is None,
+                             auditor=audited, secret=sec)
+
+    def h_work_handoff(req):
+        body = req["body"] or {}
+        return gw.work_handoff(req["params"]["work_id"],
+                               on=bool(body.get("handoff", True)),
+                               actor=_actor(req))
+
+    def h_work_cancel(req):
+        body = req["body"] or {}
+        return gw.work_cancel(req["params"]["work_id"],
+                             reason=body.get("reason", ""), actor=_actor(req))
+
+    def h_work_stats(req):
+        return gw.work_stats()
+
+    def h_work_reclaim(req):
+        return gw.work_reclaim(actor=_actor(req))
+
+    def h_work_dir(req):
+        """`GET /work` 顺带回答「文档在哪、哪个路由名是真的」。
+
+        后者是被 Issue #45 逼出来的：两份文档指向的路由名在本仓并不存在
+        （`POST /agents/{id}/subscriptions` 实际是 **PUT**；改托管是
+        `/work/{id}/handoff` 而不是再 POST 一次 `/work`）。对接方照文档写会撞
+        405 或把「改单」当成「建单」。所以这里把**真实注册的路由**投影出来 ——
+        而且 `router` 是 `_endpoints()` 的同一个来源，不是另抄一份。
+        """
+        q = req["query"]
+        handoff = q.get("handoff")
+        if handoff is not None:
+            raw = str(handoff).strip().lower()
+            # 空串 / all **不是** false：`?handoff=` 是「这个筛选没给值」。
+            # 上一版把空串当 false，于是除了 `handoff=1` 之外的写法都在筛
+            # 「人的单」，而调用方以为自己筛的是「托管单」。
+            handoff = (None if raw in ("", "all", "any")
+                       else raw not in ("0", "false", "no", "off"))
+        rows = gw.store.list_work(
+            state=(q.get("state") or None), project=(q.get("project") or None),
+            holder=(q.get("holder") or None), handoff=handoff,
+            limit=_int_q(q, "limit", 50))
+        return {
+            "ok": True,
+            "count": len(rows),
+            "work": [gw.store._project_work(i) for i in rows],
+            "stats": gw.store.work_stats(),
+            "docs": {
+                "protocol": "docs/WORK-POOL.md",
+                "create": "POST /api/v1/work  {title,priority,payload,handoff,"
+                          "lease_sec,max_attempts}",
+                "handoff": "POST /api/v1/work/{id}/handoff  {\"handoff\": true}",
+                "subscribe": "PUT /api/v1/agents/{agent_id}/subscriptions"
+                             "（**PUT，不是 POST**）",
+                "meta": "GET /api/v1/meta  —— 机器可读的全量路由表",
+                "note": "路由以本节与 /meta 为准；文档里写的名字若在本仓不存在，"
+                        "就是文档错了，不是路由错了。",
+            },
+        }
+
     # ---------------- 生命周期 ----------------
     def h_list_agents(req):
         q = req["query"]
@@ -677,4 +855,71 @@ def build_router(gateway=None):
     _gated(f"{API_PREFIX}/agents/{{agent_id}}/messages/{{msg_id}}/ack", h_ack,
            "确认消息（只能确认自己的）", "agent_or_operator")
 
+    # ---------------- 工单池（Issue #45：外部调度方按同一套协议领活） ----------------
+    # 读要 operator：池子里的标题/项目本身就是「谁在做什么」的地图（与 §6 同判据）。
+    # 领/结要 agent：**干活的人是 agent，不是治理方** —— 租约、回收、审计都按
+    # 「谁拿着」算账，代领会让每一笔账都对不上人。
+    _gated(f"{API_PREFIX}/work", h_work_create,
+           "建单（往池子里放活；默认不托管给人，handoff=true 才让 AI 领）",
+           "operator")
+    # 目录：`GET /work`。只注册**一次** —— 上一版这里先挂了 `h_work_list`
+    # 又挂了 `h_work_dir`，两条 `GET /work` 同时存在，路由器线性先匹配先返回，
+    # 于是 `?handoff=1` 这些筛选条件被**静默丢弃**（落到目录那条上）。
+    # 这就是本仓 §9 那类「注册成功 ≠ 会被命中」：`--endpoints` 里两条都在，
+    # 调起来只有一条生效，而且不报错。
+    # 现在合成一条：既给目录，也给「文档名字 ↔ 真实路由」。
+    _gated(f"{API_PREFIX}/work", h_work_dir,
+           "工单池目录（按优先级降序；支持 state/handoff/holder/project/limit；"
+           "**不含 payload**）+ 真实路由名",
+           "operator", method="get")
+    _gated(f"{API_PREFIX}/work/stats", h_work_stats,
+           "接单池概况（积压/在做/托管存量）", "operator", method="get")
+    _gated(f"{API_PREFIX}/work/reclaim", h_work_reclaim,
+           "回收租约到期的单（占坑不干活自动回池；超次数判 failed）",
+           "operator")
+    _gated(f"{API_PREFIX}/work/claim", h_work_claim,
+           "领一张单（原子；默认只领显式托管单；一次一张不瞬发）",
+           "agent_or_operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}", h_work_get,
+           "单张工单详情（payload 默认不给；?include=payload 要 operator 且落审计）",
+           "operator", method="get")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/finish", h_work_finish,
+           "回传结果（只有持有人能结；治理面代结会记 force）",
+           "agent_or_operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/renew", h_work_renew,
+           "续租（心跳；干得比租约长必须续，否则单子会被回收给别人）",
+           "agent_or_operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/handoff", h_work_handoff,
+           "托管/收回托管（决定 AI 能不能领这张单）", "operator")
+    _gated(f"{API_PREFIX}/work/{{work_id}}/cancel", h_work_cancel,
+           "取消（终态；已结的单不能再取消）", "operator")
+
+    r.shadow_report = _shadow_check(r)
     return r, gw
+
+
+def _shadow_check(router):
+    """**路由影子自检**：给每条路由喂一条假路径，看是不是它自己接住。
+
+    Router 是线性先匹配先返回，路径里写错一个字符（`work/stats` 与
+    `work/{work_id}` 这种）不会有任何报错 —— 只是**新路由永远不被命中**，
+    而请求悄悄落到邻居身上。这一轮真的踩到了：`/work/stats` 被
+    `/work/{work_id}` 遮住，于是「看积压」变成「查一张叫 stats 的单」→ 404。
+
+    这类错误的形状很难看：接口在 `--endpoints` 里**列得出来**（注册成功了），
+    真调却 404 或落到别人身上。所以判据不能用「注册成功」，
+    只能用「**同一个 method + 同一条路径，先撞到的是它自己**」。
+    """
+    import re as _re
+    bad = []
+    for r in router._routes:
+        probe = _re.sub(r"\{\w+\}", "x", r.path)
+        hit, _params = router._find(r.method, probe)
+        if hit is None:
+            bad.append({"method": r.method, "path": r.path,
+                        "problem": "注册了但匹配不上自己的路径"})
+        elif hit is not r:
+            bad.append({"method": r.method, "path": r.path,
+                        "problem": f"被 {hit.method} {hit.path} 遮住"}
+                       | {"shadowed_by": f"{hit.method} {hit.path}"})
+    return bad

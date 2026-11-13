@@ -103,6 +103,28 @@ main:
             python3 -m admin.gateway --overview | head -20
             python3 -m admin.gateway --endpoints | head -30
 
+    - name: work pool signal lights
+      docker:
+        image: python:3.11
+      stages:
+        - name: work pool test
+          # 信号灯：建单/优先级调度/**并发原子领取**/租约回收/结单归属/权限/模式一致，
+          # 外加这一轮补的六组：目录 vs 内容（payload 分级）、路由影子自检、
+          # 租约与重试上限**按单**、scope 与「谁按的键」、work_id 长度、续租竞态。
+          # 第 3 组是**真开线程抢单**（12 线程抢 24 张）；第 99 组做 7 发变异
+          # （拆掉状态守卫 / only_handoff 默认 / 回收 / 路由唯一 / payload 投影 /
+          # 持有人判据 / 租约按单）—— 每发都必须转红。
+          # 完全自持，不依赖上游 local-agent，纯标准库。
+          script: |
+            set -e
+            echo "==== 接单池信号灯 ===="
+            bash tests/test_work_pool.sh
+            echo ""
+            echo "==== 接单池 CLI 可跑性 ===="
+            export GATEWAY_DB=/tmp/gw_work_ci.sqlite3
+            python3 -m admin.gateway --work-create '{"title":"ci 建单","priority":80,"handoff":true}' | head -6
+            python3 -m admin.gateway --work-stats | head -12
+
     - name: agent signing signal lights
       docker:
         image: python:3.11
@@ -128,3 +150,38 @@ $:
           options:
             role: "架构·秘书"
             model: deepseek-v4-flash
+
+# ------------------------------------------------------------
+# push 到**任何分支**都跑一次自检。
+# ------------------------------------------------------------
+# 原来只挂了 `main.push`，于是「在分支上改代码」这件事在 CI 上是**看不见**的：
+# `fed3302`（PR #47 的修复提交）推上去之后没有任何构建记录，
+# PR 页面显示的 success 是上一次（`74d3339`）留下的 ——
+# 也就是本仓反复说过的那条：**绿灯是旧的，但它长得像现在的**。
+# 这里补一条通配 push：分支上也要跑，PR 才有「这次」的证据。
+#
+# 但**分支上不跑「分支收束」**：那一套问的是「主干收到合并了吗」，
+# 而在途分支的存在本身就是它 4.3 的红（实测：`auto/work-pool-7415`
+# 一带独有内容、PR 还开着，4.3 就报「真丢了」）。跑到别人分支上去问
+# 「你有没有合进主干」，答案必然是「还没有」—— 那不是红，那是**时机未到**。
+# 判据换成本支自己的那半：除它以外的全部信号灯。
+"**":
+  push:
+    - name: branch self check
+      docker:
+        image: python:3.11
+      stages:
+        - name: branch test
+          script: |
+            set -e
+            # 分支上跑「除分支收束外的全部」：新增红必须当场看见。
+            for t in test_admin_console test_agent_contract test_agent_gateway \
+                     test_agent_signing test_mode_switch .mode_mutations \
+                     test_work_pool; do
+              echo "==== $t ===="
+              bash "tests/$t.sh"
+            done
+            echo ""
+            echo "注：分支收束（test_branch_convergence.sh）在分支上不跑 ——"
+            echo "它会如实报「这个分支还没合进主干」，那是时机未到，不是红。"
+            echo "它归 main 与 PR 合流后那一轮管。"

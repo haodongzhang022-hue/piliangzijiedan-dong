@@ -113,6 +113,31 @@ def main(argv=None):
                     help="看通知出口状态（配没配、上次发什么了）")
     ap.add_argument("--notify-test", action="store_true",
                     help="真发一条测试通知到 GATEWAY_NOTIFY_URL（不配则不发，如实说）")
+    # ---- 工单池（Issue #45：外部调度方领活）----
+    ap.add_argument("--work-create", default=None,
+                    help='建单（JSON: {"title":...,"priority":80,"handoff":true}）')
+    ap.add_argument("--work", nargs="?", const="__list__", default=None,
+                    metavar="ID", help="看一张工单（不给值 = 列队列）")
+    ap.add_argument("--work-state", default=None,
+                    help="配合 --work 列表：queued/claimed/done/failed/cancelled")
+    ap.add_argument("--work-limit", type=int, default=50)
+    ap.add_argument("--work-claim", default=None, metavar="AGENT_ID",
+                    help="【调试用】替某 agent 领一张单。HTTP 接口不接受 operator "
+                         "代领（租约要算到真人头上），CLI 这条路是给本地排查的，"
+                         "必须点名是谁在领")
+    ap.add_argument("--work-finish", default=None, metavar="ID",
+                    help="结单（配 --result / --fail）")
+    ap.add_argument("--work-handoff", default=None, metavar="ID",
+                    help="托管给 AI（配 --no-handoff 收回）")
+    ap.add_argument("--work-reclaim", action="store_true",
+                    help="回收租约到期的单（占坑不干活回池）")
+    ap.add_argument("--work-stats", action="store_true", help="接单池概况")
+    ap.add_argument("--result", default="", help="配合 --work-finish：结果摘要")
+    ap.add_argument("--fail", action="store_true", help="配合 --work-finish：判失败")
+    ap.add_argument("--no-handoff", action="store_true",
+                    help="配合 --work-handoff：收回托管（AI 不再领这张）")
+    ap.add_argument("--any-work", action="store_true",
+                    help="配合 --work-claim：人的单也领（显式越线，会留痕）")
     ap.add_argument("--reveal-secrets", action="store_true",
                     help="在输出里打印明文密钥（注册/轮换交付用；默认不打印，"
                          "因为终端与 CI 日志会留档）")
@@ -267,6 +292,26 @@ def main(argv=None):
                            f"盖住库里的值，生效的是 {eff}") if src["shadowed"] else "",
                           "" if src["shadowed"] else f"已生效（来源 {src['from']}）",
                       ) if x])})
+        elif args.work_create:
+            _out(gw.work_create(json.loads(args.work_create), actor="cli"))
+        elif args.work and args.work != "__list__" and not args.work_claim:
+            _out(gw.work_get(args.work))
+        elif args.work_claim:
+            body = {"only_handoff": not args.any_work}
+            _out(gw.work_claim(args.work_claim, body, actor="cli"))
+        elif args.work_finish:
+            _out(gw.work_finish(args.work_finish,
+                               {"ok": not args.fail, "result": args.result},
+                               actor="cli", force=True))
+        elif args.work_handoff:
+            _out(gw.work_handoff(args.work_handoff, on=not args.no_handoff,
+                                 actor="cli"))
+        elif args.work_reclaim:
+            _out(gw.work_reclaim(actor="cli"))
+        elif args.work_stats:
+            _out(gw.work_stats())
+        elif args.work is not None or args.work_state is not None:
+            _out(gw.work_list(state=args.work_state, limit=args.work_limit))
         elif args.security:
             _out({"ok": True, "security": gw.security_posture()})
         elif args.rotate:

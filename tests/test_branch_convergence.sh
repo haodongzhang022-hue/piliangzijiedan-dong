@@ -225,11 +225,22 @@ same_head "$F_OLD" "$F_OLD" "$FIX/work" \
 # 4.3 与 4.3b 共用的分类器（定义在使用之前）：这分支有没有开着的 PR 兜着
 is_inflight() { printf '%s\n' "$OPEN_HEADS" | grep -qx -- "$1"; }
 # 输出为空时显式留一行空（`head` 兜底不写会变成「未结束的命令替换」，`set -u` 下直接崩）
-OPEN_HEADS="$(cnb pulls list-pulls --repo "$SLUG" --state open --page-size 100 2>/dev/null \
-  | "$PY" -c 'import sys,re
+# **读不到 ≠ 没有**：这一条原来把两者写成一个空串，于是「平台/CLI 此刻读不到 PR 列表」
+# 会被当成「本仓没有在途 PR」，4.3 随即把在途分支报成「真丢了」。
+# 实测（CI 上 `cnb` 未登录时）：分支 `auto/work-pool-7415` 明明有 PR #47 开着，
+# 4.3 照样红。那就是本文件最烦的形状 —— **判据自己坏了的时候，它最自信**。
+# 现在：先确认「读得到」（`status: 200`），读不到就置 `OPEN_HEADS_UNKNOWN=1`，
+# 4.3 据此 SKIP 而不是给红 —— 「不知道」不该长得像「丢了」。
+OPEN_HEADS_UNKNOWN=0
+OPEN_RAW="$(cnb pulls list-pulls --repo "$SLUG" --state open --page-size 100 2>/dev/null || true)"
+OPEN_HEADS="$(printf '%s\n' "$OPEN_RAW" | "$PY" -c 'import sys,re
 for line in sys.stdin:
     m = re.match(r"\s*ref:\s*refs/heads/(\S+)\s*$", line)
-    if m: print(m.group(1))' || echo '')"
+    if m: print(m.group(1))' || true)"
+if ! printf '%s\n' "$OPEN_RAW" | grep -q '^status: 200'; then
+  OPEN_HEADS_UNKNOWN=1
+  OPEN_HEADS=""
+fi
 # 点名记在 ALL_NAMES（所有「带独有内容」的分支）/ LEAK_NAMES（其中没 PR 兜着的）/
 # INFLIGHT_NAMES（有 PR 兜着的）里：4.4 要按**分支**对账，不按总数
 # （拿总数对账会把「在途」那 1–2 个差值固定成永远是差）
@@ -250,8 +261,19 @@ while read -r b; do
   leaks=$((leaks + 1)); LEAK_NAMES="$LEAK_NAMES $b"
   echo "      ✗ $b: $(printf '%s' "$l" | cut -f1 | tr '\n' ' ')"
 done < <(git ls-remote --heads "$REMOTE" 2>/dev/null | sed -n 's|^[0-9a-f]\{40,64\}[ \t]*refs/heads/||p')
-[ "$leaks" = "0" ] && ok "4.3 $checked 个分支，0 个带主干没有的内容${inflight:+（另有 $inflight 个在途分支由开着的 PR 兜着）}" \
-  || bad "4.3 $checked 个分支里 $leaks 个带主干没有的内容且没有开着的 PR —— 这些才是「真丢了」，要么合要么删"
+if [ "$OPEN_HEADS_UNKNOWN" = "1" ]; then
+  # 读不到在途 PR ⇒ 判不了「有没有着落」。这时给绿是自欺（在途分支会被算成丢件），
+  # 给红是误伤（真丢件与在途分不开）。**如实 SKIP 并说清为什么**，这一条才有价值。
+  if [ "$leaks" = "0" ]; then
+    ok "4.3 $checked 个分支，0 个带主干没有的内容（在途 PR 读不到，但不影响这个结论）"
+  else
+    echo "  ⏭  4.3 SKIP：读不到在途 PR 列表（cnb 未登录 / 无权限），$leaks 个分支带独有内容但判不了「有没有着落」"
+    echo "      → 同一批分支里可能有在途的（有开着的 PR），把「不知道」报成「丢了」是不许的"
+  fi
+else
+  [ "$leaks" = "0" ] && ok "4.3 $checked 个分支，0 个带主干没有的内容${inflight:+（另有 $inflight 个在途分支由开着的 PR 兜着）}" \
+    || bad "4.3 $checked 个分支里 $leaks 个带主干没有的内容且没有开着的 PR —— 这些才是「真丢了」，要么合要么删"
+fi
 
 
 # 4.3b 「在途」判定的鉴别力：拿已知答案的分支去问分类器。
