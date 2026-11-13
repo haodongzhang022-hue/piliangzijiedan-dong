@@ -45,6 +45,44 @@
 
 ---
 
+## 0.6 2026-11-13 追记：**合完 PR 不等于收尾，落点还会再跑到分支外去**
+
+PR #47 合完之后，`main` 停在 `74d3339`，而 PR 的 base 是
+`auto/agent-collab-research-3843` —— 于是**同一条病又发作了一次**：
+
+```
+main                              74d3339  ← 打开仓库看到的就是它
+auto/agent-collab-research-3843   1ec0731  ← PR #46 / #47 都落在这一头上
+```
+
+差 8 个提交，接单池整套（`store.py` / `handlers.py` / `api.py` / `work.py` /
+`docs/WORK-POOL.md` / `tests/test_work_pool.sh`）**一个都不在主干上**。
+信号灯当时如实报了 3 条红：4.2 落点不同、4.3 两个分支带独有内容、5.1 一个 PR 头不在主干历史。
+
+这一条值得单列，因为它说明：**4.2 不是「装一次就完」的判据，它每次合完都得跑。**
+只要默认分支还是 `auto/…-3843`、只要平台按钮默认把 PR 合到那上面，
+落点就会在「合完那一刻」重新跑偏 —— 而 PR 页面上全绿，谁都不会觉得有问题。
+
+这一轮的处置（就是 §0 那三行的实跑）：
+
+```bash
+git merge-base --is-ancestor origin/main origin/auto/agent-collab-research-3843 && echo FF-OK   # → FF-OK
+git push origin origin/auto/agent-collab-research-3843:refs/heads/main                          # 74d3339 → 1ec0731
+git push origin --delete auto/work-pool-7415                                                     # 已并入，删分支不删提交
+bash tests/test_branch_convergence.sh && echo 收齐了                                              # 22/0（1 条 4.1 + 1 条 4.3b SKIP）
+```
+
+删完只剩 2 个 ref、同一个 sha：`main` 与 `auto/agent-collab-research-3843` 都是 `1ec0731`。
+`scripts/audit_branch_convergence.sh`：2 个分支、0 个带独有内容。
+
+**唯一还没做的仍是那件 NPC 做不到的事**：把「默认分支」这个名字从
+`auto/agent-collab-research-3843` 改成 `main`。`cnb repositories update-repo` 里
+没有默认分支字段（本轮实测：带 `default_branch` 提交直接被 403 / scope 挡掉），
+所以这条路本来就不通 —— 得人在「仓库设置 → 默认分支」点一下。
+不点也能干活，代价是**每次合 PR 都要再跑一次上面第 2 行**，否则落点又会跑偏。
+
+---
+
 ## 0. 2026-10-26 追记：上一版的结论**对了一半**
 
 上一版写「没有分支带 `main` 里不存在的内容，M1–M6 全部在 `main` 上，不是被放弃」。
