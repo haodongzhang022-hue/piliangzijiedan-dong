@@ -736,10 +736,6 @@ class Gateway:
         一次 `GET /work` 就能读到全部任务内容。目录和内容分开：
         要看某张单干什么，`GET /work/{id}`；要 payload，见那条的说明。
         """
-        import os as _o
-        if _o.environ.get("GW_DUMP"):
-            with open(_o.environ["GW_DUMP"], "a") as _f:
-                _f.write("KW %r\n" % (kw,))
         limit = kw.pop("limit", 200)
         kw = {k: v for k, v in kw.items() if v is not None}
         items = self.store.list_work(limit=limit, **kw)
