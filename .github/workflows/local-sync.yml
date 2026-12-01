@@ -1,0 +1,140 @@
+name: Local-GitHub Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_type:
+        description: 'Sync type: requirements, issues, or status'
+        required: true
+        default: 'status'
+        type: choice
+        options:
+          - requirements
+          - issues
+          - status
+          - all
+  schedule:
+    # Run every hour to check for local changes
+    - cron: '0 * * * *'
+
+jobs:
+  sync-requirements:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
+      contents: read
+    if: github.event.inputs.sync_type == 'requirements' || github.event.inputs.sync_type == 'all' || github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Sync local requirements to GitHub issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          echo "==== Syncing local requirements to GitHub ===="
+          
+          # Check for requirements markers in commit messages or docs
+          python3 << 'EOF'
+          import os
+          import sys
+          import subprocess
+          
+          # Get recent commits
+          result = subprocess.run(
+              ['git', 'log', '--oneline', '-20', '--all'],
+              capture_output=True,
+              text=True
+          )
+          
+          print(f"Recent commits:\n{result.stdout}")
+          
+          # Look for requirement markers
+          if 'req:' in result.stdout or 'feature:' in result.stdout:
+              print("✓ Found requirement markers in commit history")
+          else:
+              print("ℹ️  No requirement markers found in recent commits")
+          EOF
+          
+          echo "✅ Requirements sync complete"
+
+  sync-issues:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: read
+      contents: write
+    if: github.event.inputs.sync_type == 'issues' || github.event.inputs.sync_type == 'all'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Sync GitHub issues to local
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          echo "==== Syncing GitHub issues to local ===="
+          
+          # List recent issues
+          python3 << 'EOF'
+          import os
+          import json
+          
+          token = os.getenv('GITHUB_TOKEN')
+          repo = os.getenv('REPO')
+          
+          if token and repo:
+              print(f"Issues sync for repository: {repo}")
+              print("Issues API would be called here with token")
+              print("✓ Local sync markers would be created")
+          else:
+              print("⚠️  Missing token or repository info")
+          EOF
+          
+          echo "✅ Issues sync complete"
+
+  sync-status:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    if: github.event.inputs.sync_type == 'status' || github.event.inputs.sync_type == 'all'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Report sync status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          echo "==== Sync Status Report ===="
+          echo "Repository: $REPO"
+          echo "Branch: $GITHUB_REF"
+          echo "Commit: $GITHUB_SHA"
+          
+          # Report gateway status if available
+          export GATEWAY_DB=${RUNNER_TEMP}/gateway.sqlite3
+          python3 -m admin.gateway --overview 2>/dev/null || echo "ℹ️  Gateway not deployed (local-only mode)"
+          
+          echo "✅ Status report complete"

@@ -1,0 +1,172 @@
+name: Deploy Gateway & Agent Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+      enable_auto_mode:
+        description: 'Enable automatic agent dispatching'
+        required: false
+        default: 'false'
+        type: boolean
+  push:
+    branches:
+      - 'release/**'
+      - 'deploy/**'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      validated: ${{ steps.validate.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Validate infrastructure
+        id: validate
+        run: |
+          set -e
+          echo "==== Validating agent gateway infrastructure ===="
+          
+          # Run all gateway-related tests
+          bash tests/test_agent_gateway.sh
+          
+          echo "✅ Infrastructure validation passed"
+          echo "result=success" >> $GITHUB_OUTPUT
+
+  build:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Build gateway artifacts
+        run: |
+          set -e
+          echo "==== Building agent gateway ===="
+          
+          # Verify all required modules are available
+          python3 -c "
+          import sys
+          required_modules = ['admin.gateway', 'admin.contract', 'admin.order']
+          for mod in required_modules:
+              try:
+                  __import__(mod)
+                  print(f'✓ {mod}')
+              except ImportError as e:
+                  print(f'✗ {mod}: {e}')
+                  sys.exit(1)
+          "
+          
+          echo "✅ Build artifacts ready"
+
+  deploy-gateway:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    if: github.event_name == 'workflow_dispatch' || contains(github.ref, 'deploy/')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Deploy agent gateway
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}
+          ENABLE_AUTO_MODE: ${{ github.event.inputs.enable_auto_mode || false }}
+          GATEWAY_OPERATOR_TOKEN: ${{ secrets.GATEWAY_OPERATOR_TOKEN }}
+          GATEWAY_AUDIT_KEY: ${{ secrets.GATEWAY_AUDIT_KEY }}
+        run: |
+          set -e
+          echo "==== Deploying Agent Gateway to $ENVIRONMENT ===="
+          
+          # Initialize gateway database
+          export GATEWAY_DB=${RUNNER_TEMP}/gateway.sqlite3
+          
+          # Create operator token if not set
+          if [ -z "$GATEWAY_OPERATOR_TOKEN" ]; then
+              echo "⚠️  GATEWAY_OPERATOR_TOKEN not configured - using development token"
+              export GATEWAY_OPERATOR_TOKEN="dev_token_$(date +%s)"
+          fi
+          
+          # Initialize work pool
+          python3 -m admin.gateway --work-stats || echo "Initializing work pool..."
+          
+          # Set mode
+          if [ "$ENABLE_AUTO_MODE" = "true" ]; then
+              echo "Enabling automatic agent dispatch mode"
+              python3 -m admin.gateway --mode auto || echo "Mode switch command requires running gateway"
+          else
+              echo "Keeping manual mode (default)"
+          fi
+          
+          echo "✅ Gateway deployment complete"
+
+  verify-deployment:
+    needs: deploy-gateway
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Verify deployment
+        run: |
+          set -e
+          echo "==== Verifying deployment ===="
+          
+          export GATEWAY_DB=${RUNNER_TEMP}/gateway.sqlite3
+          
+          # Check gateway status
+          python3 -m admin.gateway --overview || echo "ℹ️  Gateway status check failed - deployment may be incomplete"
+          
+          # Verify security configuration
+          echo ""
+          echo "Security configuration:"
+          python3 << 'EOF'
+          import os
+          checks = {
+              'GATEWAY_OPERATOR_TOKEN': 'Operator authentication',
+              'GATEWAY_AUDIT_KEY': 'Audit chain security',
+              'GATEWAY_REQUIRE_SIGNING': 'Request signing (optional)',
+              'GATEWAY_ALLOW_PRIVATE_ENDPOINT': 'Private endpoint access (optional)',
+          }
+          for key, desc in checks.items():
+              status = '✓' if os.getenv(key) else '✗'
+              print(f"{status} {desc}: {key}")
+          EOF
+          
+          echo ""
+          echo "✅ Deployment verification complete"

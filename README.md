@@ -1,4 +1,49 @@
-# piliangzijiedan-dong · 交付物 + 管理台 + Agent 接入网关
+# piliangzijiedan-dong · 交付物 + 管理台 + Agent 接入网关 + GitHub 部署
+
+## 🚀 新增功能：GitHub 部署与本地协作
+
+**本仓现已支持完整的 GitHub Actions CI/CD 和本地-GitHub-Agent 协作流程！**
+
+### 快速开始
+
+```bash
+# 一次性设置
+bash scripts/setup-local-sync.sh
+
+# 配置 GitHub 秘钥（见 docs/GITHUB-SETUP.md）
+gh secret set GATEWAY_OPERATOR_TOKEN -b "$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
+gh secret set GATEWAY_AUDIT_KEY -b "$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
+
+# 日常开发
+git checkout -b feature/xxx
+git commit -m "req: 需要 Agent 处理某功能"  # 添加 'req:' 标记
+git push -u origin feature/xxx
+# GitHub Actions 自动运行，Issue 自动创建，Agent 自动接手
+```
+
+### 核心流程
+
+```
+本地开发 → GitHub 推送 → 自动化流水线 → Issue 创建 → Agent 领取 → 完成 → PR 合并 → 部署
+```
+
+### 新增 GitHub Actions 工作流
+
+| 工作流 | 触发条件 | 功能 |
+|--------|--------|------|
+| **ci.yml** | 每次推送 | 信号灯测试、CI/CD 验证 |
+| **issue-handler.yml** | Issue / 评论 | 自动创建工作条目、Agent 通知 |
+| **local-sync.yml** | 手动 / 每小时 | 本地需求与 GitHub Issue 同步 |
+| **deploy.yml** | 手动 / 发布分支 | 网关与 Agent 基础设施部署 |
+
+### 文档
+
+- 🏃 **5 分钟快速开始**: [`docs/QUICKSTART-LOCAL-GITHUB.md`](docs/QUICKSTART-LOCAL-GITHUB.md)
+- 📖 **完整协作指南**: [`docs/LOCAL-GITHUB-COLLABORATION.md`](docs/LOCAL-GITHUB-COLLABORATION.md)
+- ⚙️ **GitHub 仓库配置**: [`docs/GITHUB-SETUP.md`](docs/GITHUB-SETUP.md)
+- 🔧 **工作流详解**: [`.github/WORKFLOWS.md`](.github/WORKFLOWS.md)
+
+---
 
 本仓有三样东西：
 
