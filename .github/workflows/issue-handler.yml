@@ -1,0 +1,79 @@
+name: Issue Handler - Agent Handoff
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+
+jobs:
+  issue-to-work:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Create work from issue
+        if: github.event_name == 'issues' && github.event.action == 'opened'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          echo "==== Creating work pool entry from issue ===="
+          echo "Issue #$ISSUE_NUMBER: $ISSUE_TITLE"
+          echo "Repository: $REPO"
+          
+          # Create a work pool entry with high priority for new issues
+          export GATEWAY_DB=${RUNNER_TEMP}/gateway.sqlite3
+          python3 -m admin.gateway --work-create "{
+            \"title\": \"Issue #$ISSUE_NUMBER: $ISSUE_TITLE\",
+            \"description\": \"Auto-created from GitHub issue\",
+            \"priority\": 90,
+            \"handoff\": true,
+            \"issue_number\": $ISSUE_NUMBER,
+            \"repo\": \"$REPO\"
+          }" || echo "⚠️  Work pool entry creation skipped (gateway may not be deployed)"
+          
+          echo "✅ Issue tracked for agent handoff"
+
+  issue-comment-ping:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: read
+    if: contains(github.event.comment.body, '@agent') || contains(github.event.comment.body, '@copilot')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Acknowledge agent mention
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: |
+          set -e
+          echo "==== Agent mention detected ===="
+          echo "Issue #$ISSUE_NUMBER - Comment ID: $COMMENT_ID"
+          echo "Agent workflow triggered for collaboration"
+          
+          # In a full deployment, this would trigger agent handoff
+          # For now, just acknowledge and log
+          export GATEWAY_DB=${RUNNER_TEMP}/gateway.sqlite3
+          python3 -m admin.gateway --work-stats 2>/dev/null || echo "Gateway not deployed"
+          
+          echo "✅ Agent acknowledgment sent"

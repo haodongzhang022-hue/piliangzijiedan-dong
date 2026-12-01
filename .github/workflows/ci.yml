@@ -1,0 +1,170 @@
+name: CI - Self Check
+
+on:
+  push:
+    branches: ['**']
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      python-version: '3.11'
+    steps:
+      - run: echo "CI setup"
+
+  tests-all:
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Run all tests
+        run: bash tests/test_all.sh
+
+  admin-console:
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Admin console signal lights
+        run: |
+          set -e
+          echo "==== 管理台信号灯（无源组） ===="
+          bash tests/test_admin_console.sh
+          echo ""
+          echo "==== 静态可跑性 ===="
+          python3 -m admin | head -30
+          python3 -m admin --render --out /tmp/admin.html
+          test -s /tmp/admin.html && echo "  ✅ HTML 可渲染（$(wc -c </tmp/admin.html) 字节）"
+
+  agent-contract:
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Agent contract signal lights
+        run: |
+          set -e
+          echo "==== 信息契约信号灯 ===="
+          bash tests/test_agent_contract.sh
+          echo ""
+          echo "==== 三种投影都能出 ===="
+          python3 -m admin --wire   | head -12
+          python3 -m admin --facts  | head -8
+          python3 -m admin --cmds   | head -20
+
+  agent-gateway:
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Agent gateway signal lights
+        run: |
+          set -e
+          echo "==== Agent 网关信号灯 ===="
+          bash tests/test_agent_gateway.sh
+          echo ""
+          echo "==== CLI 可跑性 ===="
+          export GATEWAY_DB=/tmp/gw_ci.sqlite3
+          python3 -m admin.gateway --overview | head -20
+          python3 -m admin.gateway --endpoints | head -30
+
+  work-pool:
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Work pool signal lights
+        run: |
+          set -e
+          echo "==== 接单池信号灯 ===="
+          bash tests/test_work_pool.sh
+          echo ""
+          echo "==== 接单池 CLI 可跑性 ===="
+          export GATEWAY_DB=/tmp/gw_work_ci.sqlite3
+          python3 -m admin.gateway --work-create '{"title":"ci 建单","priority":80,"handoff":true}' | head -6
+          python3 -m admin.gateway --work-stats | head -12
+
+  agent-signing:
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Agent signing signal lights
+        run: |
+          set -e
+          echo "==== 请求签名信号灯 ===="
+          bash tests/test_agent_signing.sh
+          echo ""
+          echo "==== 签名 CLI 可跑性（算一条头 / 验一条头） ===="
+          export GATEWAY_OPERATOR_SIGNING_KEY=ci_signing_key_0123456789abcdef
+          python3 -m admin.gateway --sign GET --path /api/v1/meta | head -8
+
+  branch-convergence:
+    needs: setup
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Branch convergence signal lights
+        run: |
+          rc_light=0
+          echo "==== 分支收束信号灯 ===="
+          bash tests/test_branch_convergence.sh || rc_light=$?
+          echo ""
+          echo "==== 收束审计（粗口径：不看 PR，有独有内容就算残留） ===="
+          rc_audit=0
+          bash scripts/audit_branch_convergence.sh || rc_audit=$?
+          case "$rc_audit" in
+            0) echo "  → 审计：主干无缺口" ;;
+            2) echo "  → 审计：有分支带独有内容（含在途；与信号灯同结论的那部分见上）" ;;
+            *) echo "  → 审计：环境问题（退出码 $rc_audit），结论不可信" ;;
+          esac
+          echo ""
+          echo "信号灯：$([ "$rc_light" = 0 ] && echo GREEN || echo "RED(rc=$rc_light)") / 审计：rc=$rc_audit"
+          [ "$rc_light" = 0 ] || exit "$rc_light"
