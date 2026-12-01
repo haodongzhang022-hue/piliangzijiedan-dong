@@ -20,11 +20,11 @@ on:
 jobs:
   sync-requirements:
     runs-on: ubuntu-latest
-    if: github.event.inputs.sync_type == 'requirements' || github.event.inputs.sync_type == 'all' || github.event_name == 'schedule'
     permissions:
       issues: write
       pull-requests: read
       contents: read
+    if: github.event.inputs.sync_type == 'requirements' || github.event.inputs.sync_type == 'all' || github.event_name == 'schedule'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,10 +69,10 @@ jobs:
 
   sync-issues:
     runs-on: ubuntu-latest
-    if: github.event.inputs.sync_type == 'issues' || github.event.inputs.sync_type == 'all'
     permissions:
       issues: read
       contents: write
+    if: github.event.inputs.sync_type == 'issues' || github.event.inputs.sync_type == 'all'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,10 +111,9 @@ jobs:
 
   sync-status:
     runs-on: ubuntu-latest
-    if: github.event.inputs.sync_type == 'status' || github.event.inputs.sync_type == 'all'
     permissions:
-      checks: read
-      statuses: read
+      contents: read
+    if: github.event.inputs.sync_type == 'status' || github.event.inputs.sync_type == 'all'
     steps:
       - uses: actions/checkout@v4
 

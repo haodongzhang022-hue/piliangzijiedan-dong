@@ -25,6 +25,8 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       validated: ${{ steps.validate.outputs.result }}
     steps:
@@ -50,6 +52,8 @@ jobs:
   build:
     needs: validate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -81,6 +85,8 @@ jobs:
   deploy-gateway:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     if: github.event_name == 'workflow_dispatch' || contains(github.ref, 'deploy/')
     steps:
       - uses: actions/checkout@v4
@@ -125,6 +131,8 @@ jobs:
   verify-deployment:
     needs: deploy-gateway
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     if: always()
     steps:
       - uses: actions/checkout@v4
